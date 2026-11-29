@@ -15,7 +15,6 @@ import {
   MoreHorizontal,
   Network,
   PlayCircle,
-  Plus,
   Search,
   Sparkles,
   Sun,
@@ -386,15 +385,6 @@ export function App() {
                     </option>
                   ))}
                 </select>
-                <button
-                  type="button"
-                  onClick={() => setShowNewBoard(true)}
-                  className="hidden sm:inline-flex cd-btn-ghost p-1.5 rounded-lg"
-                  title="New board"
-                  aria-label="New board"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                </button>
               </div>
             )}
 
@@ -594,16 +584,6 @@ export function App() {
                       >
                         <Clock className="w-3.5 h-3.5" /> Revision History
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          setShowNewBoard(true);
-                        }}
-                        className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
-                      >
-                        <Plus className="w-3.5 h-3.5" /> New Board
-                      </button>
                       <div className="my-1 border-t border-[var(--border)]" />
                     </>
                   )}
@@ -719,12 +699,10 @@ export function App() {
           />
         ) : activeLens === 'brief' ? (
           <BoardLens
-            boards={boards}
             snapshot={snapshot}
             theme={theme}
             themeId={themeId}
             globalDepth={globalDepth}
-            onSelectBoard={handleSelectBoard}
             onChangeGlobalDepth={setGlobalDepth}
             onRefresh={() => void loadBoard(snapshot.config.slug)}
             onInspectDecision={(id) => setInspectedDecisionId(id)}

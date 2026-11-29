@@ -1,9 +1,55 @@
 import fs from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ContextDeckStore, seedDemoBoard } from '@contextdeck/core';
 import { createApp } from '../src/app.js';
+import { startServer } from '../src/server.js';
+
+function rawPost(
+  urlStr: string,
+  headers: Record<string, string>,
+  body?: string,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlStr);
+    const req = http.request(
+      {
+        hostname: url.hostname,
+        port: Number(url.port),
+        path: `${url.pathname}${url.search}`,
+        method: 'POST',
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+        res.on('end', () => {
+          resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') });
+        });
+      },
+    );
+    req.once('error', reject);
+    if (body !== undefined) {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
 
 const tmpDirs: string[] = [];
 
@@ -351,6 +397,94 @@ describe('v4 visual studio + v0.2 backend integration', () => {
       expect(mirror).toContain('Accepted via PATCH');
     } finally {
       await close();
+    }
+  });
+
+  it('handles real TCP HTTP empty-body POST without Content-Type while enforcing 415/413/400 on non-empty bodies', async () => {
+    const dir = await makeTempDir();
+    const store = new ContextDeckStore(dir);
+    await store.createBoard({ title: 'Clean HTTP Test', slug: 'clean-http' });
+    const slug = 'clean-http';
+    const port = await getFreePort();
+    const srv = await startServer({
+      deckDir: store.deckDir,
+      projectRoot: dir,
+      host: '127.0.0.1',
+      port,
+    });
+
+    try {
+      const endpoint = `${srv.url}/api/boards/${slug}/backfill/run`;
+
+      // 1. Real TCP empty POST with NO Content-Type header (Content-Length: 0) succeeds
+      const emptyNoCt = await rawPost(endpoint, {
+        Authorization: `Bearer ${srv.token}`,
+        'Content-Length': '0',
+      });
+      expect(emptyNoCt.status).toBe(200);
+      const emptyBody = JSON.parse(emptyNoCt.body) as {
+        jobs: Array<{ targetType: string }>;
+        writtenMirrors: string[];
+      };
+      expect(emptyBody.writtenMirrors.length).toBeGreaterThan(0);
+      expect(emptyBody.jobs[0]?.targetType).toBe('live_context');
+
+      // 2. Real TCP empty POST with Content-Type: application/json also succeeds
+      const emptyJsonCt = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${srv.token}`,
+          'Content-Type': 'application/json',
+        },
+      });
+      expect(emptyJsonCt.status).toBe(200);
+
+      // 3. Real TCP non-empty POST with NO Content-Type header at all is rejected with 415
+      const nonEmptyPayload = JSON.stringify({ reason: 'missing content type' });
+      const nonEmptyNoCt = await rawPost(
+        endpoint,
+        {
+          Authorization: `Bearer ${srv.token}`,
+          'Content-Length': String(Buffer.byteLength(nonEmptyPayload)),
+        },
+        nonEmptyPayload,
+      );
+      expect(nonEmptyNoCt.status).toBe(415);
+
+      // 4. Real TCP non-empty POST with text/plain Content-Type is rejected with 415
+      const wrongCt = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${srv.token}`,
+          'Content-Type': 'text/plain',
+        },
+        body: JSON.stringify({ reason: 'wrong content type' }),
+      });
+      expect(wrongCt.status).toBe(415);
+
+      // 5. Real TCP malformed JSON POST is rejected with 400
+      const malformed = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${srv.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: '{malformed',
+      });
+      expect(malformed.status).toBe(400);
+
+      // 6. Real TCP oversized (>1MB) JSON POST is rejected with 413
+      const oversized = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${srv.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ reason: 'x'.repeat(1_200_000) }),
+      });
+      expect(oversized.status).toBe(413);
+    } finally {
+      await srv.close();
     }
   });
 });

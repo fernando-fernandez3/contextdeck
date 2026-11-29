@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
-  ChevronDown,
   Code2,
   Edit3,
   Eye,
@@ -23,7 +22,6 @@ import {
 } from 'lucide-react';
 import type {
   Annotation,
-  BoardConfig,
   BoardSnapshot,
   DepthLevel,
   MediaArtifact,
@@ -48,12 +46,10 @@ export type MediaJumpTarget =
   | { kind: 'qa'; id: string };
 
 interface BoardLensProps {
-  boards: BoardConfig[];
   snapshot: BoardSnapshot;
   theme: ThemeMode;
   themeId: ThemeId;
   globalDepth: DepthLevel;
-  onSelectBoard: (slug: string) => void;
   onChangeGlobalDepth: (depth: DepthLevel) => void;
   onRefresh: () => void;
   onInspectDecision: (decisionId: string) => void;
@@ -122,12 +118,10 @@ interface HoverPreviewState {
 }
 
 export function BoardLens({
-  boards,
   snapshot,
   theme,
   themeId,
   globalDepth,
-  onSelectBoard,
   onChangeGlobalDepth,
   onRefresh,
   onInspectDecision,
@@ -306,31 +300,13 @@ export function BoardLens({
 
   return (
     <div className="space-y-5">
-      {/* ── SLIM HEADER: Board Switcher Title + Sync/Backfill Pill + Global Depth Control ── */}
+      {/* ── SLIM HEADER: Board Title + Sync/Backfill Pill + Global Depth Control ── */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
         <div className="min-w-0">
           <div className="flex items-center gap-2.5 flex-wrap">
-            {boards.length > 1 ? (
-              <div className="relative inline-flex items-center">
-                <select
-                  aria-label="Switch Project Board"
-                  value={snapshot.config.slug}
-                  onChange={(e) => onSelectBoard(e.target.value)}
-                  className="appearance-none bg-transparent pr-7 py-0.5 text-xl font-bold tracking-tight text-[var(--ink)] cursor-pointer focus:outline-none hover:text-[var(--accent-ink)] transition"
-                >
-                  {boards.map((b) => (
-                    <option key={b.slug} value={b.slug} className="bg-[var(--surface)] text-[var(--ink)] text-sm">
-                      {b.title}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="w-4 h-4 text-[var(--muted)] pointer-events-none absolute right-1" />
-              </div>
-            ) : (
-              <h1 className="text-xl font-bold tracking-tight text-[var(--ink)] truncate">
-                {snapshot.config.title}
-              </h1>
-            )}
+            <h1 className="text-xl font-bold tracking-tight text-[var(--ink)] truncate">
+              {snapshot.config.title}
+            </h1>
 
             {staleCount > 0 || behindSessionsCount > 0 || runningJobs.length > 0 ? (
               <Tooltip
@@ -378,7 +354,7 @@ export function BoardLens({
 
         {/* Global Semantic Depth Switcher */}
         <Tooltip
-          title="Semantic Depth Zoom (⌘. / ⌘, or [ / ])"
+          title="Semantic Depth Zoom (⌘. / ⌘,)"
           content="Glance = surface summary. Detail = full explanations & decisions. Deep = raw Markdown, Mermaid source & Kanban."
           placement="bottom"
         >

@@ -1176,6 +1176,10 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
       // Go to Brief (Depth Zoom)
       await page.locator('button[data-lens="brief"]').click();
       await expect(page.getByRole('button', { name: /1 · Glance/i })).toBeVisible();
+      // Single board selector in top header only (no duplicate in BoardLens, no '+' New board in header)
+      await expect(page.locator('select[aria-label="Select board"]')).toHaveCount(1);
+      await expect(page.locator('select[aria-label="Switch Project Board"]')).toHaveCount(0);
+      await expect(page.locator('button[aria-label="New board"]')).toHaveCount(0);
       await page.getByRole('button', { name: /2 · Detail/i }).click();
       await page.getByRole('button', { name: /3 · Deep/i }).click();
 

@@ -30,7 +30,6 @@ export function Tooltip({
       if (!triggerRef.current) return;
       const rect = triggerRef.current.getBoundingClientRect();
       const tipW = 280;
-      const tipH = 110;
       let top = rect.top - 10;
       let left = rect.left + rect.width / 2;
 

@@ -155,21 +155,10 @@ function parseCookies(headerValue: string | undefined): Record<string, string> {
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-async function readByteCountedJson(c: Context, maxBytes = JSON_BODY_LIMIT_BYTES): Promise<unknown> {
-  const ct = (c.req.header('content-type') ?? '').toLowerCase();
-  if (!ct.includes('application/json')) {
-    throw new ContextDeckError(
-      'Unsupported Content-Type: expected application/json.',
-      'UNSUPPORTED_MEDIA_TYPE',
-      415,
-    );
-  }
-
-  const rawBody = c.req.raw.body;
-  if (!rawBody) {
-    throw new ValidationError('Empty JSON request body.');
-  }
-
+async function readByteCountedRawBody(
+  rawBody: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<Buffer> {
   const reader = rawBody.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -185,7 +174,25 @@ async function readByteCountedJson(c: Context, maxBytes = JSON_BODY_LIMIT_BYTES)
     chunks.push(value);
   }
 
-  const combined = Buffer.concat(chunks);
+  return Buffer.concat(chunks);
+}
+
+async function readByteCountedJson(c: Context, maxBytes = JSON_BODY_LIMIT_BYTES): Promise<unknown> {
+  const ct = (c.req.header('content-type') ?? '').toLowerCase();
+  if (!ct.includes('application/json')) {
+    throw new ContextDeckError(
+      'Unsupported Content-Type: expected application/json.',
+      'UNSUPPORTED_MEDIA_TYPE',
+      415,
+    );
+  }
+
+  const rawBody = c.req.raw.body;
+  if (!rawBody) {
+    throw new ValidationError('Empty JSON request body.');
+  }
+
+  const combined = await readByteCountedRawBody(rawBody, maxBytes);
   const text = combined.toString('utf8');
   if (!text.trim()) {
     return {};
@@ -203,18 +210,46 @@ async function readOptionalJson(
   c: Context,
   maxBytes = JSON_BODY_LIMIT_BYTES,
 ): Promise<Record<string, unknown>> {
-  const ct = (c.req.header('content-type') ?? '').toLowerCase();
-  if (!c.req.raw.body) {
-    if (ct && !ct.includes('application/json')) {
-      throw new ContextDeckError(
-        'Unsupported Content-Type: expected application/json.',
-        'UNSUPPORTED_MEDIA_TYPE',
-        415,
-      );
-    }
+  const ct = (c.req.header('content-type') ?? '').toLowerCase().trim();
+  if (ct && !ct.includes('application/json')) {
+    throw new ContextDeckError(
+      'Unsupported Content-Type: expected application/json.',
+      'UNSUPPORTED_MEDIA_TYPE',
+      415,
+    );
+  }
+
+  const rawBody = c.req.raw.body;
+  if (!rawBody) {
     return {};
   }
-  const parsed = await readByteCountedJson(c, maxBytes);
+
+  const combined = await readByteCountedRawBody(rawBody, maxBytes);
+  if (combined.byteLength === 0) {
+    return {};
+  }
+
+  if (!ct.includes('application/json')) {
+    throw new ContextDeckError(
+      'Unsupported Content-Type: expected application/json.',
+      'UNSUPPORTED_MEDIA_TYPE',
+      415,
+    );
+  }
+
+  const text = combined.toString('utf8');
+  if (!text.trim()) {
+    return {};
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new ValidationError(
+      `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new ValidationError('Invalid request payload: expected JSON object.');
   }

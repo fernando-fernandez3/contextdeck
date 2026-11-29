@@ -23,7 +23,6 @@ import {
   GitBranch,
   Link2,
   Loader2,
-  Plus,
   Radar,
   RefreshCw,
   RotateCcw,
