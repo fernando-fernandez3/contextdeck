@@ -1,0 +1,1049 @@
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  CheckCircle2,
+  Code2,
+  Edit3,
+  Eye,
+  FileText,
+  Film,
+  GitCommitHorizontal,
+  HelpCircle,
+  Layers,
+  Loader2,
+  MessageCircleQuestion,
+  Minus,
+  Plus,
+  RefreshCw,
+  Save,
+  Sparkles,
+} from 'lucide-react';
+import type {
+  Annotation,
+  BoardSnapshot,
+  DepthLevel,
+  MediaArtifact,
+  Quiz,
+} from '../types';
+import type { ThemeId, ThemeMode } from '../theme';
+import { api } from '../api';
+import { isSafeHttpsUrl } from '../security';
+import { DEPTH_META, deriveDepthSectionsFromMarkdown } from '../utils/depth';
+import { MermaidViewport } from './DecisionsCanvasLens';
+import { TasksLens } from './TasksLens';
+import { DecisionChip, HarnessBadge, MarkdownView, StatusBadge } from './Badge';
+import { AnnotatedMarkdown, AnnotatedText } from './AnnotatedText';
+import { SectionNotesPin } from './SectionNotesPin';
+import { Tooltip } from './Tooltip';
+
+const ExcalidrawCanvasLazy = lazy(() => import('./ExcalidrawCanvas'));
+
+export type MediaJumpTarget =
+  | { kind: 'media'; id: string }
+  | { kind: 'quiz'; id: string }
+  | { kind: 'qa'; id: string };
+
+interface BoardLensProps {
+  snapshot: BoardSnapshot;
+  theme: ThemeMode;
+  themeId: ThemeId;
+  globalDepth: DepthLevel;
+  onChangeGlobalDepth: (depth: DepthLevel) => void;
+  onRefresh: () => void;
+  onInspectDecision: (decisionId: string) => void;
+  onOpenReference: (target?: MediaJumpTarget | null) => void;
+  onOpenNote: (annotationId: string) => void;
+}
+
+function formatDuration(sec?: number): string {
+  if (!sec || !Number.isFinite(sec)) return '';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function SectionDepthStepper({
+  depth,
+  onChange,
+  label,
+}: {
+  depth: DepthLevel;
+  onChange: (next: DepthLevel) => void;
+  label: string;
+}) {
+  return (
+    <Tooltip
+      title={`${label} Depth (${DEPTH_META[depth].label})`}
+      content={DEPTH_META[depth].desc}
+      impact="Use − / + to zoom just this section, or ⌘. / ⌘, for the whole board."
+    >
+      <div
+        data-cd-ignore="true"
+        className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--surface-2)] p-0.5 text-[10px] font-mono"
+      >
+        <button
+          type="button"
+          disabled={depth <= 1}
+          onClick={() => onChange(Math.max(1, depth - 1) as DepthLevel)}
+          className="p-0.5 rounded hover:bg-[var(--surface)] disabled:opacity-30 text-[var(--ink-2)]"
+          aria-label={`Zoom out ${label}`}
+        >
+          <Minus className="w-3 h-3" />
+        </button>
+        <span className="px-1.5 text-[var(--ink-2)] select-none">{DEPTH_META[depth].label}</span>
+        <button
+          type="button"
+          disabled={depth >= 3}
+          onClick={() => onChange(Math.min(3, depth + 1) as DepthLevel)}
+          className="p-0.5 rounded hover:bg-[var(--surface)] disabled:opacity-30 text-[var(--ink-2)]"
+          aria-label={`Zoom in ${label}`}
+        >
+          <Plus className="w-3 h-3" />
+        </button>
+      </div>
+    </Tooltip>
+  );
+}
+
+type HoverCardItem =
+  | { kind: 'media'; item: MediaArtifact }
+  | { kind: 'quiz'; item: Quiz }
+  | { kind: 'qa'; item: Annotation };
+
+interface HoverPreviewState {
+  entry: HoverCardItem;
+  rect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+}
+
+export function BoardLens({
+  snapshot,
+  theme,
+  themeId,
+  globalDepth,
+  onChangeGlobalDepth,
+  onRefresh,
+  onInspectDecision,
+  onOpenReference,
+  onOpenNote,
+}: BoardLensProps) {
+  // Per-section depth overrides reset whenever globalDepth changes
+  const [sectionDepths, setSectionDepths] = useState<Record<string, DepthLevel>>({});
+  const [expandedBriefSec, setExpandedBriefSec] = useState<Record<string, DepthLevel>>({});
+  useEffect(() => {
+    setSectionDepths({});
+    setExpandedBriefSec({});
+  }, [globalDepth]);
+
+  const depthOf = (key: string): DepthLevel => sectionDepths[key] ?? globalDepth;
+  const setDepthOf = (key: string, d: DepthLevel) =>
+    setSectionDepths((prev) => ({ ...prev, [key]: d }));
+
+  // Diagram state
+  const [selectedDiagId, setSelectedDiagId] = useState<string | null>(
+    snapshot.diagrams[0]?.id ?? null,
+  );
+  const selectedDiagram =
+    snapshot.diagrams.find((d) => d.id === selectedDiagId) ?? snapshot.diagrams[0] ?? null;
+  const [editingMermaid, setEditingMermaid] = useState(false);
+  const [mermaidDraft, setMermaidDraft] = useState(selectedDiagram?.content ?? '');
+  const [savingDiag, setSavingDiag] = useState(false);
+
+  useEffect(() => {
+    if (selectedDiagram) setMermaidDraft(selectedDiagram.content);
+  }, [selectedDiagram?.id, selectedDiagram?.updatedAt]);
+
+  // Raw brief edit state (available at Depth 3)
+  const [editingBrief, setEditingBrief] = useState(false);
+  const [briefDraft, setBriefDraft] = useState(snapshot.brief);
+  const [savingBrief, setSavingBrief] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditingBrief(false);
+    setEditingMermaid(false);
+    setActionError(null);
+    setBriefDraft(snapshot.brief);
+  }, [snapshot.config.slug]);
+
+  // Zero-layout-shift floating hover preview (portal + pointer-events-none + gentle delay)
+  const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
+  const hoverTimer = useRef<number | null>(null);
+  const [runningBackfill, setRunningBackfill] = useState(false);
+
+  const scheduleHoverPreview = (entry: HoverCardItem, el: HTMLElement) => {
+    if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
+    const r = el.getBoundingClientRect();
+    const rect = {
+      left: r.left,
+      top: r.top,
+      right: r.right,
+      bottom: r.bottom,
+      width: r.width,
+      height: r.height,
+    };
+    hoverTimer.current = window.setTimeout(() => {
+      setHoverPreview({ entry, rect });
+    }, 110);
+  };
+
+  const clearHoverPreview = () => {
+    if (hoverTimer.current) {
+      window.clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+    }
+    setHoverPreview(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
+    };
+  }, []);
+
+  const depthSections = useMemo(() => {
+    if (snapshot.briefDepth && snapshot.briefDepth.length > 0) return snapshot.briefDepth;
+    return deriveDepthSectionsFromMarkdown(snapshot.brief, snapshot.config.title);
+  }, [snapshot.briefDepth, snapshot.brief, snapshot.config.title]);
+
+  const activeDecisions = snapshot.decisions.filter((d) => d.status === 'accepted');
+  const openTasks = snapshot.tasks.filter((t) => t.column !== 'done');
+  const qaItems = (snapshot.annotations ?? []).filter((a) => a.kind === 'question');
+  const briefNotes = useMemo(
+    () =>
+      (snapshot.annotations ?? []).filter(
+        (a) =>
+          a.kind === 'note' &&
+          (['brief-document', 'brief', 'board'].includes(a.regionLabel) ||
+            ['brief', 'board'].includes(a.lens)),
+      ),
+    [snapshot.annotations],
+  );
+  const runningJobs = (snapshot.backfillJobs ?? []).filter((j) => j.status === 'running');
+  const staleCount = snapshot.drift.staleArtifacts.length;
+  const behindSessionsCount = snapshot.drift.driftedSessions.length;
+
+  const archDepth = depthOf('arch');
+  const briefDepth = depthOf('brief');
+  const workDepth = depthOf('work');
+
+  const showMermaidSplit = editingMermaid || archDepth === 3;
+
+  const handleSaveMermaid = async () => {
+    if (!selectedDiagram) return;
+    setSavingDiag(true);
+    setActionError(null);
+    try {
+      await api.upsertDiagram(snapshot.config.slug, {
+        id: selectedDiagram.id,
+        title: selectedDiagram.title,
+        kind: 'mermaid',
+        content: mermaidDraft,
+        description: selectedDiagram.description,
+        basedOnDecisions: selectedDiagram.basedOnDecisions,
+      });
+      setEditingMermaid(false);
+      onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingDiag(false);
+    }
+  };
+
+  const handleSaveBrief = async () => {
+    setSavingBrief(true);
+    setActionError(null);
+    try {
+      await api.updateBrief(snapshot.config.slug, briefDraft, snapshot.config.revision);
+      setEditingBrief(false);
+      onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingBrief(false);
+    }
+  };
+
+  const handleTriggerBackfill = async () => {
+    setRunningBackfill(true);
+    setActionError(null);
+    try {
+      await api.runBackfill(snapshot.config.slug, {
+        reason: 'Manual backfill from Board header',
+        pushToCliSessions: true,
+      });
+      onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunningBackfill(false);
+    }
+  };
+
+  const staleMediaIds = new Set(
+    snapshot.drift.staleArtifacts.filter((s) => s.artifactType === 'media').map((s) => s.artifactId),
+  );
+
+  // Reference Material cards: Videos -> Cheat Sheets -> Quizzes -> Q&As
+  const referenceCards: HoverCardItem[] = useMemo(() => {
+    const videos = snapshot.media.filter((m) => m.kind === 'video');
+    const docs = snapshot.media.filter((m) => m.kind !== 'video');
+    return [
+      ...videos.map((item) => ({ kind: 'media' as const, item })),
+      ...docs.map((item) => ({ kind: 'media' as const, item })),
+      ...snapshot.quizzes.slice(0, 1).map((item) => ({ kind: 'quiz' as const, item })),
+      ...qaItems.slice(0, 2).map((item) => ({ kind: 'qa' as const, item })),
+    ];
+  }, [snapshot.media, snapshot.quizzes, qaItems]);
+
+  return (
+    <div className="space-y-5">
+      {/* ── SLIM HEADER: Board Title + Sync/Backfill Pill + Global Depth Control ── */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <h1 className="text-xl font-bold tracking-tight text-[var(--ink)] truncate">
+              {snapshot.config.title}
+            </h1>
+
+            {staleCount > 0 || behindSessionsCount > 0 || runningJobs.length > 0 ? (
+              <Tooltip
+                title="Seamless Auto-Backfill"
+                content={
+                  runningJobs.length > 0
+                    ? `Backfilling ${runningJobs.length} item(s) automatically...`
+                    : `${staleCount} outdated artifact(s) and ${behindSessionsCount} behind session(s). Click to refresh LIVE_CONTEXT.md and backfill drift.`
+                }
+              >
+                <button
+                  type="button"
+                  onClick={() => void handleTriggerBackfill()}
+                  disabled={runningBackfill || runningJobs.length > 0}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--warn-border)] bg-[var(--warn-soft)] text-[11px] font-medium text-[var(--warn)] hover:opacity-90 transition"
+                >
+                  {runningBackfill || runningJobs.length > 0 ? (
+                    <>
+                      <Loader2 className="w-3 h-3 animate-spin" /> Backfilling...
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-3 h-3" /> Backfill {staleCount + behindSessionsCount}
+                    </>
+                  )}
+                </button>
+              </Tooltip>
+            ) : (
+              <Tooltip
+                title="Board Synced"
+                content="Diagrams, cheat sheets, and LIVE_CONTEXT.md match the latest governing decisions."
+              >
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--ok-border)] bg-[var(--ok-soft)] text-[10px] font-medium text-[var(--ok)] cursor-help">
+                  <CheckCircle2 className="w-3 h-3" /> Synced
+                </span>
+              </Tooltip>
+            )}
+          </div>
+          {globalDepth >= 2 && snapshot.config.description && (
+            <p className="text-xs text-[var(--ink-2)] mt-1 max-w-2xl leading-relaxed">
+              {snapshot.config.description}
+            </p>
+          )}
+        </div>
+
+        {/* Global Semantic Depth Switcher */}
+        <Tooltip
+          title="Semantic Depth Zoom (⌘. / ⌘,)"
+          content="Glance = surface summary. Detail = full explanations & decisions. Deep = raw Markdown, Mermaid source & Kanban."
+          placement="bottom"
+        >
+          <div
+            data-cd-ignore="true"
+            className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1"
+            style={{ boxShadow: 'var(--shadow-card)' }}
+          >
+            <span className="inline-flex items-center gap-1 pl-2 pr-1 text-[10px] font-mono uppercase tracking-wider text-[var(--muted)]">
+              <Layers className="w-3 h-3 text-[var(--accent-ink)]" /> Depth
+            </span>
+            {([1, 2, 3] as DepthLevel[]).map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                onClick={() => onChangeGlobalDepth(lvl)}
+                className="px-2.5 py-1 rounded-lg text-[11px] font-medium transition"
+                style={{
+                  background: globalDepth === lvl ? 'var(--accent)' : 'transparent',
+                  color: globalDepth === lvl ? 'var(--accent-fg)' : 'var(--ink-2)',
+                }}
+              >
+                {lvl} · {DEPTH_META[lvl].label}
+              </button>
+            ))}
+            <kbd className="hidden sm:inline-block font-mono text-[10px] px-1.5 py-0.5 mr-1 rounded bg-[var(--surface-2)] text-[var(--muted)]">
+              ⌘.
+            </kbd>
+          </div>
+        </Tooltip>
+      </div>
+
+      {actionError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs text-[var(--danger)] flex items-center justify-between gap-2"
+        >
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="cd-btn-ghost px-1.5 py-0.5 rounded text-[11px]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* ── ROW 1 (VISUAL HERO FIRST): ARCHITECTURE DIAGRAM ── */}
+      <section className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            {snapshot.diagrams.length > 1 ? (
+              <select
+                aria-label="Select Architecture Diagram"
+                value={selectedDiagram?.id ?? ''}
+                onChange={(e) => setSelectedDiagId(e.target.value)}
+                className="cd-input rounded-lg px-2.5 py-1 text-xs font-semibold"
+              >
+                {snapshot.diagrams.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.title}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <h2 className="text-xs font-mono uppercase tracking-wider font-semibold text-[var(--muted)]">
+                {selectedDiagram?.title ?? 'Architecture'}
+              </h2>
+            )}
+
+            {archDepth >= 2 && selectedDiagram && selectedDiagram.basedOnDecisions.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {selectedDiagram.basedOnDecisions.map((id) => (
+                  <DecisionChip
+                    key={id}
+                    id={id}
+                    decisions={snapshot.decisions}
+                    onInspect={onInspectDecision}
+                  />
+                ))}
+              </div>
+            )}
+            <SectionNotesPin
+              regionIds={['architecture-diagram', 'architecture-excalidraw', 'decisions']}
+              annotations={snapshot.annotations ?? []}
+              onOpenNote={onOpenNote}
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {selectedDiagram?.kind === 'mermaid' && (archDepth >= 2 || editingMermaid) && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setEditingMermaid((v) => !v)}
+                  className="cd-btn-ghost inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px]"
+                >
+                  {showMermaidSplit ? (
+                    <>
+                      <Eye className="w-3.5 h-3.5" /> Hide Source
+                    </>
+                  ) : (
+                    <>
+                      <Code2 className="w-3.5 h-3.5" /> Source
+                    </>
+                  )}
+                </button>
+                {showMermaidSplit && (
+                  <button
+                    type="button"
+                    disabled={savingDiag}
+                    onClick={() => void handleSaveMermaid()}
+                    className="cd-btn-primary inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px]"
+                  >
+                    <Save className="w-3 h-3" /> {savingDiag ? 'Saving...' : 'Save'}
+                  </button>
+                )}
+              </>
+            )}
+            <SectionDepthStepper
+              depth={archDepth}
+              onChange={(d) => setDepthOf('arch', d)}
+              label="Architecture"
+            />
+          </div>
+        </div>
+
+        {selectedDiagram && selectedDiagram.kind === 'mermaid' ? (
+          <div className={`grid gap-3 ${showMermaidSplit ? 'grid-cols-1 xl:grid-cols-12' : 'grid-cols-1'}`}>
+            {showMermaidSplit && (
+              <textarea
+                value={mermaidDraft}
+                onChange={(e) => setMermaidDraft(e.target.value)}
+                className="cd-input xl:col-span-4 w-full h-[460px] rounded-xl p-3.5 font-mono text-xs leading-relaxed"
+              />
+            )}
+            <div className={showMermaidSplit ? 'xl:col-span-8' : ''}>
+              <MermaidViewport
+                code={mermaidDraft}
+                theme={theme}
+                themeId={themeId}
+                heightClass={archDepth === 1 ? 'h-[450px]' : 'h-[530px]'}
+              />
+            </div>
+          </div>
+        ) : selectedDiagram && selectedDiagram.kind === 'excalidraw' ? (
+          <Suspense
+            fallback={
+              <div className="cd-well rounded-xl py-14 text-center text-xs text-[var(--muted)]">
+                Loading Excalidraw canvas...
+              </div>
+            }
+          >
+            <ExcalidrawCanvasLazy
+              diagram={selectedDiagram}
+              onSave={async (content) => {
+                await api.upsertDiagram(snapshot.config.slug, {
+                  id: selectedDiagram.id,
+                  title: selectedDiagram.title,
+                  kind: 'excalidraw',
+                  content,
+                  description: selectedDiagram.description,
+                  basedOnDecisions: selectedDiagram.basedOnDecisions,
+                });
+                onRefresh();
+              }}
+            />
+          </Suspense>
+        ) : (
+          <div className="cd-well rounded-xl py-14 text-center text-xs text-[var(--muted)]">
+            No architecture diagram yet. Ask your agent to add one.
+          </div>
+        )}
+      </section>
+
+      {/* ── ROW 2: DEPTH-ZOOMABLE BRIEF (LEFT) + ZERO-JITTER REFERENCE MATERIAL (RIGHT) ── */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        {/* Concise Depth-Zoomable Brief */}
+        <section
+          className="cd-card xl:col-span-7 rounded-xl p-5 space-y-3.5"
+          data-cd-region="brief-document"
+        >
+          <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[var(--border)]">
+            <div className="flex items-center gap-2">
+              <h2 className="font-mono text-[11px] uppercase tracking-wider font-semibold text-[var(--muted)]">
+                Brief
+              </h2>
+              <SectionNotesPin
+                regionIds={['brief-document', 'brief', 'board']}
+                annotations={snapshot.annotations ?? []}
+                onOpenNote={onOpenNote}
+              />
+            </div>
+            <div className="flex items-center gap-1.5">
+              {briefDepth >= 3 && !editingBrief && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBriefDraft(snapshot.brief);
+                    setEditingBrief(true);
+                  }}
+                  className="cd-btn-ghost inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px]"
+                >
+                  <Edit3 className="w-3 h-3" /> Edit
+                </button>
+              )}
+              <SectionDepthStepper
+                depth={briefDepth}
+                onChange={(d) => setDepthOf('brief', d)}
+                label="Brief"
+              />
+            </div>
+          </div>
+
+          {editingBrief ? (
+            <div className="space-y-3">
+              <textarea
+                value={briefDraft}
+                onChange={(e) => setBriefDraft(e.target.value)}
+                className="cd-input w-full h-72 rounded-lg p-3 font-mono text-xs leading-relaxed"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingBrief(false)}
+                  className="cd-btn-ghost px-2.5 py-1 rounded-md text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={savingBrief}
+                  onClick={() => void handleSaveBrief()}
+                  className="cd-btn-primary inline-flex items-center gap-1 px-3 py-1 rounded-md text-xs"
+                >
+                  <Save className="w-3 h-3" /> {savingBrief ? 'Saving...' : 'Save'}
+                </button>
+              </div>
+            </div>
+          ) : briefDepth === 3 ? (
+            <div className="space-y-4">
+              <AnnotatedMarkdown
+                content={snapshot.brief}
+                notes={briefNotes}
+                onOpenNote={onOpenNote}
+              />
+              {depthSections.some((s) => s.deep) && (
+                <div className="pt-3 border-t border-[var(--border)] space-y-2">
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--accent-ink)] font-semibold">
+                    Deep Notes
+                  </div>
+                  {depthSections
+                    .filter((s) => s.deep)
+                    .map((s) => (
+                      <div key={s.id} className="cd-well rounded-lg p-3">
+                        <div className="text-xs font-semibold text-[var(--ink)] mb-1">{s.title}</div>
+                        <AnnotatedMarkdown
+                          content={s.deep || ''}
+                          notes={briefNotes}
+                          onOpenNote={onOpenNote}
+                          className="md-prose-bubble"
+                        />
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {depthSections.map((sec) => {
+                const localLvl = expandedBriefSec[sec.id] ?? briefDepth;
+                const toggleLocal = () =>
+                  setExpandedBriefSec((prev) => ({
+                    ...prev,
+                    [sec.id]: localLvl === 1 ? 2 : 1,
+                  }));
+
+                return (
+                  <div
+                    key={sec.id}
+                    onDoubleClick={toggleLocal}
+                    className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/55 p-3.5 space-y-2 transition hover:border-[var(--border-strong)]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-[var(--ink)]">
+                        <AnnotatedText text={sec.title} notes={briefNotes} onOpenNote={onOpenNote} />
+                      </h3>
+                      <div className="flex items-center gap-1.5">
+                        {localLvl >= 2 &&
+                          sec.linkedDecisionIds.map((id) => (
+                            <DecisionChip
+                              key={id}
+                              id={id}
+                              decisions={snapshot.decisions}
+                              onInspect={onInspectDecision}
+                            />
+                          ))}
+                        <button
+                          type="button"
+                          onClick={toggleLocal}
+                          className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)] transition"
+                        >
+                          {localLvl === 1 ? '+ detail' : '− glance'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {localLvl === 1 ? (
+                      <ul className="space-y-1.5 pl-4 list-disc text-xs text-[var(--ink-2)] leading-relaxed">
+                        {sec.glance.map((bullet, idx) => (
+                          <li key={idx}>
+                            <AnnotatedText
+                              text={bullet}
+                              notes={briefNotes}
+                              onOpenNote={onOpenNote}
+                            />
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <div className="pt-0.5">
+                        <AnnotatedMarkdown
+                          content={sec.detail}
+                          notes={briefNotes}
+                          onOpenNote={onOpenNote}
+                          className="md-prose-bubble"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Reference Material (Zero-Jitter Hover Preview + Slide-In Right Sheet on Click) */}
+        <section
+          className="cd-card xl:col-span-5 rounded-xl p-5 space-y-3"
+          data-cd-region="media-shelf"
+          onMouseLeave={clearHoverPreview}
+        >
+          <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[var(--border)]">
+            <div className="flex items-center gap-2">
+              <h2 className="font-mono text-[11px] uppercase tracking-wider font-semibold text-[var(--muted)]">
+                Reference Material
+              </h2>
+              <SectionNotesPin
+                regionIds={['media-shelf', 'reference-sheet-drawer', 'media']}
+                annotations={snapshot.annotations ?? []}
+                onOpenNote={onOpenNote}
+              />
+            </div>
+            <Tooltip
+              title="Open Reference Sheet"
+              content="Slides in full videos, cheat sheets, Q&A, and quizzes from the right without leaving your Board."
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  clearHoverPreview();
+                  onOpenReference(null);
+                }}
+                className="cd-btn-ghost inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-[var(--accent-ink)]"
+              >
+                Open <ArrowUpRight className="w-3 h-3" />
+              </button>
+            </Tooltip>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {referenceCards.map((entry) => {
+              const isHovered =
+                hoverPreview?.entry.kind === entry.kind &&
+                hoverPreview.entry.item.id === entry.item.id;
+
+              const onEnter = (e: React.MouseEvent<HTMLButtonElement>) =>
+                scheduleHoverPreview(entry, e.currentTarget);
+              const onClick = () => {
+                clearHoverPreview();
+                onOpenReference({ kind: entry.kind, id: entry.item.id });
+              };
+
+              if (entry.kind === 'media') {
+                const m = entry.item;
+                const isStale = staleMediaIds.has(m.id);
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onMouseEnter={onEnter}
+                    onClick={onClick}
+                    className="text-left rounded-xl border p-3 space-y-1.5 transition"
+                    style={{
+                      background: isHovered ? 'var(--accent-soft)' : 'var(--surface-2)',
+                      borderColor: isHovered ? 'var(--accent-border)' : 'var(--border)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-[var(--accent-ink)] font-semibold">
+                        {m.kind === 'video' ? (
+                          <Film className="w-3 h-3" />
+                        ) : (
+                          <FileText className="w-3 h-3" />
+                        )}
+                        {m.kind === 'doc' ? 'cheat sheet' : m.kind}
+                      </span>
+                      {isStale ? (
+                        <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--warn)] font-medium">
+                          <AlertTriangle className="w-3 h-3" /> stale
+                        </span>
+                      ) : m.kind === 'video' && m.chapters.length > 0 ? (
+                        <span className="font-mono text-[10px] text-[var(--muted)]">
+                          {m.chapters.length} ch {m.durationSec ? `· ${formatDuration(m.durationSec)}` : ''}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="text-xs font-semibold text-[var(--ink)] line-clamp-2 leading-snug">
+                      {m.title}
+                    </div>
+                  </button>
+                );
+              }
+
+              if (entry.kind === 'quiz') {
+                const q = entry.item;
+                const latest = q.attempts[q.attempts.length - 1];
+                return (
+                  <button
+                    key={q.id}
+                    type="button"
+                    onMouseEnter={onEnter}
+                    onClick={onClick}
+                    className="text-left rounded-xl border p-3 space-y-1.5 transition"
+                    style={{
+                      background: isHovered ? 'var(--accent-soft)' : 'var(--surface-2)',
+                      borderColor: isHovered ? 'var(--accent-border)' : 'var(--border)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-[var(--accent-ink)] font-semibold">
+                        <HelpCircle className="w-3 h-3" /> quiz
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--muted)]">
+                        {latest ? `${latest.percentage}%` : `${q.questions.length} Qs`}
+                      </span>
+                    </div>
+                    <div className="text-xs font-semibold text-[var(--ink)] line-clamp-2 leading-snug">
+                      {q.title}
+                    </div>
+                  </button>
+                );
+              }
+
+              const qa = entry.item;
+              return (
+                <button
+                  key={qa.id}
+                  type="button"
+                  onMouseEnter={onEnter}
+                  onClick={onClick}
+                  className="text-left rounded-xl border p-3 space-y-1.5 transition"
+                  style={{
+                    background: isHovered ? 'var(--accent-soft)' : 'var(--surface-2)',
+                    borderColor: isHovered ? 'var(--accent-border)' : 'var(--border)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-[var(--accent-ink)] font-semibold">
+                      <MessageCircleQuestion className="w-3 h-3" /> Q&amp;A
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--muted)] truncate">
+                      {qa.runnerHarness}
+                    </span>
+                  </div>
+                  <div className="text-xs font-semibold text-[var(--ink)] line-clamp-2 leading-snug">
+                    {qa.prompt}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+
+      {/* ── ROW 3: DECISIONS & TASKS (COMPACT STRIP AT GLANCE -> FULL KANBAN ON ZOOM) ── */}
+      <section className="cd-card rounded-xl p-4 space-y-4" data-cd-region="brief-decisions">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
+            <span className="font-mono text-[11px] uppercase tracking-wider font-semibold text-[var(--muted)] flex items-center gap-1.5">
+              <GitCommitHorizontal className="w-3.5 h-3.5 text-[var(--accent-ink)]" />
+              Decisions &amp; Tasks
+            </span>
+            <SectionNotesPin
+              regionIds={['brief-decisions', 'tasks-board']}
+              annotations={snapshot.annotations ?? []}
+              onOpenNote={onOpenNote}
+            />
+            <span className="text-xs text-[var(--ink-2)]">
+              <strong className="font-mono text-[var(--ink)]">{activeDecisions.length}</strong> accepted decisions ·{' '}
+              <strong className="font-mono text-[var(--ink)]">{openTasks.length}</strong> open tasks{' '}
+              <span className="text-[var(--muted)]">({snapshot.tasks.length - openTasks.length} done)</span>
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {staleCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleTriggerBackfill()}
+                className="cd-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] text-[var(--warn)]"
+              >
+                <RefreshCw className="w-3 h-3" /> Refresh {staleCount} stale
+              </button>
+            )}
+            <SectionDepthStepper
+              depth={workDepth}
+              onChange={(d) => setDepthOf('work', d)}
+              label="Decisions & Tasks"
+            />
+          </div>
+        </div>
+
+        {workDepth === 2 && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-[var(--border)]">
+            <div className="space-y-2">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted)] font-semibold">
+                Governing Decisions
+              </div>
+              <div className="space-y-1.5">
+                {snapshot.decisions.map((d) => (
+                  <button
+                    key={d.id}
+                    onClick={() => onInspectDecision(d.id)}
+                    className="w-full text-left cd-well rounded-lg px-3 py-2 flex items-center justify-between gap-2 hover:border-[var(--border-strong)] transition"
+                  >
+                    <div className="min-w-0">
+                      <span
+                        className={`text-xs font-medium block truncate ${
+                          d.status === 'superseded'
+                            ? 'line-through text-[var(--muted)]'
+                            : 'text-[var(--ink)]'
+                        }`}
+                      >
+                        {d.title}
+                      </span>
+                    </div>
+                    <StatusBadge status={d.status} />
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted)] font-semibold">
+                Open Tasks
+              </div>
+              <div className="space-y-1.5">
+                {openTasks.length === 0 ? (
+                  <div className="text-xs text-[var(--muted)]">All tasks complete.</div>
+                ) : (
+                  openTasks.map((t) => (
+                    <div
+                      key={t.id}
+                      className="cd-well rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="font-medium text-[var(--ink)] truncate">{t.title}</span>
+                      <span className="font-mono text-[10px] text-[var(--muted)] shrink-0">
+                        {t.column} · @{t.assignee}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {workDepth === 3 && (
+          <div className="pt-3 border-t border-[var(--border)] space-y-6">
+            <TasksLens
+              snapshot={snapshot}
+              onRefresh={onRefresh}
+              onInspectDecision={onInspectDecision}
+            />
+          </div>
+        )}
+      </section>
+
+      {/* Zero-Layout-Shift Floating Hover Preview Portal (NEVER shifts cards or causes jitter!) */}
+      {hoverPreview &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const { entry, rect } = hoverPreview;
+            const popW = 370;
+            const popH = 220;
+            // Anchor cleanly to the LEFT of the hovered card (over the Brief side) if space allows, else above
+            const placeLeft = rect.left > popW + 32;
+            const left = placeLeft
+              ? Math.max(72, rect.left - popW - 14)
+              : Math.max(72, Math.min(window.innerWidth - popW - 16, rect.left));
+            const top = placeLeft
+              ? Math.max(16, Math.min(window.innerHeight - popH - 16, rect.top - 10))
+              : Math.max(16, rect.top - popH - 12);
+
+            return (
+              <div
+                className="fixed z-[65] pointer-events-none w-[370px] cd-card rounded-xl p-3.5 space-y-2.5 border-[var(--accent-border)]"
+                style={{ left, top, boxShadow: 'var(--shadow-modal)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--ink)] truncate">
+                    {entry.kind === 'qa' ? entry.item.prompt : entry.item.title}
+                  </span>
+                  <span className="font-mono text-[10px] text-[var(--accent-ink)] shrink-0">
+                    Click to open -&gt;
+                  </span>
+                </div>
+
+                {entry.kind === 'media' && entry.item.kind === 'video' && (
+                  <div className="grid grid-cols-12 gap-2.5 items-start">
+                    {entry.item.filePath ? (
+                      <video
+                        muted
+                        playsInline
+                        preload="metadata"
+                        className="col-span-6 w-full rounded-lg border border-[var(--border)] bg-black aspect-video object-cover"
+                        src={`/api/boards/${encodeURIComponent(snapshot.config.slug)}/media/${encodeURIComponent(entry.item.id)}/file?v=${entry.item.version ?? 1}#t=1`}
+                      />
+                    ) : isSafeHttpsUrl(entry.item.externalUrl) ? (
+                      <video
+                        muted
+                        playsInline
+                        preload="none"
+                        className="col-span-6 w-full rounded-lg border border-[var(--border)] bg-black aspect-video object-cover"
+                        src={entry.item.externalUrl}
+                      />
+                    ) : null}
+                    <div className="col-span-6 space-y-1">
+                      <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted)]">
+                        {entry.item.chapters.length} Chapters
+                      </div>
+                      {entry.item.chapters.slice(0, 5).map((ch, idx) => (
+                        <div key={idx} className="text-[11px] text-[var(--ink-2)] flex gap-1.5 truncate">
+                          <span className="font-mono text-[var(--accent-ink)] shrink-0">
+                            {formatDuration(ch.timeSec)}
+                          </span>
+                          <span className="truncate">{ch.title}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {entry.kind === 'media' && entry.item.kind !== 'video' && (
+                  <div className="max-h-36 overflow-hidden">
+                    <MarkdownView
+                      content={(entry.item.content || '').slice(0, 520)}
+                      className="md-prose-bubble"
+                    />
+                  </div>
+                )}
+
+                {entry.kind === 'quiz' && (
+                  <div className="space-y-1.5 text-xs text-[var(--ink-2)]">
+                    <p className="line-clamp-2">
+                      {entry.item.description || `${entry.item.questions.length} mastery check questions.`}
+                    </p>
+                    <div className="cd-well rounded-lg px-2.5 py-1.5 text-[11px]">
+                      <strong className="text-[var(--ink)]">Q1: </strong>
+                      {entry.item.questions[0]?.prompt}
+                    </div>
+                  </div>
+                )}
+
+                {entry.kind === 'qa' && (
+                  <div className="space-y-1.5">
+                    <HarnessBadge harness={entry.item.runnerHarness} />
+                    <div className="max-h-32 overflow-hidden">
+                      <MarkdownView content={entry.item.response} className="md-prose-bubble" />
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })(),
+          document.body,
+        )}
+    </div>
+  );
+}

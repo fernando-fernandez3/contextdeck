@@ -362,6 +362,7 @@ export function createContextDeckMcpServer(
         harness: harness ?? 'mcp',
         sessionId: input.sessionId ?? undefined,
       });
+      await store.writeLiveContextMirror(slug).catch(() => {});
       onMutate?.(slug);
       return {
         content: [{ type: 'text', text: JSON.stringify(decision, null, 2) }],
@@ -923,6 +924,60 @@ export function createContextDeckMcpServer(
             text: JSON.stringify(snapshot, null, 2),
           },
         ],
+      };
+    },
+  );
+
+  server.registerTool(
+    'annotation_list',
+    {
+      title: 'List Human Annotations & Change Requests',
+      description:
+        'List pinned notes, inline Q&A questions, and pending change requests submitted from the ContextDeck UI.',
+      inputSchema: {
+        board: z.string().optional(),
+        sessionId: z.string().optional(),
+        status: z.enum(['open', 'running', 'answered', 'resolved', 'error']).optional(),
+      },
+    },
+    async ({ board, sessionId, status }) => {
+      const slug = await resolveSlug(board, sessionId);
+      const list = await store.listAnnotations(slug);
+      const filtered = status ? list.filter((a) => a.status === status) : list;
+      return {
+        content: [{ type: 'text', text: JSON.stringify(filtered, null, 2) }],
+      };
+    },
+  );
+
+  server.registerTool(
+    'annotation_resolve',
+    {
+      title: 'Reply to or Resolve a Human Annotation',
+      description:
+        'Post an answer or resolution summary back to a human highlight/region annotation in ContextDeck.',
+      inputSchema: {
+        board: z.string().optional(),
+        sessionId: z.string().optional(),
+        id: z.string().min(1),
+        response: z.string().min(1),
+        status: z.enum(['answered', 'resolved']).default('resolved'),
+        resultingDecisionId: z.string().nullable().optional(),
+        harness: z.string().optional(),
+      },
+    },
+    async ({ board, sessionId, id, response, status, resultingDecisionId, harness }) => {
+      const slug = await resolveSlug(board, sessionId);
+      const updated = await store.updateAnnotation(
+        slug,
+        id,
+        { status, response, resultingDecisionId: resultingDecisionId ?? null, error: null },
+        { type: 'agent', harness: harness ?? 'mcp', ...(sessionId ? { sessionId } : {}) },
+      );
+      await store.writeLiveContextMirror(slug).catch(() => {});
+      onMutate?.(slug);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(updated, null, 2) }],
       };
     },
   );

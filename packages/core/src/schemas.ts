@@ -79,6 +79,8 @@ export const BoardConfigSchema = z.object({
   title: z.string().min(1),
   description: z.string().default(''),
   revision: z.number().int().min(1).default(1),
+  projectPath: z.string().optional(),
+  autoBackfill: z.boolean().default(false),
   lenses: z.array(LensConfigSchema).default(DEFAULT_LENSES),
   parentBoard: BoardSlugSchema.nullable().optional(),
   paths: z.array(BoardPathGlobSchema).max(100).optional(),
@@ -106,6 +108,9 @@ export const SessionMetadataSchema = z.object({
   status: SessionStatusSchema.default('active'),
   summary: z.string().default(''),
   focusFiles: z.array(z.string()).default([]),
+  source: z.enum(['manual', 'discovered']).default('manual'),
+  model: z.string().optional(),
+  branchReason: z.string().optional(),
   createdAt: IsoDateTimeSchema,
   updatedAt: IsoDateTimeSchema,
 });
@@ -127,6 +132,9 @@ export const LegacySessionFileSchema = z.object({
   status: SessionStatusSchema.default('active'),
   summary: z.string().default(''),
   focusFiles: z.array(z.string()).default([]),
+  source: z.enum(['manual', 'discovered']).default('manual'),
+  model: z.string().optional(),
+  branchReason: z.string().optional(),
   lastSyncedRevision: z.number().int().min(0).optional(),
   createdAt: IsoDateTimeSchema,
   updatedAt: IsoDateTimeSchema,
@@ -157,6 +165,9 @@ export const SessionSchema = z.object({
   status: SessionStatusSchema.default('active'),
   summary: z.string().default(''),
   focusFiles: z.array(z.string()).default([]),
+  source: z.enum(['manual', 'discovered']).default('manual'),
+  model: z.string().optional(),
+  branchReason: z.string().optional(),
   lastSyncedRevision: z.number().int().min(0).default(1),
   lastActiveAt: IsoDateTimeSchema.optional(),
   createdAt: IsoDateTimeSchema,
@@ -456,6 +467,69 @@ export const BoardEventSchema = z.object({
 
 export type BoardEvent = z.infer<typeof BoardEventSchema>;
 
+export const AnnotationKindSchema = z.enum(['note', 'question', 'change_request']);
+export type AnnotationKind = z.infer<typeof AnnotationKindSchema>;
+
+export const AnnotationStatusSchema = z.enum(['open', 'running', 'answered', 'resolved', 'error']);
+export type AnnotationStatus = z.infer<typeof AnnotationStatusSchema>;
+
+export const AnnotationRegionSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+  width: z.number(),
+  height: z.number(),
+});
+
+export const AnnotationSchema = z.object({
+  id: EntityIdSchema,
+  kind: AnnotationKindSchema,
+  status: AnnotationStatusSchema.default('open'),
+  lens: z.string().max(100).default('brief'),
+  selectedText: z.string().max(20 * 1024).default(''),
+  regionLabel: z.string().max(500).default(''),
+  regionRect: AnnotationRegionSchema.nullable().optional(),
+  prompt: z.string().min(1).max(20 * 1024),
+  response: z.string().max(200 * 1024).default(''),
+  error: z.string().max(5000).optional(),
+  runnerHarness: z.string().max(100).default('auto'),
+  targetSessionId: EntityIdSchema.nullable().optional(),
+  resultingDecisionId: EntityIdSchema.nullable().optional(),
+  savedToMastery: z.boolean().default(false),
+  createdAt: IsoDateTimeSchema,
+  updatedAt: IsoDateTimeSchema,
+});
+
+export type Annotation = z.infer<typeof AnnotationSchema>;
+
+export const DepthBriefSectionSchema = z.object({
+  id: z.string().min(1).max(120),
+  title: z.string().min(1).max(300),
+  glance: z.array(z.string().max(1000)).max(20).default([]),
+  detail: z.string().max(50 * 1024).default(''),
+  deep: z.string().max(100 * 1024).optional(),
+  linkedDecisionIds: z.array(EntityIdSchema).max(100).default([]),
+});
+
+export type DepthBriefSection = z.infer<typeof DepthBriefSectionSchema>;
+
+export const BackfillJobStatusSchema = z.enum(['queued', 'running', 'completed', 'error']);
+export type BackfillJobStatus = z.infer<typeof BackfillJobStatusSchema>;
+
+export const BackfillJobSchema = z.object({
+  id: EntityIdSchema,
+  status: BackfillJobStatusSchema.default('queued'),
+  targetType: z.enum(['media', 'diagram', 'session', 'live_context']),
+  targetId: z.string().min(1).max(200),
+  targetTitle: z.string().min(1).max(300),
+  triggerReason: z.string().max(2000).default(''),
+  summary: z.string().max(2000).optional(),
+  error: z.string().max(2000).optional(),
+  startedAt: IsoDateTimeSchema,
+  finishedAt: IsoDateTimeSchema.optional(),
+});
+
+export type BackfillJob = z.infer<typeof BackfillJobSchema>;
+
 // ---------------------------------------------------------------------------
 // Strict per-operation input schemas (E1 amended, D5, D6)
 // Storage-managed fields (filePath, createdAt, updatedAt, id on update,
@@ -471,6 +545,8 @@ export const CreateBoardInputSchema = z
     lenses: z.array(LensConfigSchema).optional(),
     parentBoard: BoardSlugSchema.nullable().optional(),
     paths: z.array(BoardPathGlobSchema).max(100).optional(),
+    projectPath: z.string().max(1000).optional(),
+    autoBackfill: z.boolean().optional(),
     setAsDefault: z.boolean().optional(),
   })
   .strict();
@@ -482,6 +558,8 @@ export const UpdateBoardInputSchema = z
     lenses: z.array(LensConfigSchema).optional(),
     parentBoard: BoardSlugSchema.nullable().optional(),
     paths: z.array(BoardPathGlobSchema).max(100).optional(),
+    projectPath: z.string().max(1000).optional(),
+    autoBackfill: z.boolean().optional(),
     actor: ActorSchema.optional(),
   })
   .strict();
@@ -490,6 +568,45 @@ export const UpdateBriefInputSchema = z
   .object({
     brief: z.string().max(200 * 1024),
     baseRevision: z.number().int().min(1).optional(),
+    actor: ActorSchema.optional(),
+  })
+  .strict();
+
+export const UpdateBriefDepthInputSchema = z
+  .object({
+    sections: z.array(DepthBriefSectionSchema).max(50),
+    actor: ActorSchema.optional(),
+  })
+  .strict();
+
+export const CreateAnnotationInputSchema = z
+  .object({
+    id: EntityIdSchema.optional(),
+    kind: AnnotationKindSchema,
+    status: AnnotationStatusSchema.optional(),
+    lens: z.string().max(100).optional(),
+    selectedText: z.string().max(20 * 1024).optional(),
+    regionLabel: z.string().max(500).optional(),
+    regionRect: AnnotationRegionSchema.nullable().optional(),
+    prompt: z.string().min(1).max(20 * 1024),
+    response: z.string().max(200 * 1024).optional(),
+    runnerHarness: z.string().max(100).optional(),
+    targetSessionId: EntityIdSchema.nullable().optional(),
+    savedToMastery: z.boolean().optional(),
+    dispatch: z.boolean().optional(),
+    actor: ActorSchema.optional(),
+  })
+  .strict();
+
+export const UpdateAnnotationPatchSchema = z
+  .object({
+    status: AnnotationStatusSchema.optional(),
+    prompt: z.string().min(1).max(20 * 1024).optional(),
+    response: z.string().max(200 * 1024).optional(),
+    error: z.string().max(5000).nullable().optional(),
+    runnerHarness: z.string().max(100).optional(),
+    resultingDecisionId: EntityIdSchema.nullable().optional(),
+    savedToMastery: z.boolean().optional(),
     actor: ActorSchema.optional(),
   })
   .strict();
@@ -505,6 +622,9 @@ export const RegisterSessionInputSchema = z
     status: SessionStatusSchema.optional(),
     summary: z.string().max(20 * 1024).optional(),
     focusFiles: z.array(z.string().max(500)).max(200).optional(),
+    source: z.enum(['manual', 'discovered']).optional(),
+    model: z.string().max(200).optional(),
+    branchReason: z.string().max(300).optional(),
     lastSyncedRevision: z.number().int().min(0).optional(),
     actor: ActorSchema.optional(),
   })
@@ -521,6 +641,9 @@ export const UpdateSessionPatchSchema = z
     status: SessionStatusSchema.optional(),
     summary: z.string().max(20 * 1024).optional(),
     focusFiles: z.array(z.string().max(500)).max(200).optional(),
+    source: z.enum(['manual', 'discovered']).optional(),
+    model: z.string().max(200).optional(),
+    branchReason: z.string().max(300).optional(),
     actor: ActorSchema.optional(),
   })
   .strict();
@@ -867,12 +990,15 @@ export interface CatchUpReport {
 export interface BoardSnapshot {
   config: BoardConfig;
   brief: string;
+  briefDepth: DepthBriefSection[];
   sessions: Session[];
   decisions: Decision[];
   tasks: Task[];
   diagrams: Diagram[];
   media: MediaArtifact[];
   quizzes: Quiz[];
+  annotations: Annotation[];
+  backfillJobs: BackfillJob[];
   jobs: PublicRefreshJob[];
   events: BoardEvent[];
   drift: DriftReport;

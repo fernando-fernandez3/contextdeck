@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   Controls,
@@ -6,29 +6,59 @@ import {
   MarkerType,
   Position,
   ReactFlow,
+  useEdgesState,
+  useNodesState,
+  type Connection,
   type Edge,
   type Node,
   type NodeProps,
+  type ReactFlowInstance,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { Plus, RefreshCw, Trash2, X } from 'lucide-react';
-import type { BoardSnapshot, Session, SessionStatus } from '../types';
+import {
+  Check,
+  CheckCircle2,
+  ClipboardCopy,
+  ExternalLink,
+  GitBranch,
+  Link2,
+  Loader2,
+  Radar,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react';
+import type { BoardSnapshot, DiscoveredLocalSession, Session, SessionStatus } from '../types';
+import type { ThemeId, ThemeMode } from '../theme';
 import { api } from '../api';
-import { HarnessBadge, StatusBadge } from './Badge';
+import { isSafeHttpUrl } from '../security';
+import { buildSessionDeltaMarkdown } from '../utils/delta';
+import { DecisionChip, HarnessBadge, StatusBadge } from './Badge';
+import { SectionNotesPin } from './SectionNotesPin';
+import { InfoHint, Tooltip } from './Tooltip';
 
 interface SessionsLensProps {
   snapshot: BoardSnapshot;
+  theme: ThemeMode;
+  themeId: ThemeId;
   onRefresh: () => void;
+  onInspectDecision: (decisionId: string) => void;
+  onNavigateLens: (lens: string) => void;
+  onOpenNote?: (annotationId: string) => void;
 }
 
 interface SessionNodeData extends Record<string, unknown> {
   session: Session;
   behindBy: number;
+  currentRevision: number;
   selected: boolean;
 }
 
 function SessionNodeCard({ data }: NodeProps<Node<SessionNodeData>>) {
-  const { session, behindBy, selected } = data;
+  const { session, behindBy, currentRevision, selected } = data;
   const lag =
     session.status === 'archived' || session.status === 'completed' || session.status === 'idle'
       ? 0
@@ -36,30 +66,63 @@ function SessionNodeCard({ data }: NodeProps<Node<SessionNodeData>>) {
 
   return (
     <div
-      className={`w-64 sm:w-72 rounded-lg border p-3.5 transition cursor-pointer ${
-        selected
-          ? 'border-indigo-500 bg-zinc-900'
-          : 'border-zinc-800 bg-zinc-900 hover:border-zinc-700'
-      }`}
+      className="w-64 sm:w-72 rounded-xl border p-3.5 transition cursor-pointer"
+      style={{
+        background: 'var(--surface)',
+        borderColor: selected ? 'var(--accent)' : 'var(--border-strong)',
+        boxShadow: selected ? '0 0 0 2px var(--accent-soft)' : 'var(--shadow-card)',
+      }}
     >
-      <Handle type="target" position={Position.Top} className="!bg-indigo-400 !w-2.5 !h-2.5" />
-      <div className="flex items-center justify-between gap-2 mb-1.5">
-        <HarnessBadge harness={session.harness} />
+      <Handle
+        type="target"
+        position={Position.Top}
+        title="Drop wire here to set parent"
+        style={{ background: 'var(--accent)', width: 10, height: 10, border: '2px solid var(--surface)' }}
+      />
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <HarnessBadge harness={session.harness} />
+          {session.source === 'discovered' && (
+            <span className="font-mono text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-ink)] font-semibold">
+              local
+            </span>
+          )}
+        </div>
         <StatusBadge status={session.status} />
       </div>
-      <div className="text-sm font-semibold text-zinc-100 leading-snug mb-1">{session.title}</div>
-      {session.summary && (
-        <p className="text-[11px] text-zinc-400 line-clamp-2 leading-relaxed">{session.summary}</p>
+      <div className="text-sm font-semibold text-[var(--ink)] leading-snug mb-1">
+        {session.title}
+      </div>
+      {session.branchReason && (
+        <div className="mb-1 inline-flex items-center gap-1 font-mono text-[10px] text-[var(--accent-ink)]">
+          <GitBranch className="w-2.5 h-2.5" /> {session.branchReason}
+        </div>
       )}
-      <div className="mt-2.5 pt-2 border-t border-zinc-800 flex items-center justify-between text-[11px]">
-        <span className="font-mono text-zinc-500 truncate">{session.id}</span>
+      {session.summary && (
+        <p className="text-[11px] text-[var(--ink-2)] line-clamp-2 leading-relaxed">
+          {session.summary}
+        </p>
+      )}
+      <div className="mt-2.5 pt-2 border-t border-[var(--border)] flex items-center justify-between text-[11px] font-mono">
+        <span className="text-[var(--muted)]">{session.id}</span>
         {lag > 0 ? (
-          <span className="text-amber-300 font-medium shrink-0">-{lag}</span>
+          <Tooltip
+            title={`${lag} revision(s) behind`}
+            content={`This AI thread last synced at rev ${session.lastSyncedRevision}, while the board is now at rev ${currentRevision}.`}
+            impact="Before continuing this chat, sync it so the agent sees your latest decisions and edits."
+          >
+            <span className="text-[var(--warn)] font-semibold cursor-help">-{lag} rev</span>
+          </Tooltip>
         ) : (
-          <span className="text-zinc-400 shrink-0">r{session.lastSyncedRevision}</span>
+          <span className="text-[var(--ok)]">r{session.lastSyncedRevision}</span>
         )}
       </div>
-      <Handle type="source" position={Position.Bottom} className="!bg-indigo-400 !w-2.5 !h-2.5" />
+      <Handle
+        type="source"
+        position={Position.Bottom}
+        title="Drag to child session to link"
+        style={{ background: 'var(--accent)', width: 10, height: 10, border: '2px solid var(--surface)' }}
+      />
     </div>
   );
 }
@@ -69,7 +132,9 @@ const nodeTypes = { sessionNode: SessionNodeCard };
 function computeHierarchyLayout(
   sessions: Session[],
   driftBySessionId: Map<string, number>,
+  currentRevision: number,
   selectedId: string | null,
+  _theme: ThemeMode,
 ) {
   const byId = new Map(sessions.map((s) => [s.id, s]));
   const depthMap = new Map<string, number>();
@@ -104,15 +169,19 @@ function computeHierarchyLayout(
       nodes.push({
         id: s.id,
         type: 'sessionNode',
-        position: { x: idx * spacingX - totalWidth / 2 + 320, y: level * 200 + 30 },
+        position: { x: idx * spacingX - totalWidth / 2 + 320, y: level * 205 + 36 },
         data: {
           session: s,
           behindBy: driftBySessionId.get(s.id) ?? 0,
+          currentRevision,
           selected: s.id === selectedId,
         },
       });
     });
   }
+
+  const edgeColor = 'var(--flow-edge)';
+  const relColor = 'var(--muted)';
 
   const edges: Edge[] = [];
   for (const s of sessions) {
@@ -122,8 +191,8 @@ function computeHierarchyLayout(
         source: s.parentSessionId,
         target: s.id,
         animated: s.status === 'active',
-        style: { stroke: '#6366f1', strokeWidth: 1.5 },
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#6366f1' },
+        style: { stroke: edgeColor, strokeWidth: 2 },
+        markerEnd: { type: MarkerType.ArrowClosed, color: edgeColor },
       });
     }
     for (const rel of s.relatedSessionIds) {
@@ -133,9 +202,9 @@ function computeHierarchyLayout(
           source: s.id,
           target: rel,
           label: 'linked',
-          style: { stroke: '#52525b', strokeDasharray: '5 4', strokeWidth: 1.5 },
-          labelStyle: { fill: '#a1a1aa', fontSize: 10 },
-          labelBgStyle: { fill: '#18181b' },
+          style: { stroke: relColor, strokeDasharray: '5 4', strokeWidth: 1.5 },
+          labelStyle: { fill: 'var(--ink-2)', fontSize: 10 },
+          labelBgStyle: { fill: 'var(--surface)' },
         });
       }
     }
@@ -144,26 +213,107 @@ function computeHierarchyLayout(
   return { nodes, edges };
 }
 
-export function SessionsLens({ snapshot, onRefresh }: SessionsLensProps) {
+export function SessionsLens({
+  snapshot,
+  theme,
+  themeId: _themeId,
+  onRefresh,
+  onInspectDecision,
+  onNavigateLens,
+  onOpenNote,
+}: SessionsLensProps) {
   const [selectedId, setSelectedId] = useState<string | null>(snapshot.sessions[0]?.id ?? null);
+  const [filter, setFilter] = useState<'all' | 'open' | 'done'>('all');
   const [showCreate, setShowCreate] = useState(false);
+  const [showDiscover, setShowDiscover] = useState(false);
+  const [discovered, setDiscovered] = useState<DiscoveredLocalSession[]>([]);
+  const [scanning, setScanning] = useState(false);
+  const [linkingRef, setLinkingRef] = useState<string | null>(null);
+  const [cliSyncing, setCliSyncing] = useState(false);
+  const [backfilling, setBackfilling] = useState(false);
+  const [hookFeedback, setHookFeedback] = useState<string | null>(null);
+  const [copiedDelta, setCopiedDelta] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const [newTitle, setNewTitle] = useState('');
-  const [newHarness, setNewHarness] = useState('cursor');
+  const [newHarness, setNewHarness] = useState('claude-code');
   const [newParent, setNewParent] = useState('');
   const [newSummary, setNewSummary] = useState('');
   const [newRef, setNewRef] = useState('');
 
-  const selectedSession = snapshot.sessions.find((s) => s.id === selectedId) ?? null;
+  const filteredSessions = useMemo(() => {
+    if (filter === 'open') {
+      return snapshot.sessions.filter((s) => s.status === 'active' || s.status === 'paused');
+    }
+    if (filter === 'done') {
+      return snapshot.sessions.filter((s) => s.status === 'completed' || s.status === 'archived');
+    }
+    return snapshot.sessions;
+  }, [snapshot.sessions, filter]);
 
   const driftBySessionId = useMemo(
     () => new Map(snapshot.drift.driftedSessions.map((d) => [d.sessionId, d.behindBy])),
     [snapshot.drift.driftedSessions],
   );
 
-  const { nodes, edges } = useMemo(
-    () => computeHierarchyLayout(snapshot.sessions, driftBySessionId, selectedId),
-    [snapshot.sessions, driftBySessionId, selectedId],
+  const selectedSession = snapshot.sessions.find((s) => s.id === selectedId) ?? null;
+
+  const computed = useMemo(
+    () =>
+      computeHierarchyLayout(
+        filteredSessions,
+        driftBySessionId,
+        snapshot.config.revision,
+        selectedId,
+        theme,
+      ),
+    [filteredSessions, driftBySessionId, snapshot.config.revision, selectedId, theme],
+  );
+
+  const [nodes, setNodes, onNodesChange] = useNodesState<Node<SessionNodeData>>(computed.nodes);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(computed.edges);
+  const rfInstance = useRef<ReactFlowInstance<Node<SessionNodeData>, Edge> | null>(null);
+
+  // Sync incoming board/selection changes cleanly while preserving ReactFlow's measured dimensions
+  useEffect(() => {
+    setNodes((prev) => {
+      const prevById = new Map(prev.map((n) => [n.id, n]));
+      return computed.nodes.map((nextNode) => {
+        const existing = prevById.get(nextNode.id);
+        if (!existing) return nextNode;
+        return {
+          ...existing,
+          position: nextNode.position,
+          data: nextNode.data,
+        };
+      });
+    });
+    setEdges(computed.edges);
+  }, [computed, setNodes, setEdges]);
+
+  // Auto-refit view whenever the set of visible session IDs changes
+  const visibleIdsKey = useMemo(
+    () => filteredSessions.map((s) => s.id).sort().join(','),
+    [filteredSessions],
+  );
+  useEffect(() => {
+    if (!rfInstance.current) return;
+    const t = setTimeout(() => {
+      rfInstance.current?.fitView({ padding: 0.22, duration: 220 });
+    }, 60);
+    return () => clearTimeout(t);
+  }, [visibleIdsKey]);
+
+  // Dragging bottom handle -> top handle actually re-parents the child session
+  const handleConnect = useCallback(
+    async (conn: Connection) => {
+      if (!conn.source || !conn.target || conn.source === conn.target) return;
+      await api.updateSession(snapshot.config.slug, conn.target, {
+        parentSessionId: conn.source,
+      });
+      onRefresh();
+    },
+    [snapshot.config.slug, onRefresh],
   );
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -190,9 +340,89 @@ export function SessionsLens({ snapshot, onRefresh }: SessionsLensProps) {
     onRefresh();
   };
 
+  const handleCopyDeltaAndSync = async () => {
+    if (!selectedSession) return;
+    const md = buildSessionDeltaMarkdown(snapshot, selectedSession);
+    try {
+      await navigator.clipboard.writeText(md);
+    } catch {
+      // ignore clipboard errors
+    }
+    setCopiedDelta(true);
+    setTimeout(() => setCopiedDelta(false), 2000);
+    await api.syncSession(snapshot.config.slug, selectedSession.id);
+    onRefresh();
+  };
+
+  const handleOpenDiscover = async () => {
+    setShowDiscover(true);
+    setScanning(true);
+    try {
+      const res = await api.discoverLocalSessions(snapshot.config.slug);
+      setDiscovered(res.discovered);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleLinkRealSession = async (item: DiscoveredLocalSession) => {
+    setLinkingRef(item.externalRef);
+    try {
+      await api.linkDiscoveredSessions(snapshot.config.slug, {
+        externalRefs: [item.externalRef],
+        branchReason: item.branchReason,
+      });
+      const res = await api.discoverLocalSessions(snapshot.config.slug);
+      setDiscovered(res.discovered);
+      onRefresh();
+    } finally {
+      setLinkingRef(null);
+    }
+  };
+
+  const handleCliSync = async () => {
+    if (!selectedSession) return;
+    setCliSyncing(true);
+    try {
+      await api.cliSyncSession(snapshot.config.slug, selectedSession.id);
+      onRefresh();
+    } finally {
+      setCliSyncing(false);
+    }
+  };
+
+  const handleToggleAutoBackfill = async () => {
+    const nextVal = !(snapshot.config.autoBackfill ?? false);
+    await api.updateBoardConfig(snapshot.config.slug, { autoBackfill: nextVal });
+    onRefresh();
+  };
+
+  const handleRunBackfillAll = async () => {
+    setBackfilling(true);
+    try {
+      await api.runBackfill(snapshot.config.slug, {
+        reason: 'Manual backfill all from Sessions',
+        pushToCliSessions: true,
+      });
+      onRefresh();
+    } finally {
+      setBackfilling(false);
+    }
+  };
+
+  const handleInstallHooks = async () => {
+    const res = await api.installAutoSyncHooks(snapshot.config.slug);
+    setHookFeedback(
+      res.updatedFiles.length > 0
+        ? `Wired auto-read into ${res.updatedFiles.map((f) => f.split('/').pop()).join(', ')}`
+        : 'LIVE_CONTEXT.md refreshed (hooks already wired or no CLAUDE.md/AGENTS.md in repo)',
+    );
+    setTimeout(() => setHookFeedback(null), 5000);
+  };
+
   const handleSync = async () => {
     if (!selectedSession) return;
-    await api.syncSession(snapshot.config.slug, selectedSession.id, snapshot.config.revision);
+    await api.syncSession(snapshot.config.slug, selectedSession.id);
     onRefresh();
   };
 
@@ -200,116 +430,326 @@ export function SessionsLens({ snapshot, onRefresh }: SessionsLensProps) {
     if (!selectedSession) return;
     await api.deleteSession(snapshot.config.slug, selectedSession.id);
     setSelectedId(null);
+    setConfirmDelete(false);
     onRefresh();
   };
 
+  const producedDecisions = selectedSession
+    ? snapshot.decisions.filter((d) => d.sessionId === selectedSession.id)
+    : [];
+  const producedMedia = selectedSession
+    ? snapshot.media.filter((m) => m.sessionId === selectedSession.id)
+    : [];
+
+  const selectedLag =
+    selectedSession &&
+    selectedSession.status !== 'completed' &&
+    selectedSession.status !== 'archived' &&
+    selectedSession.status !== 'idle'
+      ? Math.max(0, snapshot.config.revision - selectedSession.lastSyncedRevision)
+      : 0;
+
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <h2 className="text-sm font-semibold text-zinc-100">
-          Sessions ({snapshot.sessions.length})
-        </h2>
-        <button
-          type="button"
-          onClick={() => setShowCreate(true)}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white transition"
-        >
-          <Plus className="w-3.5 h-3.5" /> Register session
-        </button>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-bold tracking-tight text-[var(--ink)] flex items-center gap-2">
+            <GitBranch className="w-4 h-4 text-[var(--accent-ink)]" />
+            Real Sessions &amp; Seamless Backfill
+            {onOpenNote && (
+              <SectionNotesPin
+                regionIds={['sessions-graph', 'sessions-detail', 'sessions']}
+                annotations={snapshot.annotations ?? []}
+                onOpenNote={onOpenNote}
+              />
+            )}
+          </h1>
+          <p className="text-xs text-[var(--ink-2)] mt-0.5">
+            Track real local Antigravity, Claude Code &amp; Codex branches. Decisions automatically backfill LIVE_CONTEXT.md, stale docs, and sibling threads.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5">
+            {([
+              ['all', 'All'],
+              ['open', 'Active / Paused'],
+              ['done', 'Completed'],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                onClick={() => setFilter(key)}
+                className="px-2.5 py-1 rounded-md text-[11px] font-medium transition"
+                style={{
+                  background: filter === key ? 'var(--surface)' : 'transparent',
+                  color: filter === key ? 'var(--ink)' : 'var(--muted)',
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <button
+            onClick={() => void handleOpenDiscover()}
+            className="cd-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs"
+          >
+            <Radar className="w-3.5 h-3.5" /> Scan Local Sessions
+          </button>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div className="lg:col-span-8 h-[360px] sm:h-[560px] rounded-lg border border-zinc-800 bg-zinc-950 overflow-hidden">
+      {/* Seamless Auto-Backfill Control Strip */}
+      <div className="cd-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
+          <Tooltip
+            title="Seamless Auto-Backfill"
+            content="When ON, superseding a decision automatically refreshes .contextdeck/LIVE_CONTEXT.md and triggers background CLI updates for stale cheat sheets and Mermaid diagrams."
+          >
+            <button
+              type="button"
+              onClick={() => void handleToggleAutoBackfill()}
+              className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-medium transition"
+              style={
+                (snapshot.config.autoBackfill ?? false)
+                  ? {
+                      background: 'var(--ok-soft)',
+                      borderColor: 'var(--ok-border)',
+                      color: 'var(--ok)',
+                    }
+                  : {
+                      background: 'var(--surface-2)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--muted)',
+                    }
+              }
+            >
+              <Zap className="w-3.5 h-3.5" />
+              Auto-Backfill: {(snapshot.config.autoBackfill ?? false) ? 'ON' : 'OFF'}
+            </button>
+          </Tooltip>
+
+          <span className="text-xs text-[var(--ink-2)]">
+            Shared mirror: <code className="font-mono text-[11px] text-[var(--accent-ink)]">.contextdeck/LIVE_CONTEXT.md</code>
+          </span>
+          {hookFeedback && (
+            <span className="text-[11px] text-[var(--ok)] font-medium">{hookFeedback}</span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Tooltip
+            title="Wire Agent Auto-Read Hooks"
+            content="Adds a 3-line pointer to CLAUDE.md / AGENTS.md so sibling Claude Code, Codex, and Antigravity chats automatically read LIVE_CONTEXT.md before making changes."
+          >
+            <button
+              type="button"
+              onClick={() => void handleInstallHooks()}
+              className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
+            >
+              <Link2 className="w-3.5 h-3.5" /> Wire Hooks
+            </button>
+          </Tooltip>
+          <button
+            type="button"
+            disabled={backfilling}
+            onClick={() => void handleRunBackfillAll()}
+            className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
+          >
+            {backfilling ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5 text-[var(--accent-ink)]" />
+            )}
+            Backfill All Now
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        <div
+          data-cd-region="sessions-graph"
+          className="xl:col-span-8 h-[580px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] overflow-hidden relative"
+        >
+          <button
+            type="button"
+            data-cd-ignore="true"
+            onClick={() => rfInstance.current?.fitView({ padding: 0.22, duration: 240 })}
+            className="cd-btn-secondary absolute top-3 right-3 z-10 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px]"
+            title="Center and fit all session cards in view"
+          >
+            <RotateCcw className="w-3 h-3" /> Reset View
+          </button>
+
           <ReactFlow
             nodes={nodes}
             edges={edges}
             nodeTypes={nodeTypes}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onInit={(instance) => {
+              rfInstance.current = instance;
+              requestAnimationFrame(() => instance.fitView({ padding: 0.22 }));
+            }}
             fitView
-            onNodeClick={(_, node) => setSelectedId(node.id)}
+            fitViewOptions={{ padding: 0.22 }}
+            minZoom={0.45}
+            maxZoom={1.6}
+            zoomOnScroll={false}
+            translateExtent={[
+              [-320, -220],
+              [1320, 920],
+            ]}
+            onConnect={(c) => void handleConnect(c)}
+            onNodeClick={(_, node) => {
+              setSelectedId(node.id);
+              setConfirmDelete(false);
+            }}
             proOptions={{ hideAttribution: true }}
           >
-            <Background color="var(--cd-border)" gap={20} />
+            <Background color="var(--dot-grid)" gap={22} />
             <Controls className="cd-flow-controls" />
           </ReactFlow>
         </div>
 
-        <div className="lg:col-span-4 rounded-lg border border-zinc-800 bg-zinc-900 p-4 space-y-4 lg:h-[560px] overflow-y-auto">
+        <div
+          data-cd-region="sessions-detail"
+          className="cd-card xl:col-span-4 rounded-xl p-5 space-y-4 h-[580px] overflow-y-auto"
+        >
           {selectedSession ? (
             <>
               <div className="flex items-start justify-between gap-2">
-                <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2">
                     <HarnessBadge harness={selectedSession.harness} />
                     <StatusBadge status={selectedSession.status} />
                   </div>
-                  <h3 className="text-sm font-semibold text-zinc-100">{selectedSession.title}</h3>
-                  <div className="font-mono text-[11px] text-zinc-500">{selectedSession.id}</div>
+                  <h3 className="text-sm font-semibold text-[var(--ink)]">{selectedSession.title}</h3>
+                  <div className="font-mono text-[11px] text-[var(--muted)]">{selectedSession.id}</div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleDelete()}
-                  className="p-1.5 text-zinc-500 hover:text-rose-400 rounded-md hover:bg-zinc-800 shrink-0"
-                  title="Delete"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-3 flex items-center justify-between gap-2">
-                <div className="text-xs">
-                  <div className="text-zinc-400">Revision</div>
-                  <div className="font-mono text-zinc-200 mt-0.5">
-                    rev {selectedSession.lastSyncedRevision} / {snapshot.config.revision}
+                {confirmDelete ? (
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() => void handleDelete()}
+                      className="px-2 py-1 rounded text-[11px] font-semibold bg-[var(--danger-soft)] border border-[var(--danger-border)] text-[var(--danger)]"
+                    >
+                      Delete
+                    </button>
+                    <button
+                      onClick={() => setConfirmDelete(false)}
+                      className="cd-btn-ghost px-1.5 py-1 rounded text-[11px]"
+                    >
+                      Cancel
+                    </button>
                   </div>
+                ) : (
+                  <button
+                    onClick={() => setConfirmDelete(true)}
+                    className="cd-btn-ghost p-1.5 rounded-md hover:text-[var(--danger)]"
+                    title="Delete session"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="cd-well rounded-lg p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="inline-flex items-center gap-1.5 text-[var(--muted)]">
+                    Context Revision
+                    <InfoHint
+                      title="What is Context Revision?"
+                      content="Shows which board version this AI chat last saw vs. the current board revision. If a thread is behind, it doesn't know about recent decisions or changes yet."
+                      impact="Local CLI agents read the latest board automatically on dispatch; use Copy Missed Delta only for manual browser chats."
+                    />
+                  </span>
+                  <span className="font-mono font-semibold text-[var(--ink)]">
+                    rev {selectedSession.lastSyncedRevision} / {snapshot.config.revision}
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleSync()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-xs text-zinc-100"
-                >
-                  <RefreshCw className="w-3 h-3" /> Sync
-                </button>
+                {selectedLag > 0 ? (
+                  <div className="space-y-2">
+                    <button
+                      disabled={cliSyncing}
+                      onClick={() => void handleCliSync()}
+                      className="cd-btn-primary w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs disabled:opacity-50"
+                    >
+                      {cliSyncing ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" /> Syncing via {selectedSession.harness}...
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="w-3.5 h-3.5" /> Sync Context Automatically
+                        </>
+                      )}
+                    </button>
+                    {!selectedSession.externalRef && (
+                      <button
+                        onClick={() => void handleCopyDeltaAndSync()}
+                        className="cd-btn-ghost w-full inline-flex items-center justify-center gap-1.5 px-2 py-1 rounded-md text-[11px]"
+                      >
+                        {copiedDelta ? (
+                          <>
+                            <Check className="w-3 h-3" /> Copied Delta
+                          </>
+                        ) : (
+                          <>
+                            <ClipboardCopy className="w-3 h-3" /> Copy Delta (web chat)
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => void handleSync()}
+                    className="cd-btn-secondary w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs"
+                  >
+                    <RefreshCw className="w-3 h-3" /> Synced to Latest
+                  </button>
+                )}
               </div>
 
-              <div className="space-y-1.5">
-                <label className="block text-[11px] uppercase tracking-wider text-zinc-400">
-                  Status
-                </label>
-                <select
-                  value={selectedSession.status}
-                  onChange={(e) => void handleUpdateField({ status: e.target.value as SessionStatus })}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
-                >
-                  <option value="active">active</option>
-                  <option value="idle">idle</option>
-                  <option value="paused">paused</option>
-                  <option value="completed">completed</option>
-                  <option value="archived">archived</option>
-                </select>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label className="block text-[10px] font-mono uppercase tracking-wider text-[var(--muted)]">
+                    Status
+                  </label>
+                  <select
+                    value={selectedSession.status}
+                    onChange={(e) => void handleUpdateField({ status: e.target.value as SessionStatus })}
+                    className="cd-input w-full rounded-lg px-2 py-1.5 text-xs"
+                  >
+                    <option value="active">active</option>
+                    <option value="idle">idle</option>
+                    <option value="paused">paused</option>
+                    <option value="completed">completed</option>
+                    <option value="archived">archived</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-[10px] font-mono uppercase tracking-wider text-[var(--muted)]">
+                    Parent Session
+                  </label>
+                  <select
+                    value={selectedSession.parentSessionId ?? ''}
+                    onChange={(e) => void handleUpdateField({ parentSessionId: e.target.value || null })}
+                    className="cd-input w-full rounded-lg px-2 py-1.5 text-xs"
+                  >
+                    <option value="">(Root)</option>
+                    {snapshot.sessions
+                      .filter((s) => s.id !== selectedSession.id)
+                      .map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.title}
+                        </option>
+                      ))}
+                  </select>
+                </div>
               </div>
 
-              <div className="space-y-1.5">
-                <label className="block text-[11px] uppercase tracking-wider text-zinc-400">
-                  Parent
-                </label>
-                <select
-                  value={selectedSession.parentSessionId ?? ''}
-                  onChange={(e) => void handleUpdateField({ parentSessionId: e.target.value || null })}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
-                >
-                  <option value="">None</option>
-                  {snapshot.sessions
-                    .filter((s) => s.id !== selectedSession.id)
-                    .map((s) => (
-                      <option key={s.id} value={s.id}>
-                        [{s.harness}] {s.title}
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="block text-[11px] uppercase tracking-wider text-zinc-400">
+              <div className="space-y-1">
+                <label className="block text-[10px] font-mono uppercase tracking-wider text-[var(--muted)]">
                   Summary
                 </label>
                 <textarea
@@ -320,30 +760,68 @@ export function SessionsLens({ snapshot, onRefresh }: SessionsLensProps) {
                       void handleUpdateField({ summary: e.target.value });
                     }
                   }}
-                  rows={4}
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500"
+                  rows={3}
+                  className="cd-input w-full rounded-lg p-2.5 text-xs leading-relaxed"
                 />
               </div>
 
+              {(producedDecisions.length > 0 || producedMedia.length > 0) && (
+                <div className="space-y-2 pt-2 border-t border-[var(--border)]">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--muted)] font-semibold">
+                    Produced in This Thread
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {producedDecisions.map((d) => (
+                      <DecisionChip
+                        key={d.id}
+                        id={d.id}
+                        decisions={snapshot.decisions}
+                        onInspect={onInspectDecision}
+                      />
+                    ))}
+                    {producedMedia.map((m) => (
+                      <button
+                        key={m.id}
+                        onClick={() => onNavigateLens('media')}
+                        className="text-[11px] px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-2)] text-[var(--ink-2)] hover:text-[var(--ink)]"
+                      >
+                        {m.kind}: {m.title}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {selectedSession.externalRef && (
                 <div className="text-xs">
-                  <span className="text-zinc-500">Ref: </span>
-                  <span className="font-mono text-zinc-300 break-all">
-                    {selectedSession.externalRef}
-                  </span>
+                  <span className="text-[var(--muted)]">External Ref: </span>
+                  {isSafeHttpUrl(selectedSession.externalRef) ? (
+                    <a
+                      href={selectedSession.externalRef}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-[var(--accent-ink)] underline break-all"
+                    >
+                      {selectedSession.externalRef} <ExternalLink className="w-3 h-3" />
+                    </a>
+                  ) : (
+                    <span className="font-mono text-[var(--ink-2)] break-all">
+                      {selectedSession.externalRef}
+                    </span>
+                  )}
                 </div>
               )}
 
               {selectedSession.focusFiles.length > 0 && (
-                <div>
-                  <div className="text-[11px] uppercase tracking-wider text-zinc-400 mb-1.5">
-                    Focus files
+                <div className="pt-2 border-t border-[var(--border)]">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--muted)] mb-1.5">
+                    Focus Files
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {selectedSession.focusFiles.map((f) => (
                       <span
                         key={f}
-                        className="font-mono text-[10px] px-2 py-0.5 rounded bg-zinc-950 border border-zinc-800 text-zinc-300 break-all"
+                        className="font-mono text-[10px] px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-2)] text-[var(--ink-2)]"
                       >
                         {f}
                       </span>
@@ -353,60 +831,169 @@ export function SessionsLens({ snapshot, onRefresh }: SessionsLensProps) {
               )}
             </>
           ) : (
-            <div className="text-xs text-zinc-500">No session selected.</div>
+            <div className="text-xs text-[var(--muted)]">Select a session node to inspect or re-parent.</div>
           )}
         </div>
       </div>
 
+      {/* Recent Auto-Backfill Jobs (shown compactly when backfill has run) */}
+      {(snapshot.backfillJobs ?? []).length > 0 && (
+        <div className="cd-card rounded-xl p-4 space-y-2.5">
+          <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted)] font-semibold flex items-center gap-1.5">
+            <Sparkles className="w-3 h-3 text-[var(--accent-ink)]" /> Recent Backfill Activity
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+            {(snapshot.backfillJobs ?? []).slice(0, 6).map((job) => (
+              <div key={job.id} className="cd-well rounded-lg px-3 py-2 space-y-1 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--ink)] truncate">{job.targetTitle}</span>
+                  {job.status === 'running' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-ink)] shrink-0" />
+                  ) : job.status === 'completed' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ok)] shrink-0" />
+                  ) : (
+                    <span className="text-[10px] text-[var(--danger)]">{job.status}</span>
+                  )}
+                </div>
+                <div className="text-[11px] text-[var(--ink-2)] line-clamp-2">
+                  {job.summary || job.error || job.triggerReason}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Real Local Session Discovery Modal */}
+      {showDiscover && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => setShowDiscover(false)}
+        >
+          <div
+            className="cd-card w-full max-w-2xl max-h-[80vh] rounded-xl flex flex-col overflow-hidden"
+            style={{ boxShadow: 'var(--shadow-modal)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border)] bg-[var(--surface-2)]">
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--ink)] flex items-center gap-2">
+                  <Radar className="w-4 h-4 text-[var(--accent-ink)]" /> Discovered Local Sessions
+                </h3>
+                <p className="text-[11px] text-[var(--muted)]">
+                  Scanned live from Antigravity, Claude Code, and Codex transcripts on this machine.
+                </p>
+              </div>
+              <button onClick={() => setShowDiscover(false)} className="cd-btn-ghost p-1 rounded">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              {scanning ? (
+                <div className="py-12 text-center text-xs text-[var(--muted)] flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" /> Scanning local transcripts...
+                </div>
+              ) : discovered.length === 0 ? (
+                <div className="py-12 text-center text-xs text-[var(--muted)]">
+                  No local Antigravity, Claude Code, or Codex transcripts found yet.
+                </div>
+              ) : (
+                discovered.map((item) => (
+                  <div
+                    key={item.externalRef}
+                    className="cd-well rounded-xl p-3.5 flex items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <HarnessBadge harness={item.harness} />
+                        {item.model && (
+                          <span className="font-mono text-[10px] text-[var(--muted)]">{item.model}</span>
+                        )}
+                        {item.branchReason && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-ink)]">
+                            {item.branchReason}
+                          </span>
+                        )}
+                        <span className="font-mono text-[10px] text-[var(--muted)]">
+                          {item.messageCount} turns · {new Date(item.lastActiveAt).toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="text-xs font-semibold text-[var(--ink)]">{item.title}</div>
+                      <div className="font-mono text-[10px] text-[var(--muted)] truncate">
+                        id: {item.externalRef}
+                      </div>
+                    </div>
+                    {item.linkedSessionId ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--ok-soft)] border border-[var(--ok-border)] text-[11px] font-medium text-[var(--ok)] shrink-0">
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Linked
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={linkingRef === item.externalRef}
+                        onClick={() => void handleLinkRealSession(item)}
+                        className="cd-btn-primary px-3 py-1.5 rounded-lg text-xs shrink-0"
+                      >
+                        {linkingRef === item.externalRef ? 'Linking...' : 'Link to Board'}
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {showCreate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <form
             onSubmit={handleCreate}
-            className="w-full max-w-md rounded-lg border border-zinc-800 bg-zinc-900 p-5 space-y-4"
+            className="cd-card w-full max-w-md rounded-xl p-5 space-y-4"
+            style={{ boxShadow: 'var(--shadow-modal)' }}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-zinc-100">Register session</h3>
-              <button type="button" onClick={() => setShowCreate(false)} className="text-zinc-400 hover:text-white">
+              <h3 className="text-sm font-semibold text-[var(--ink)]">Register Session</h3>
+              <button type="button" onClick={() => setShowCreate(false)} className="cd-btn-ghost p-1 rounded">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="space-y-3">
               <div>
-                <label className="block text-xs text-zinc-400 mb-1">Title</label>
+                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Session Title</label>
                 <input
                   required
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
+                  placeholder="e.g. Implement OAuth PKCE flow"
+                  className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1">Harness</label>
+                  <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Harness</label>
                   <select
                     value={newHarness}
                     onChange={(e) => setNewHarness(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100"
+                    className="cd-input w-full rounded-lg px-2.5 py-2 text-xs"
                   >
-                    <option value="cursor">cursor</option>
+                    <option value="antigravity">antigravity</option>
                     <option value="claude-code">claude-code</option>
                     <option value="codex">codex</option>
+                    <option value="cursor">cursor</option>
                     <option value="grok">grok</option>
-                    <option value="windsurf">windsurf</option>
-                    <option value="antigravity">antigravity</option>
-                    <option value="chatgpt">chatgpt</option>
                     <option value="skill">skill</option>
                     <option value="custom">custom</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1">Parent</label>
+                  <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Parent Session</label>
                   <select
                     value={newParent}
                     onChange={(e) => setNewParent(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100"
+                    className="cd-input w-full rounded-lg px-2.5 py-2 text-xs"
                   >
-                    <option value="">None</option>
+                    <option value="">None (Root)</option>
                     {snapshot.sessions.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.title}
@@ -416,35 +1003,32 @@ export function SessionsLens({ snapshot, onRefresh }: SessionsLensProps) {
                 </div>
               </div>
               <div>
-                <label className="block text-xs text-zinc-400 mb-1">Summary</label>
+                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Summary</label>
                 <textarea
                   rows={3}
                   value={newSummary}
                   onChange={(e) => setNewSummary(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
+                  placeholder="What is this thread working on?"
+                  className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
               <div>
-                <label className="block text-xs text-zinc-400 mb-1">External ref (optional)</label>
+                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                  External Thread Ref / URL (optional)
+                </label>
                 <input
                   value={newRef}
                   onChange={(e) => setNewRef(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
+                  placeholder="cursor://... or https://..."
+                  className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
             </div>
             <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowCreate(false)}
-                className="px-3 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-zinc-200"
-              >
+              <button type="button" onClick={() => setShowCreate(false)} className="cd-btn-ghost px-3 py-1.5 rounded-lg text-xs">
                 Cancel
               </button>
-              <button
-                type="submit"
-                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white"
-              >
+              <button type="submit" className="cd-btn-primary px-4 py-1.5 rounded-lg text-xs">
                 Register
               </button>
             </div>

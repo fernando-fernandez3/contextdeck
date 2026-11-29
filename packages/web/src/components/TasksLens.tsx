@@ -1,12 +1,13 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AlertTriangle, Plus, Trash2, X } from 'lucide-react';
 import type { BoardSnapshot, Task, TaskColumn, TaskPriority } from '../types';
 import { api } from '../api';
-import { HarnessBadge, PriorityBadge } from './Badge';
+import { DecisionChip, HarnessBadge, PriorityBadge } from './Badge';
 
 interface TasksLensProps {
   snapshot: BoardSnapshot;
   onRefresh: () => void;
+  onInspectDecision?: (decisionId: string) => void;
 }
 
 const COLUMNS: Array<{ id: TaskColumn; label: string }> = [
@@ -16,9 +17,12 @@ const COLUMNS: Array<{ id: TaskColumn; label: string }> = [
   { id: 'done', label: 'Done' },
 ];
 
-export function TasksLens({ snapshot, onRefresh }: TasksLensProps) {
+export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensProps) {
   const [draggingId, setDraggingId] = useState<string | null>(null);
-  const [showNew, setShowNew] = useState(false);
+  const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
+  const [modalTask, setModalTask] = useState<Task | 'new' | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
   const [title, setTitle] = useState('');
   const [column, setColumn] = useState<TaskColumn>('backlog');
   const [priority, setPriority] = useState<TaskPriority>('medium');
@@ -32,49 +36,123 @@ export function TasksLens({ snapshot, onRefresh }: TasksLensProps) {
       .map((s) => s.artifactId),
   );
 
+  const assignees = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of snapshot.tasks) set.add(t.assignee || 'unassigned');
+    return ['all', ...Array.from(set)];
+  }, [snapshot.tasks]);
+
+  const visibleTasks = useMemo(() => {
+    if (assigneeFilter === 'all') return snapshot.tasks;
+    return snapshot.tasks.filter((t) => (t.assignee || 'unassigned') === assigneeFilter);
+  }, [snapshot.tasks, assigneeFilter]);
+
+  const openNewModal = () => {
+    setTitle('');
+    setColumn('backlog');
+    setPriority('medium');
+    setAssignee('human');
+    setDescription('');
+    setDecisionsRaw('');
+    setConfirmDelete(false);
+    setModalTask('new');
+  };
+
+  const openEditModal = (task: Task) => {
+    setTitle(task.title);
+    setColumn(task.column);
+    setPriority(task.priority);
+    setAssignee(task.assignee);
+    setDescription(task.description);
+    setDecisionsRaw(task.linkedDecisionIds.join(', '));
+    setConfirmDelete(false);
+    setModalTask(task);
+  };
+
   const handleMove = async (task: Task, targetColumn: TaskColumn) => {
     if (task.column === targetColumn) return;
     await api.updateTask(snapshot.config.slug, task.id, { column: targetColumn });
     onRefresh();
   };
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const handleSaveModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
-    await api.createTask(snapshot.config.slug, {
-      title: title.trim(),
-      column,
-      priority,
-      assignee: assignee.trim() || 'unassigned',
-      description: description.trim(),
-      linkedDecisionIds: decisionsRaw
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-    });
-    setTitle('');
-    setDescription('');
-    setDecisionsRaw('');
-    setShowNew(false);
+    if (!title.trim() || !modalTask) return;
+    const linkedDecisionIds = decisionsRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (modalTask === 'new') {
+      await api.createTask(snapshot.config.slug, {
+        title: title.trim(),
+        column,
+        priority,
+        assignee: assignee.trim() || 'unassigned',
+        description: description.trim(),
+        linkedDecisionIds,
+      });
+    } else {
+      await api.updateTask(snapshot.config.slug, modalTask.id, {
+        title: title.trim(),
+        column,
+        priority,
+        assignee: assignee.trim() || 'unassigned',
+        description: description.trim(),
+        linkedDecisionIds,
+      });
+    }
+    setModalTask(null);
+    onRefresh();
+  };
+
+  const handleDelete = async () => {
+    if (!modalTask || modalTask === 'new') return;
+    await api.deleteTask(snapshot.config.slug, modalTask.id);
+    setModalTask(null);
     onRefresh();
   };
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-base font-semibold text-zinc-100">Tasks</h2>
-        <button
-          type="button"
-          onClick={() => setShowNew(true)}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white transition"
-        >
-          <Plus className="w-3.5 h-3.5" /> Add task
-        </button>
+    <div className="space-y-5 min-w-0" data-cd-region="tasks-board">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-bold tracking-tight text-[var(--ink)]">Work Board</h1>
+          <p className="text-xs text-[var(--ink-2)] mt-0.5">
+            Click any card to edit, drag across lanes, or filter by owner.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 max-w-full">
+          <div className="inline-flex flex-wrap rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 max-w-full">
+            {assignees.map((name) => (
+              <button
+                key={name}
+                type="button"
+                onClick={() => setAssigneeFilter(name)}
+                className="px-2.5 py-1 rounded-md text-[11px] font-medium transition"
+                style={{
+                  background: assigneeFilter === name ? 'var(--surface)' : 'transparent',
+                  color: assigneeFilter === name ? 'var(--ink)' : 'var(--muted)',
+                }}
+              >
+                {name === 'all' ? 'All' : name}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={openNewModal}
+            className="cd-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs"
+          >
+            <Plus className="w-3.5 h-3.5" /> New Task
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
         {COLUMNS.map((col) => {
-          const cards = snapshot.tasks.filter((t) => t.column === col.id);
+          const cards = visibleTasks.filter((t) => t.column === col.id);
           return (
             <div
               key={col.id}
@@ -85,13 +163,13 @@ export function TasksLens({ snapshot, onRefresh }: TasksLensProps) {
                 setDraggingId(null);
                 if (task) await handleMove(task, col.id);
               }}
-              className="rounded-lg border border-zinc-800 bg-zinc-900 p-3 min-h-[340px] flex flex-col gap-3 min-w-0"
+              className="cd-well rounded-xl p-3 min-h-[340px] xl:min-h-[460px] flex flex-col gap-3 min-w-0"
             >
-              <div className="flex items-center justify-between px-1">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+              <div className="flex items-center justify-between px-1.5 py-0.5">
+                <h3 className="text-[11px] font-mono font-semibold uppercase tracking-wider text-[var(--ink-2)]">
                   {col.label}
                 </h3>
-                <span className="text-[11px] font-mono text-zinc-400 bg-zinc-950 border border-zinc-800 px-1.5 py-0.5 rounded">
+                <span className="text-[11px] font-mono text-[var(--muted)] bg-[var(--surface)] border border-[var(--border)] px-1.5 py-0.5 rounded">
                   {cards.length}
                 </span>
               </div>
@@ -105,52 +183,41 @@ export function TasksLens({ snapshot, onRefresh }: TasksLensProps) {
                       draggable
                       onDragStart={() => setDraggingId(task.id)}
                       onDragEnd={() => setDraggingId(null)}
-                      className="rounded-lg border border-zinc-800 bg-zinc-950 hover:border-zinc-700 p-3 space-y-2 cursor-grab active:cursor-grabbing transition"
+                      onClick={() => openEditModal(task)}
+                      className="cd-card rounded-lg hover:border-[var(--border-strong)] p-3.5 space-y-2.5 cursor-pointer transition min-w-0"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="font-mono text-[10px] text-zinc-500 truncate">
-                            {task.id}
-                          </span>
-                          <PriorityBadge priority={task.priority} />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await api.deleteTask(snapshot.config.slug, task.id);
-                            onRefresh();
-                          }}
-                          className="text-zinc-500 hover:text-rose-400 shrink-0"
-                          title="Delete task"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
+                        <span className="font-mono text-[10px] text-[var(--muted)] truncate">
+                          {task.id}
+                        </span>
+                        <PriorityBadge priority={task.priority} />
                       </div>
 
-                      <div className="text-xs font-semibold text-zinc-100 leading-snug break-words">
+                      <div className="text-xs font-semibold text-[var(--ink)] leading-snug break-words">
                         {task.title}
                       </div>
 
                       {task.description && (
-                        <p className="text-[11px] text-zinc-400 line-clamp-3 break-words">
+                        <p className="text-[11px] text-[var(--ink-2)] line-clamp-3 leading-relaxed break-words">
                           {task.description}
                         </p>
                       )}
 
                       {isStale && (
-                        <div className="flex items-center gap-1 text-[10px] text-amber-300 bg-zinc-900 border border-zinc-700 rounded px-2 py-1">
+                        <div className="flex items-center gap-1.5 text-[10px] font-medium text-[var(--warn)] bg-[var(--warn-soft)] border border-[var(--warn-border)] rounded px-2 py-1">
                           <AlertTriangle className="w-3 h-3 shrink-0" />
                           Linked decision superseded
                         </div>
                       )}
 
-                      <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-zinc-800">
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border)]">
                         <HarnessBadge harness={task.assignee} />
                         <select
                           aria-label="Move column"
                           value={task.column}
-                          onChange={(e) => handleMove(task, e.target.value as TaskColumn)}
-                          className="rounded bg-zinc-900 border border-zinc-800 text-[10px] text-zinc-300 px-1.5 py-0.5"
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => void handleMove(task, e.target.value as TaskColumn)}
+                          className="cd-input rounded text-[10px] px-1.5 py-0.5 cursor-pointer"
                         >
                           {COLUMNS.map((c) => (
                             <option key={c.id} value={c.id}>
@@ -160,23 +227,18 @@ export function TasksLens({ snapshot, onRefresh }: TasksLensProps) {
                         </select>
                       </div>
 
-                      {(task.linkedDecisionIds.length > 0 || task.linkedSessionIds.length > 0) && (
-                        <div className="flex flex-wrap gap-1 pt-0.5">
+                      {task.linkedDecisionIds.length > 0 && (
+                        <div
+                          className="flex flex-wrap gap-1"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           {task.linkedDecisionIds.map((d) => (
-                            <span
+                            <DecisionChip
                               key={d}
-                              className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-zinc-800 bg-zinc-900 text-indigo-300"
-                            >
-                              {d}
-                            </span>
-                          ))}
-                          {task.linkedSessionIds.map((s) => (
-                            <span
-                              key={s}
-                              className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-zinc-800 bg-zinc-900 text-zinc-400"
-                            >
-                              {s}
-                            </span>
+                              id={d}
+                              decisions={snapshot.decisions}
+                              onInspect={(id) => onInspectDecision?.(id)}
+                            />
                           ))}
                         </div>
                       )}
@@ -189,39 +251,47 @@ export function TasksLens({ snapshot, onRefresh }: TasksLensProps) {
         })}
       </div>
 
-      {showNew && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+      {modalTask && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          onClick={() => setModalTask(null)}
+        >
           <form
-            onSubmit={handleCreate}
-            className="w-full max-w-md rounded-lg border border-zinc-800 bg-zinc-900 p-5 space-y-4"
+            onSubmit={handleSaveModal}
+            onClick={(e) => e.stopPropagation()}
+            className="cd-card w-full max-w-md rounded-xl p-5 space-y-4"
+            style={{ boxShadow: 'var(--shadow-modal)' }}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-zinc-100">Add task</h3>
+              <h3 className="text-sm font-semibold text-[var(--ink)]">
+                {modalTask === 'new' ? 'Create Task' : `Edit ${modalTask.id}`}
+              </h3>
               <button
                 type="button"
-                onClick={() => setShowNew(false)}
-                className="text-zinc-400 hover:text-zinc-100"
+                onClick={() => setModalTask(null)}
+                className="cd-btn-ghost p-1 rounded"
+                aria-label="Close"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="space-y-3">
               <div>
-                <label className="block text-xs text-zinc-400 mb-1">Title</label>
+                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Title</label>
                 <input
                   required
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
+                  className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1">Column</label>
+                  <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Column</label>
                   <select
                     value={column}
                     onChange={(e) => setColumn(e.target.value as TaskColumn)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-2 text-xs text-zinc-100"
+                    className="cd-input w-full rounded-lg px-2 py-2 text-xs"
                   >
                     {COLUMNS.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -231,11 +301,11 @@ export function TasksLens({ snapshot, onRefresh }: TasksLensProps) {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1">Priority</label>
+                  <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Priority</label>
                   <select
                     value={priority}
                     onChange={(e) => setPriority(e.target.value as TaskPriority)}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-2 text-xs text-zinc-100"
+                    className="cd-input w-full rounded-lg px-2 py-2 text-xs"
                   >
                     <option value="low">low</option>
                     <option value="medium">medium</option>
@@ -244,50 +314,76 @@ export function TasksLens({ snapshot, onRefresh }: TasksLensProps) {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1">Assignee</label>
+                  <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Assignee</label>
                   <input
                     value={assignee}
                     onChange={(e) => setAssignee(e.target.value)}
                     placeholder="claude-code"
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-2 text-xs text-zinc-100"
+                    className="cd-input w-full rounded-lg px-2 py-2 text-xs"
                   />
                 </div>
               </div>
               <div>
-                <label className="block text-xs text-zinc-400 mb-1">Description</label>
+                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Description</label>
                 <textarea
                   rows={3}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
+                  className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
               <div>
-                <label className="block text-xs text-zinc-400 mb-1">
+                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">
                   Linked Decisions (optional)
                 </label>
                 <input
                   value={decisionsRaw}
                   onChange={(e) => setDecisionsRaw(e.target.value)}
-                  placeholder="dec_002, dec_003"
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
+                  placeholder="dec_001, dec_002"
+                  className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
             </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowNew(false)}
-                className="px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white"
-              >
-                Add task
-              </button>
+            <div className="flex items-center justify-between gap-2 pt-1">
+              {modalTask !== 'new' ? (
+                confirmDelete ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete()}
+                      className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[var(--danger-soft)] border border-[var(--danger-border)] text-[var(--danger)]"
+                    >
+                      Confirm Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      className="cd-btn-ghost px-2 py-1.5 rounded-lg text-xs"
+                    >
+                      Keep
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="cd-btn-ghost inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs hover:text-[var(--danger)]"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Delete
+                  </button>
+                )
+              ) : (
+                <span />
+              )}
+
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={() => setModalTask(null)} className="cd-btn-ghost px-3 py-1.5 rounded-lg text-xs">
+                  Cancel
+                </button>
+                <button type="submit" className="cd-btn-primary px-4 py-1.5 rounded-lg text-xs">
+                  {modalTask === 'new' ? 'Create Task' : 'Save Changes'}
+                </button>
+              </div>
             </div>
           </form>
         </div>

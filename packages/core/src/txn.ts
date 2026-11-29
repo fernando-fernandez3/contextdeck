@@ -375,7 +375,7 @@ function validateEntitySegments(
   }
 
   if (segments.length === 3) {
-    if (kind === 'rename' && segments[2] === 'brief.md') {
+    if (kind === 'rename' && (segments[2] === 'brief.md' || segments[2] === 'brief.depth.json')) {
       return { isMediaBlob: false, boardSlug: slug };
     }
     throw new CorruptDataError(
@@ -414,6 +414,9 @@ function validateEntitySegments(
     if (id && ENTITY_ID_REGEX.test(id)) return { isMediaBlob: false, boardSlug: slug };
   } else if (subdir === 'jobs') {
     const id = stripSuffix(file, '.yaml');
+    if (id && ENTITY_ID_REGEX.test(id)) return { isMediaBlob: false, boardSlug: slug };
+  } else if (subdir === 'annotations') {
+    const id = stripSuffix(file, '.json');
     if (id && ENTITY_ID_REGEX.test(id)) return { isMediaBlob: false, boardSlug: slug };
   } else if (subdir === 'media') {
     const metaId = stripSuffix(file, '.meta.yaml');

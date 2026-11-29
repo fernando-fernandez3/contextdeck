@@ -16,10 +16,12 @@ import {
   CompleteJobInputSchema,
   ContextDeckError,
   ContextDeckStore,
+  CreateAnnotationInputSchema,
   CreateBoardInputSchema,
   CreateQuizInputSchema,
   CreateRefreshJobInputSchema,
   MediaKindSchema,
+  NotFoundError,
   PatchTaskInputSchema,
   PayloadTooLargeError,
   RecordDecisionInputSchema,
@@ -33,7 +35,9 @@ import {
   RestUpdateDiagramInputSchema,
   SubmitQuizAttemptInputSchema,
   SyncSessionInputSchema,
+  UpdateAnnotationPatchSchema,
   UpdateBoardInputSchema,
+  UpdateBriefDepthInputSchema,
   UpdateBriefInputSchema,
   UpdateDecisionPatchSchema,
   UpdateMediaPatchSchema,
@@ -56,6 +60,20 @@ import {
   type RefreshJobStatus,
 } from '@contextdeck/core';
 import { createContextDeckMcpServer } from './mcp.js';
+import {
+  detectLocalRunners,
+  dispatchAnnotationToLocalRunner,
+  resolveAutoRunner,
+} from './runner.js';
+import {
+  discoverAllLocalSessions,
+  linkDiscoveredSessions,
+} from './session-discovery.js';
+import {
+  installAutoSyncHooks,
+  runSeamlessBackfill,
+  syncSingleSessionViaCli,
+} from './backfill.js';
 import { parseStreamingMultipartUpload } from './multipart.js';
 import { WEB_UI_CSP } from './csp.js';
 import {
@@ -137,21 +155,10 @@ function parseCookies(headerValue: string | undefined): Record<string, string> {
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-async function readByteCountedJson(c: Context, maxBytes = JSON_BODY_LIMIT_BYTES): Promise<unknown> {
-  const ct = (c.req.header('content-type') ?? '').toLowerCase();
-  if (!ct.includes('application/json')) {
-    throw new ContextDeckError(
-      'Unsupported Content-Type: expected application/json.',
-      'UNSUPPORTED_MEDIA_TYPE',
-      415,
-    );
-  }
-
-  const rawBody = c.req.raw.body;
-  if (!rawBody) {
-    throw new ValidationError('Empty JSON request body.');
-  }
-
+async function readByteCountedRawBody(
+  rawBody: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<Buffer> {
   const reader = rawBody.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -167,7 +174,25 @@ async function readByteCountedJson(c: Context, maxBytes = JSON_BODY_LIMIT_BYTES)
     chunks.push(value);
   }
 
-  const combined = Buffer.concat(chunks);
+  return Buffer.concat(chunks);
+}
+
+async function readByteCountedJson(c: Context, maxBytes = JSON_BODY_LIMIT_BYTES): Promise<unknown> {
+  const ct = (c.req.header('content-type') ?? '').toLowerCase();
+  if (!ct.includes('application/json')) {
+    throw new ContextDeckError(
+      'Unsupported Content-Type: expected application/json.',
+      'UNSUPPORTED_MEDIA_TYPE',
+      415,
+    );
+  }
+
+  const rawBody = c.req.raw.body;
+  if (!rawBody) {
+    throw new ValidationError('Empty JSON request body.');
+  }
+
+  const combined = await readByteCountedRawBody(rawBody, maxBytes);
   const text = combined.toString('utf8');
   if (!text.trim()) {
     return {};
@@ -179,6 +204,56 @@ async function readByteCountedJson(c: Context, maxBytes = JSON_BODY_LIMIT_BYTES)
       `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+async function readOptionalJson(
+  c: Context,
+  maxBytes = JSON_BODY_LIMIT_BYTES,
+): Promise<Record<string, unknown>> {
+  const ct = (c.req.header('content-type') ?? '').toLowerCase().trim();
+  if (ct && !ct.includes('application/json')) {
+    throw new ContextDeckError(
+      'Unsupported Content-Type: expected application/json.',
+      'UNSUPPORTED_MEDIA_TYPE',
+      415,
+    );
+  }
+
+  const rawBody = c.req.raw.body;
+  if (!rawBody) {
+    return {};
+  }
+
+  const combined = await readByteCountedRawBody(rawBody, maxBytes);
+  if (combined.byteLength === 0) {
+    return {};
+  }
+
+  if (!ct.includes('application/json')) {
+    throw new ContextDeckError(
+      'Unsupported Content-Type: expected application/json.',
+      'UNSUPPORTED_MEDIA_TYPE',
+      415,
+    );
+  }
+
+  const text = combined.toString('utf8');
+  if (!text.trim()) {
+    return {};
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new ValidationError(
+      `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ValidationError('Invalid request payload: expected JSON object.');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 function parseBodyStrict<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, raw: unknown): T {
@@ -450,6 +525,25 @@ export function createApp(options: AppOptions): {
     });
   });
 
+  // Auto-detect installed local agent CLIs (agy, claude, codex)
+  app.get('/api/runners', async (c) => {
+    const slug = c.req.query('board');
+    const available = detectLocalRunners();
+    let autoDetected: string | null = available[0]?.harness ?? null;
+    let reason = available[0] ? `Default available CLI (${available[0].label})` : 'No local CLI detected';
+    if (store.isInitialized()) {
+      try {
+        const snapshot = await store.getSnapshot(slug || undefined);
+        const resolved = resolveAutoRunner(snapshot, 'auto');
+        autoDetected = resolved.runner?.harness ?? null;
+        reason = resolved.reason;
+      } catch {
+        // ignore if workspace not initialized
+      }
+    }
+    return c.json({ available, autoDetected, reason });
+  });
+
   // Live SSE stream for real-time UI updates
   app.get('/api/events', (c) => {
     return streamSSE(c, async (stream) => {
@@ -520,8 +614,108 @@ export function createApp(options: AppOptions): {
       await readByteCountedJson(c),
     );
     const updated = await store.updateBoard(slug, patch, actor ?? { type: 'human', label: 'web-ui' });
+    await store.writeLiveContextMirror(slug).catch(() => {});
     broadcast('board.changed', slug);
     return c.json(updated);
+  });
+
+  app.patch('/api/boards/:slug/config', async (c) => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const { actor, ...patch } = parseBodyStrict(
+      UpdateBoardInputSchema,
+      await readByteCountedJson(c),
+    );
+    const updated = await store.updateBoard(slug, patch, actor ?? { type: 'human', label: 'web-ui' });
+    await store.writeLiveContextMirror(slug).catch(() => {});
+    broadcast('board.changed', slug);
+    return c.json(updated);
+  });
+
+  app.put('/api/boards/:slug/brief-depth', async (c) => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const body = parseBodyStrict(UpdateBriefDepthInputSchema, await readByteCountedJson(c));
+    const sections = await store.updateBriefDepth(
+      slug,
+      body.sections,
+      body.actor ?? { type: 'human', label: 'web-ui' },
+    );
+    await store.writeLiveContextMirror(slug).catch(() => {});
+    broadcast('board.changed', slug);
+    return c.json({ sections });
+  });
+
+  // Real local session discovery (Antigravity, Claude Code, Codex)
+  app.get('/api/sessions/discover', async (c) => {
+    const rawSlug = c.req.query('board');
+    const slug = rawSlug ? validateBoardSlug(rawSlug) : undefined;
+    const includeInternal = c.req.query('includeInternal') === 'true';
+    const existingSessions = slug ? await store.listSessions(slug).catch(() => []) : [];
+    const discovered = await discoverAllLocalSessions({ includeInternal, existingSessions });
+    return c.json({ discovered });
+  });
+
+  app.post('/api/boards/:slug/sessions/discover-link', async (c) => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const body = await readOptionalJson(c);
+    const res = await linkDiscoveredSessions({
+      store,
+      boardSlug: slug,
+      externalRefs: Array.isArray(body.externalRefs)
+        ? body.externalRefs.filter((r): r is string => typeof r === 'string')
+        : undefined,
+      parentSessionId: typeof body.parentSessionId === 'string' ? body.parentSessionId : undefined,
+      branchReason: typeof body.branchReason === 'string' ? body.branchReason : undefined,
+    });
+    await store.writeLiveContextMirror(slug).catch(() => {});
+    broadcast('board.changed', slug);
+    return c.json(res);
+  });
+
+  app.post('/api/boards/:slug/sessions/:id/cli-sync', async (c) => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const id = validateEntityId(c.req.param('id'), 'sessionId');
+    const job = await syncSingleSessionViaCli({
+      store,
+      boardSlug: slug,
+      sessionId: id,
+      triggerReason: 'Direct CLI session sync',
+      broadcast,
+    });
+    return c.json({ job });
+  });
+
+  // Seamless Auto-Backfill Engine
+  app.post('/api/boards/:slug/backfill/run', async (c) => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const body = await readOptionalJson(c);
+    const res = await runSeamlessBackfill({
+      store,
+      boardSlug: slug,
+      triggerReason: typeof body.reason === 'string' ? body.reason : 'Manual backfill trigger',
+      broadcast,
+      pushToCliSessions: Boolean(body.pushToCliSessions),
+    });
+    return c.json(res);
+  });
+
+  app.post('/api/boards/:slug/hooks/install', async (c) => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const snap = await store.getSnapshot(slug);
+    let candidateDir = store.projectRoot || store.rootDir;
+    if (snap.config.projectPath) {
+      try {
+        const projStat = fs.lstatSync(snap.config.projectPath);
+        const deckStat = fs.lstatSync(path.join(snap.config.projectPath, '.contextdeck'));
+        if (projStat.isDirectory() && !projStat.isSymbolicLink() && deckStat.isDirectory() && !deckStat.isSymbolicLink()) {
+          candidateDir = snap.config.projectPath;
+        }
+      } catch {
+        // Fall back to workspace root if external projectPath does not exist or has no real .contextdeck
+      }
+    }
+    await store.writeLiveContextMirror(slug);
+    const res = await installAutoSyncHooks(candidateDir, slug);
+    return c.json({ projectPath: candidateDir, ...res });
   });
 
   app.get('/api/boards/:slug/context-pack', async (c) => {
@@ -613,7 +807,20 @@ export function createApp(options: AppOptions): {
       await readByteCountedJson(c),
     );
     const decision = await store.recordDecision(slug, input, actor ?? { type: 'human', label: 'web-ui' });
+    await store.writeLiveContextMirror(slug).catch(() => {});
     broadcast('board.changed', slug);
+
+    // Seamless auto-backfill whenever a decision supersedes an older one
+    const snap = await store.getSnapshot(slug);
+    if (snap.config.autoBackfill && decision.supersedes) {
+      void runSeamlessBackfill({
+        store,
+        boardSlug: slug,
+        triggerReason: `${decision.id} superseded ${decision.supersedes}`,
+        broadcast,
+        pushToCliSessions: false,
+      }).catch(() => {});
+    }
     return c.json(decision, 201);
   });
 
@@ -625,7 +832,21 @@ export function createApp(options: AppOptions): {
       await readByteCountedJson(c),
     );
     const decision = await store.updateDecision(slug, id, patch, actor ?? { type: 'human', label: 'web-ui' });
+    await store.writeLiveContextMirror(slug).catch(() => {});
     broadcast('board.changed', slug);
+
+    if (patch.supersedes) {
+      const snap = await store.getSnapshot(slug);
+      if (snap.config.autoBackfill) {
+        void runSeamlessBackfill({
+          store,
+          boardSlug: slug,
+          triggerReason: `${decision.id} superseded ${patch.supersedes}`,
+          broadcast,
+          pushToCliSessions: false,
+        }).catch(() => {});
+      }
+    }
     return c.json(decision);
   });
 
@@ -1006,6 +1227,78 @@ export function createApp(options: AppOptions): {
     });
     const catchUp = await store.getCatchUp(slug, { readerId: body.readerId });
     return c.json({ cursor, catchUp });
+  });
+
+  // 2-Way Annotations (Notes, Inline Q&A, Agent Change Requests)
+  app.post('/api/boards/:slug/annotations', async (c) => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const { actor, dispatch, ...input } = parseBodyStrict(
+      CreateAnnotationInputSchema,
+      await readByteCountedJson(c),
+    );
+    const shouldDispatch =
+      dispatch !== false && (input.kind === 'question' || input.kind === 'change_request');
+    const ann = await store.createAnnotation(
+      slug,
+      {
+        ...input,
+        status: shouldDispatch ? 'running' : input.kind === 'note' ? 'resolved' : 'open',
+      },
+      actor ?? { type: 'human', label: 'web-ui' },
+    );
+    broadcast('board.changed', slug);
+
+    if (shouldDispatch) {
+      void dispatchAnnotationToLocalRunner({
+        store,
+        boardSlug: slug,
+        annotationId: ann.id,
+        preferredHarness: input.runnerHarness,
+        broadcast,
+      }).catch(() => {});
+    }
+    return c.json(ann, 201);
+  });
+
+  app.patch('/api/boards/:slug/annotations/:id', async (c) => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const id = validateEntityId(c.req.param('id'), 'annotationId');
+    const { actor, ...patch } = parseBodyStrict(
+      UpdateAnnotationPatchSchema,
+      await readByteCountedJson(c),
+    );
+    const updated = await store.updateAnnotation(slug, id, patch, actor ?? { type: 'human', label: 'web-ui' });
+    broadcast('board.changed', slug);
+    return c.json(updated);
+  });
+
+  app.post('/api/boards/:slug/annotations/:id/dispatch', async (c) => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const id = validateEntityId(c.req.param('id'), 'annotationId');
+    const body = await readOptionalJson(c);
+    const existing = (await store.listAnnotations(slug)).find((a) => a.id === id);
+    if (!existing) {
+      throw new NotFoundError(`Annotation "${id}" not found.`);
+    }
+    if (existing.kind === 'note') {
+      throw new ValidationError('Personal notes cannot be dispatched to a local runner.');
+    }
+    void dispatchAnnotationToLocalRunner({
+      store,
+      boardSlug: slug,
+      annotationId: id,
+      preferredHarness: typeof body.runnerHarness === 'string' ? body.runnerHarness : undefined,
+      broadcast,
+    }).catch(() => {});
+    return c.json({ dispatched: true, id });
+  });
+
+  app.delete('/api/boards/:slug/annotations/:id', async (c) => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const id = validateEntityId(c.req.param('id'), 'annotationId');
+    await store.deleteAnnotation(slug, id);
+    broadcast('board.changed', slug);
+    return c.json({ deleted: true });
   });
 
   // Human confirmation for stale artifact (AC7.3, D14, D17, H9, H10; old /refresh removed!)

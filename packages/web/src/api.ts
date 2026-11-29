@@ -1,15 +1,21 @@
 import type {
+  Annotation,
+  AnnotationKind,
+  BackfillJob,
   BoardConfig,
   BoardSnapshot,
   CatchUpReport,
   Decision,
+  DepthBriefSection,
   Diagram,
+  DiscoveredLocalSession,
   MediaArtifact,
   MediaKind,
   Quiz,
   QuizAttempt,
   RefreshJob,
   RefreshJobArtifactType,
+  RunnersResponse,
   Session,
   Task,
 } from './types';
@@ -344,5 +350,113 @@ export const api = {
           ...(reason ? { reason } : {}),
         }),
       },
+    ),
+
+  getRunners: (boardSlug?: string) =>
+    req<RunnersResponse>(
+      boardSlug ? `/api/runners?board=${encodeURIComponent(boardSlug)}` : '/api/runners',
+    ),
+
+  createAnnotation: (
+    slug: string,
+    input: {
+      kind: AnnotationKind;
+      lens: string;
+      selectedText?: string;
+      regionLabel?: string;
+      regionRect?: { x: number; y: number; width: number; height: number } | null;
+      prompt: string;
+      runnerHarness?: string;
+      targetSessionId?: string | null;
+      dispatch?: boolean;
+    },
+  ) =>
+    req<Annotation>(`/api/boards/${encodeURIComponent(slug)}/annotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    }),
+
+  updateAnnotation: (slug: string, id: string, patch: Partial<Annotation>) =>
+    req<Annotation>(`/api/boards/${encodeURIComponent(slug)}/annotations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+
+  dispatchAnnotation: (slug: string, id: string, runnerHarness?: string) =>
+    req<{ dispatched: boolean; id: string }>(
+      `/api/boards/${encodeURIComponent(slug)}/annotations/${encodeURIComponent(id)}/dispatch`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runnerHarness }),
+      },
+    ),
+
+  deleteAnnotation: (slug: string, id: string) =>
+    req<{ deleted: boolean }>(
+      `/api/boards/${encodeURIComponent(slug)}/annotations/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  updateBoardConfig: (
+    slug: string,
+    patch: Partial<Pick<BoardConfig, 'title' | 'description' | 'projectPath' | 'autoBackfill'>>,
+  ) =>
+    req<BoardConfig>(`/api/boards/${encodeURIComponent(slug)}/config`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+
+  updateBriefDepth: (slug: string, sections: DepthBriefSection[]) =>
+    req<{ sections: DepthBriefSection[] }>(`/api/boards/${encodeURIComponent(slug)}/brief-depth`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sections }),
+    }),
+
+  discoverLocalSessions: (boardSlug?: string, includeInternal = false) =>
+    req<{ discovered: DiscoveredLocalSession[] }>(
+      `/api/sessions/discover?${new URLSearchParams({
+        ...(boardSlug ? { board: boardSlug } : {}),
+        ...(includeInternal ? { includeInternal: 'true' } : {}),
+      }).toString()}`,
+    ),
+
+  linkDiscoveredSessions: (
+    slug: string,
+    input: { externalRefs?: string[]; parentSessionId?: string | null; branchReason?: string },
+  ) =>
+    req<{ linked: Session[]; totalDiscovered: number }>(
+      `/api/boards/${encodeURIComponent(slug)}/sessions/discover-link`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    ),
+
+  cliSyncSession: (slug: string, id: string) =>
+    req<{ job: BackfillJob }>(
+      `/api/boards/${encodeURIComponent(slug)}/sessions/${encodeURIComponent(id)}/cli-sync`,
+      { method: 'POST' },
+    ),
+
+  runBackfill: (slug: string, options?: { reason?: string; pushToCliSessions?: boolean }) =>
+    req<{ jobs: BackfillJob[]; writtenMirrors: string[] }>(
+      `/api/boards/${encodeURIComponent(slug)}/backfill/run`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(options ?? {}),
+      },
+    ),
+
+  installAutoSyncHooks: (slug: string) =>
+    req<{ projectPath: string; updatedFiles: string[] }>(
+      `/api/boards/${encodeURIComponent(slug)}/hooks/install`,
+      { method: 'POST' },
     ),
 };
