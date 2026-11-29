@@ -603,7 +603,7 @@ export const UpdateAnnotationPatchSchema = z
     status: AnnotationStatusSchema.optional(),
     prompt: z.string().min(1).max(20 * 1024).optional(),
     response: z.string().max(200 * 1024).optional(),
-    error: z.string().max(5000).optional(),
+    error: z.string().max(5000).nullable().optional(),
     runnerHarness: z.string().max(100).optional(),
     resultingDecisionId: EntityIdSchema.nullable().optional(),
     savedToMastery: z.boolean().optional(),

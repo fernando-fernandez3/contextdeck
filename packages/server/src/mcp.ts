@@ -362,6 +362,7 @@ export function createContextDeckMcpServer(
         harness: harness ?? 'mcp',
         sessionId: input.sessionId ?? undefined,
       });
+      await store.writeLiveContextMirror(slug).catch(() => {});
       onMutate?.(slug);
       return {
         content: [{ type: 'text', text: JSON.stringify(decision, null, 2) }],
@@ -970,9 +971,10 @@ export function createContextDeckMcpServer(
       const updated = await store.updateAnnotation(
         slug,
         id,
-        { status, response, resultingDecisionId: resultingDecisionId ?? null },
+        { status, response, resultingDecisionId: resultingDecisionId ?? null, error: null },
         { type: 'agent', harness: harness ?? 'mcp', ...(sessionId ? { sessionId } : {}) },
       );
+      await store.writeLiveContextMirror(slug).catch(() => {});
       onMutate?.(slug);
       return {
         content: [{ type: 'text', text: JSON.stringify(updated, null, 2) }],

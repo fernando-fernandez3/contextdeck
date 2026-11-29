@@ -230,6 +230,17 @@ function cleanCliOutput(raw: string): string {
     .trim();
 }
 
+function resolveRunnerCwd(projectPath: string | undefined, fallback: string): string {
+  if (projectPath) {
+    try {
+      if (fs.statSync(projectPath).isDirectory()) return projectPath;
+    } catch {
+      // fall back
+    }
+  }
+  return fallback;
+}
+
 export async function dispatchAnnotationToLocalRunner(options: {
   store: ContextDeckStore;
   boardSlug: string;
@@ -238,99 +249,110 @@ export async function dispatchAnnotationToLocalRunner(options: {
   broadcast: (type: string, slug?: string | null) => void;
 }): Promise<void> {
   const { store, boardSlug, annotationId, preferredHarness, broadcast } = options;
-  const snapshot = await store.getSnapshot(boardSlug);
-  const ann = snapshot.annotations.find((a) => a.id === annotationId);
-  if (!ann || ann.kind === 'note') return;
+  try {
+    const snapshot = await store.getSnapshot(boardSlug);
+    const ann = snapshot.annotations.find((a) => a.id === annotationId);
+    if (!ann || ann.kind === 'note') return;
 
-  const { runner, sessionExternalRef } = resolveAutoRunner(
-    snapshot,
-    preferredHarness ?? ann.runnerHarness,
-    ann.targetSessionId,
-  );
+    const { runner, sessionExternalRef } = resolveAutoRunner(
+      snapshot,
+      preferredHarness ?? ann.runnerHarness,
+      ann.targetSessionId,
+    );
 
-  if (!runner) {
+    if (!runner) {
+      await store.updateAnnotation(boardSlug, annotationId, {
+        status: 'error',
+        error: 'No local agent CLI (agy, claude, codex) found on PATH.',
+      });
+      broadcast('board.changed', boardSlug);
+      return;
+    }
+
     await store.updateAnnotation(boardSlug, annotationId, {
-      status: 'error',
-      error: 'No local agent CLI (agy, claude, codex) found on PATH.',
+      status: 'running',
+      runnerHarness: runner.harness,
+      error: null,
     });
     broadcast('board.changed', boardSlug);
-    return;
-  }
 
-  await store.updateAnnotation(boardSlug, annotationId, {
-    status: 'running',
-    runnerHarness: runner.harness,
-    error: undefined,
-  });
-  broadcast('board.changed', boardSlug);
+    const cwd = resolveRunnerCwd(snapshot.config.projectPath, store.projectRoot || store.rootDir);
+    const prompt = buildPrompt(snapshot, cwd, ann);
+    const timeoutMs = ann.kind === 'question' ? 120_000 : 300_000;
+    const canResume =
+      ann.kind === 'change_request' &&
+      typeof sessionExternalRef === 'string' &&
+      /^[a-zA-Z0-9_-]{8,}$/.test(sessionExternalRef);
 
-  const prompt = buildPrompt(snapshot, store.rootDir, ann);
-  const timeoutMs = ann.kind === 'question' ? 120_000 : 300_000;
-  const canResume =
-    ann.kind === 'change_request' &&
-    typeof sessionExternalRef === 'string' &&
-    /^[a-zA-Z0-9_-]{8,}$/.test(sessionExternalRef);
+    let result: { code: number; stdout: string; stderr: string };
 
-  let result: { code: number; stdout: string; stderr: string };
-
-  if (runner.harness === 'antigravity') {
-    const baseArgs = ['-p', prompt, '--dangerously-skip-permissions'];
-    if (canResume && sessionExternalRef) {
-      result = await runCliOnce(runner.binaryPath, ['--resume', sessionExternalRef, ...baseArgs], store.rootDir, timeoutMs);
-      if (result.code !== 0) {
-        result = await runCliOnce(runner.binaryPath, baseArgs, store.rootDir, timeoutMs);
+    if (runner.harness === 'antigravity') {
+      const baseArgs = ['-p', prompt, '--dangerously-skip-permissions'];
+      if (canResume && sessionExternalRef) {
+        result = await runCliOnce(runner.binaryPath, ['--resume', sessionExternalRef, ...baseArgs], cwd, timeoutMs);
+        if (result.code !== 0) {
+          result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
+        }
+      } else {
+        result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
+      }
+    } else if (runner.harness === 'claude-code') {
+      const baseArgs =
+        ann.kind === 'question'
+          ? ['-p', prompt]
+          : ['-p', prompt, '--dangerously-skip-permissions'];
+      if (canResume && sessionExternalRef) {
+        result = await runCliOnce(runner.binaryPath, ['--resume', sessionExternalRef, ...baseArgs], cwd, timeoutMs);
+        if (result.code !== 0) {
+          result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
+        }
+      } else {
+        result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
       }
     } else {
-      result = await runCliOnce(runner.binaryPath, baseArgs, store.rootDir, timeoutMs);
-    }
-  } else if (runner.harness === 'claude-code') {
-    const baseArgs =
-      ann.kind === 'question'
-        ? ['-p', prompt]
-        : ['-p', prompt, '--dangerously-skip-permissions'];
-    if (canResume && sessionExternalRef) {
-      result = await runCliOnce(runner.binaryPath, ['--resume', sessionExternalRef, ...baseArgs], store.rootDir, timeoutMs);
-      if (result.code !== 0) {
-        result = await runCliOnce(runner.binaryPath, baseArgs, store.rootDir, timeoutMs);
+      const baseArgs = ann.kind === 'question' ? ['exec', prompt] : ['exec', '--full-auto', prompt];
+      if (canResume && sessionExternalRef) {
+        result = await runCliOnce(runner.binaryPath, ['exec', 'resume', sessionExternalRef, prompt], cwd, timeoutMs);
+        if (result.code !== 0) {
+          result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
+        }
+      } else {
+        result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
       }
-    } else {
-      result = await runCliOnce(runner.binaryPath, baseArgs, store.rootDir, timeoutMs);
     }
-  } else {
-    const baseArgs = ann.kind === 'question' ? ['exec', prompt] : ['exec', '--full-auto', prompt];
-    if (canResume && sessionExternalRef) {
-      result = await runCliOnce(runner.binaryPath, ['exec', 'resume', sessionExternalRef, prompt], store.rootDir, timeoutMs);
-      if (result.code !== 0) {
-        result = await runCliOnce(runner.binaryPath, baseArgs, store.rootDir, timeoutMs);
-      }
+
+    const output = cleanCliOutput(result.stdout);
+    const errOut = cleanCliOutput(result.stderr);
+
+    if (result.code === 0 && output) {
+      await store.updateAnnotation(
+        boardSlug,
+        annotationId,
+        {
+          status: ann.kind === 'question' ? 'answered' : 'resolved',
+          response: output,
+          savedToMastery: ann.kind === 'question' ? true : ann.savedToMastery,
+          error: null,
+        },
+        { type: 'agent', harness: runner.harness, label: runner.cli },
+      );
+      await store.writeLiveContextMirror(boardSlug).catch(() => {});
     } else {
-      result = await runCliOnce(runner.binaryPath, baseArgs, store.rootDir, timeoutMs);
-    }
-  }
-
-  const output = cleanCliOutput(result.stdout);
-  const errOut = cleanCliOutput(result.stderr);
-
-  if (result.code === 0 && output) {
-    await store.updateAnnotation(
-      boardSlug,
-      annotationId,
-      {
-        status: ann.kind === 'question' ? 'answered' : 'resolved',
+      await store.updateAnnotation(boardSlug, annotationId, {
+        status: 'error',
         response: output,
-        savedToMastery: ann.kind === 'question' ? true : ann.savedToMastery,
-        error: undefined,
-      },
-      { type: 'agent', harness: runner.harness, label: runner.cli },
-    );
-    await store.writeLiveContextMirror(boardSlug).catch(() => {});
-  } else {
-    await store.updateAnnotation(boardSlug, annotationId, {
-      status: 'error',
-      response: output,
-      error: errOut || `Runner exited with code ${result.code}`,
-    });
-  }
+        error: errOut || `Runner exited with code ${result.code}`,
+      });
+    }
 
-  broadcast('board.changed', boardSlug);
+    broadcast('board.changed', boardSlug);
+  } catch (err) {
+    await store
+      .updateAnnotation(boardSlug, annotationId, {
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      })
+      .catch(() => {});
+    broadcast('board.changed', boardSlug);
+  }
 }

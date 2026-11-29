@@ -1136,6 +1136,8 @@ export class ContextDeckStore {
       lenses?: LensConfig[];
       parentBoard?: string | null;
       paths?: string[];
+      projectPath?: string;
+      autoBackfill?: boolean;
       setAsDefault?: boolean;
     },
     actor: Actor = DEFAULT_ACTOR,
@@ -1166,6 +1168,8 @@ export class ContextDeckStore {
         title: input.title,
         description: input.description ?? '',
         revision: 1,
+        ...(input.projectPath !== undefined ? { projectPath: input.projectPath } : {}),
+        ...(input.autoBackfill !== undefined ? { autoBackfill: input.autoBackfill } : {}),
         lenses: input.lenses ?? DEFAULT_LENSES,
         ...(input.parentBoard !== undefined ? { parentBoard: input.parentBoard } : {}),
         ...(input.paths !== undefined ? { paths: input.paths } : {}),
@@ -2451,14 +2455,26 @@ export class ContextDeckStore {
     await atomicWriteFile(workspaceMirror, content);
     written.push(workspaceMirror);
 
-    // Only mirror into an external projectPath if it already has a .contextdeck directory
-    if (snap.config.projectPath && existsSync(path.join(snap.config.projectPath, CONTEXTDECK_DIR_NAME))) {
-      const projDeckDir = await canonicalizePath(path.join(snap.config.projectPath, CONTEXTDECK_DIR_NAME));
-      const projMirror = await assertContainedPath(projDeckDir, path.join(projDeckDir, 'LIVE_CONTEXT.md'), {
-        label: 'project LIVE_CONTEXT.md',
-      });
-      await atomicWriteFile(projMirror, content);
-      written.push(projMirror);
+    // Only mirror into an external projectPath if it already has a real (non-symlink) .contextdeck directory
+    if (snap.config.projectPath) {
+      const candidateDeck = path.join(snap.config.projectPath, CONTEXTDECK_DIR_NAME);
+      try {
+        const projStat = await fs.lstat(snap.config.projectPath);
+        const deckStat = await fs.lstat(candidateDeck);
+        if (projStat.isDirectory() && !projStat.isSymbolicLink() && deckStat.isDirectory() && !deckStat.isSymbolicLink()) {
+          const projRoot = await canonicalizePath(snap.config.projectPath);
+          const projDeckDir = await assertContainedPath(projRoot, candidateDeck, {
+            label: 'project .contextdeck',
+          });
+          const projMirror = await assertContainedPath(projDeckDir, path.join(projDeckDir, 'LIVE_CONTEXT.md'), {
+            label: 'project LIVE_CONTEXT.md',
+          });
+          await atomicWriteFile(projMirror, content);
+          written.push(projMirror);
+        }
+      } catch {
+        // Ignore missing/uncontained/symlinked external projectPath
+      }
     }
 
     return written;
@@ -6525,12 +6541,15 @@ export class ContextDeckStore {
   public async updateAnnotation(
     boardSlug: string | undefined,
     annotationId: string,
-    rawPatch: Partial<
-      Pick<
-        Annotation,
-        'status' | 'prompt' | 'response' | 'error' | 'runnerHarness' | 'resultingDecisionId' | 'savedToMastery'
-      >
-    >,
+    rawPatch: Omit<
+      Partial<
+        Pick<
+          Annotation,
+          'status' | 'prompt' | 'response' | 'runnerHarness' | 'resultingDecisionId' | 'savedToMastery'
+        >
+      >,
+      never
+    > & { error?: string | null },
     actor: Actor = DEFAULT_ACTOR,
   ): Promise<Annotation> {
     const validId = validateEntityId(annotationId, 'annotationId');
@@ -6546,11 +6565,15 @@ export class ContextDeckStore {
         throw new NotFoundError(`Annotation "${validId}" not found.`);
       }
       const existing = AnnotationSchema.parse(JSON.parse(existingRaw));
-      const updated = AnnotationSchema.parse({
+      const nextRaw: Record<string, unknown> = {
         ...existing,
         ...patch,
         updatedAt: nowIso(),
-      });
+      };
+      if (patch.error === null || ('error' in patch && patch.error === undefined)) {
+        delete nextRaw.error;
+      }
+      const updated = AnnotationSchema.parse(nextRaw);
       tx.stageFile(filePath, `${JSON.stringify(updated, null, 2)}\n`);
       if (patch.status === 'answered' || patch.status === 'resolved') {
         tx.addEvent({

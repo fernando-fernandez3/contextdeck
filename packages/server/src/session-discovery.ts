@@ -307,7 +307,7 @@ export async function linkDiscoveredSessions(options: {
   const { store, boardSlug, externalRefs, parentSessionId, branchReason } = options;
   const snap = await store.getSnapshot(boardSlug);
   const discovered = await discoverAllLocalSessions({
-    includeInternal: false,
+    includeInternal: Boolean(externalRefs?.length),
     existingSessions: snap.sessions,
   });
 

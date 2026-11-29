@@ -86,6 +86,7 @@ export function AnnotatorLayer({
   const [speechError, setSpeechError] = useState<string | null>(null);
   const [runnerChoice, setRunnerChoice] = useState<string>('auto');
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   // Drag-region box state
   const [dragBox, setDragBox] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
@@ -240,6 +241,7 @@ export function AnnotatorLayer({
     if (!target || !composerKind || !combinedPrompt) return;
     stopListening();
     setSubmitting(true);
+    setSubmitError(null);
     try {
       await api.createAnnotation(boardSlug, {
         kind: composerKind,
@@ -259,6 +261,8 @@ export function AnnotatorLayer({
       setDragBox(null);
       window.getSelection()?.removeAllRanges();
       onSubmitted(sentKind);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -534,6 +538,10 @@ export function AnnotatorLayer({
 
             {speechError && (
               <div className="text-[11px] text-[var(--warn)] leading-snug">{speechError}</div>
+            )}
+
+            {submitError && (
+              <div className="text-[11px] text-[var(--danger)] leading-snug">{submitError}</div>
             )}
 
             <div className="flex items-center justify-between gap-2">

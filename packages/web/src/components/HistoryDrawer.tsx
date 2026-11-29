@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Clock, X } from 'lucide-react';
 import type { BoardSnapshot } from '../types';
 import { useDrawerWidth } from '../utils/useDrawerWidth';
@@ -14,6 +15,18 @@ export function HistoryDrawer({ open, snapshot, onClose }: HistoryDrawerProps) {
     460,
     360,
   );
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (document.querySelector('[data-cd-annotator="true"]')) return;
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   if (!open) return null;
 

@@ -1,10 +1,14 @@
 import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
   ContextDeckStore,
+  NotFoundError,
+  assertContainedPath,
+  atomicWriteFile,
+  canonicalizePath,
   generateContextPack,
   shortId,
   nowIso,
@@ -12,6 +16,17 @@ import {
   type BoardSnapshot,
 } from '@contextdeck/core';
 import { resolveAutoRunner, type LocalRunnerInfo } from './runner.js';
+
+function resolveValidCwd(projectPath: string | undefined, fallback: string): string {
+  if (projectPath) {
+    try {
+      if (statSync(projectPath).isDirectory()) return projectPath;
+    } catch {
+      // fall back
+    }
+  }
+  return fallback;
+}
 
 function runCli(
   binaryPath: string,
@@ -166,7 +181,24 @@ export async function runSeamlessBackfill(options: {
         createdJobs.push(runningJob);
         broadcast('board.changed', boardSlug);
 
-        void backfillDocArtifact(store, boardSlug, snapshot, mediaItem.id, jobId, triggerReason, runner, broadcast);
+        void backfillDocArtifact(store, boardSlug, snapshot, mediaItem.id, jobId, triggerReason, runner, broadcast).catch(
+          async (err) => {
+            await store
+              .upsertBackfillJob(boardSlug, {
+                id: jobId,
+                status: 'error',
+                targetType: 'media',
+                targetId: mediaItem.id,
+                targetTitle: mediaItem.title,
+                triggerReason,
+                error: err instanceof Error ? err.message : String(err),
+                startedAt: runningJob.startedAt,
+                finishedAt: nowIso(),
+              })
+              .catch(() => {});
+            broadcast('board.changed', boardSlug);
+          },
+        );
       }
     } else if (stale.artifactType === 'diagram' && runner) {
       const diag = snapshot.diagrams.find((d) => d.id === stale.artifactId);
@@ -185,7 +217,24 @@ export async function runSeamlessBackfill(options: {
       createdJobs.push(runningJob);
       broadcast('board.changed', boardSlug);
 
-      void backfillMermaidDiagram(store, boardSlug, snapshot, diag.id, jobId, triggerReason, runner, broadcast);
+      void backfillMermaidDiagram(store, boardSlug, snapshot, diag.id, jobId, triggerReason, runner, broadcast).catch(
+        async (err) => {
+          await store
+            .upsertBackfillJob(boardSlug, {
+              id: jobId,
+              status: 'error',
+              targetType: 'diagram',
+              targetId: diag.id,
+              targetTitle: diag.title,
+              triggerReason,
+              error: err instanceof Error ? err.message : String(err),
+              startedAt: runningJob.startedAt,
+              finishedAt: nowIso(),
+            })
+            .catch(() => {});
+          broadcast('board.changed', boardSlug);
+        },
+      );
     }
   }
 
@@ -200,7 +249,7 @@ export async function runSeamlessBackfill(options: {
         sessionId: sess.id,
         triggerReason,
         broadcast,
-      });
+      }).catch(() => {});
     }
   }
 
@@ -364,7 +413,7 @@ export async function syncSingleSessionViaCli(options: {
   await store.writeLiveContextMirror(boardSlug);
   const snap = await store.getSnapshot(boardSlug);
   const session = snap.sessions.find((s) => s.id === sessionId);
-  if (!session) throw new Error(`Session "${sessionId}" not found`);
+  if (!session) throw new NotFoundError(`Session "${sessionId}" not found.`);
 
   const jobId = shortId('bf');
   const startedAt = nowIso();
@@ -402,22 +451,29 @@ export async function syncSingleSessionViaCli(options: {
     const res = await runCli(
       runner.binaryPath,
       buildCliArgs(runner, deltaText, session.externalRef),
-      snap.config.projectPath || store.rootDir,
+      resolveValidCwd(snap.config.projectPath, store.projectRoot || store.rootDir),
       90_000,
     );
 
-    await store.syncSession(boardSlug, session.id);
+    if (res.code === 0) {
+      await store.syncSession(boardSlug, session.id);
+    }
     const doneJob: BackfillJob = {
       id: jobId,
-      status: res.code === 0 ? 'completed' : 'completed',
+      status: res.code === 0 ? 'completed' : 'error',
       targetType: 'session',
       targetId: session.id,
       targetTitle: session.title,
       triggerReason,
-      summary:
-        res.code === 0
-          ? `Pushed rev ${snap.config.revision} delta straight into ${session.harness} session & updated LIVE_CONTEXT.md.`
-          : `Updated LIVE_CONTEXT.md mirror and synced session to rev ${snap.config.revision}.`,
+      ...(res.code === 0
+        ? {
+            summary: `Pushed rev ${snap.config.revision} delta straight into ${session.harness} session & updated LIVE_CONTEXT.md.`,
+          }
+        : {
+            error:
+              cleanOut(res.stderr) ||
+              `CLI session sync exited with code ${res.code} (LIVE_CONTEXT.md mirror was refreshed).`,
+          }),
       startedAt,
       finishedAt: nowIso(),
     };
@@ -458,14 +514,18 @@ export async function installAutoSyncHooks(
     '',
   ].join('\n');
 
+  const root = await canonicalizePath(projectPath);
   const updatedFiles: string[] = [];
   for (const fname of ['CLAUDE.md', 'AGENTS.md']) {
-    const full = path.join(projectPath, fname);
+    const full = path.join(root, fname);
     if (!existsSync(full)) continue;
-    const raw = await fs.readFile(full, 'utf8');
+    const st = await fs.lstat(full).catch(() => null);
+    if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+    const safePath = await assertContainedPath(root, full, { label: fname });
+    const raw = await fs.readFile(safePath, 'utf8');
     if (raw.includes(marker)) continue;
-    await fs.writeFile(full, `${raw.trimEnd()}\n${snippet}`, 'utf8');
-    updatedFiles.push(full);
+    await atomicWriteFile(safePath, `${raw.trimEnd()}\n${snippet}`);
+    updatedFiles.push(safePath);
   }
   return { updatedFiles };
 }

@@ -235,4 +235,122 @@ describe('v4 visual studio + v0.2 backend integration', () => {
       await close();
     }
   });
+
+  it('persists projectPath/autoBackfill on createBoard, clears annotation error via null, and enforces 400/404/413 + symlink guards', async () => {
+    const dir = await makeTempDir();
+    const externalDir = await makeTempDir();
+    const escapeTarget = await makeTempDir();
+    // Create a symlinked .contextdeck pointing outside externalDir
+    await fs.symlink(escapeTarget, path.join(externalDir, '.contextdeck'));
+
+    const store = new ContextDeckStore(dir);
+    const createdBoard = await store.createBoard({
+      title: 'Project Board',
+      slug: 'proj-board',
+      projectPath: externalDir,
+      autoBackfill: true,
+    });
+    expect(createdBoard.projectPath).toBe(externalDir);
+    expect(createdBoard.autoBackfill).toBe(true);
+
+    const { app, token, close } = createApp({ store, port: 4310 });
+    const authJson = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      // 1. Symlinked .contextdeck in projectPath must NOT receive LIVE_CONTEXT.md
+      const written = await store.writeLiveContextMirror('proj-board');
+      expect(written.some((p) => p.includes(escapeTarget))).toBe(false);
+      await expect(fs.stat(path.join(escapeTarget, 'LIVE_CONTEXT.md'))).rejects.toThrow();
+
+      // 2. PATCH annotation clears error via error: null
+      const q = await store.createAnnotation('proj-board', {
+        kind: 'question',
+        lens: 'brief',
+        prompt: 'Will error clear?',
+        status: 'error',
+      });
+      await store.updateAnnotation('proj-board', q.id, { status: 'error', error: 'Previous error' });
+      const clearRes = await app.request(
+        `http://127.0.0.1:4310/api/boards/proj-board/annotations/${q.id}`,
+        {
+          method: 'PATCH',
+          headers: authJson,
+          body: JSON.stringify({ status: 'answered', response: 'Fixed!', error: null }),
+        },
+      );
+      expect(clearRes.status).toBe(200);
+      const cleared = await clearRes.json();
+      expect(cleared.error).toBeUndefined();
+      expect(cleared.response).toBe('Fixed!');
+
+      // 3. Oversized (>1MB) and malformed JSON on optional-body v4 POST routes must NOT be swallowed
+      const bigBody = JSON.stringify({ reason: 'x'.repeat(1_200_000) });
+      for (const routePath of [
+        '/api/boards/proj-board/backfill/run',
+        '/api/boards/proj-board/sessions/discover-link',
+        `/api/boards/proj-board/annotations/${q.id}/dispatch`,
+      ]) {
+        const res413 = await app.request(`http://127.0.0.1:4310${routePath}`, {
+          method: 'POST',
+          headers: authJson,
+          body: bigBody,
+        });
+        expect(res413.status).toBe(413);
+
+        const res400 = await app.request(`http://127.0.0.1:4310${routePath}`, {
+          method: 'POST',
+          headers: authJson,
+          body: '{malformed',
+        });
+        expect(res400.status).toBe(400);
+      }
+
+      // 4. Dispatching a missing annotation returns 404; dispatching a note returns 400
+      const missingDispatch = await app.request(
+        'http://127.0.0.1:4310/api/boards/proj-board/annotations/ann_missing01/dispatch',
+        { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(missingDispatch.status).toBe(404);
+
+      const note = await store.createAnnotation('proj-board', {
+        kind: 'note',
+        lens: 'brief',
+        prompt: 'Personal note',
+      });
+      const noteDispatch = await app.request(
+        `http://127.0.0.1:4310/api/boards/proj-board/annotations/${note.id}/dispatch`,
+        { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(noteDispatch.status).toBe(400);
+
+      // 5. Missing session cli-sync returns 404 (not 500)
+      const missingCliSync = await app.request(
+        'http://127.0.0.1:4310/api/boards/proj-board/sessions/sess_missing01/cli-sync',
+        { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(missingCliSync.status).toBe(404);
+
+      // 6. PATCH decision updates LIVE_CONTEXT.md mirror
+      const dec = await store.recordDecision('proj-board', {
+        title: 'Original Decision',
+        status: 'proposed',
+      });
+      const patchDec = await app.request(
+        `http://127.0.0.1:4310/api/boards/proj-board/decisions/${dec.id}`,
+        {
+          method: 'PATCH',
+          headers: authJson,
+          body: JSON.stringify({ status: 'accepted', summary: 'Accepted via PATCH' }),
+        },
+      );
+      expect(patchDec.status).toBe(200);
+      const mirror = await fs.readFile(path.join(dir, '.contextdeck', 'LIVE_CONTEXT.md'), 'utf8');
+      expect(mirror).toContain('Accepted via PATCH');
+    } finally {
+      await close();
+    }
+  });
 });

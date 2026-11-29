@@ -83,7 +83,7 @@ export function ThemePicker({
         <Tooltip
           title={`Theme: ${current.name}`}
           content="Switch between 11 Light & Dark palettes (Tokyo Night, Catppuccin, Dracula, Solarized, Nord, Gruvbox, and more)."
-          placement="right"
+          placement={placement === 'down' ? 'bottom' : 'right'}
         >
           <button
             type="button"

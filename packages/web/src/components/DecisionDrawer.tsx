@@ -31,7 +31,10 @@ export function DecisionDrawer({
   useEffect(() => {
     if (!decisionId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (document.querySelector('[data-cd-annotator="true"]')) return;
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

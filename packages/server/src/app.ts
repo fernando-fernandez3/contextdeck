@@ -21,6 +21,7 @@ import {
   CreateQuizInputSchema,
   CreateRefreshJobInputSchema,
   MediaKindSchema,
+  NotFoundError,
   PatchTaskInputSchema,
   PayloadTooLargeError,
   RecordDecisionInputSchema,
@@ -196,6 +197,28 @@ async function readByteCountedJson(c: Context, maxBytes = JSON_BODY_LIMIT_BYTES)
       `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+async function readOptionalJson(
+  c: Context,
+  maxBytes = JSON_BODY_LIMIT_BYTES,
+): Promise<Record<string, unknown>> {
+  const ct = (c.req.header('content-type') ?? '').toLowerCase();
+  if (!c.req.raw.body) {
+    if (ct && !ct.includes('application/json')) {
+      throw new ContextDeckError(
+        'Unsupported Content-Type: expected application/json.',
+        'UNSUPPORTED_MEDIA_TYPE',
+        415,
+      );
+    }
+    return {};
+  }
+  const parsed = await readByteCountedJson(c, maxBytes);
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ValidationError('Invalid request payload: expected JSON object.');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 function parseBodyStrict<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, raw: unknown): T {
@@ -598,7 +621,7 @@ export function createApp(options: AppOptions): {
 
   app.post('/api/boards/:slug/sessions/discover-link', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
-    const body = ((await readByteCountedJson(c).catch(() => ({}))) ?? {}) as Record<string, unknown>;
+    const body = await readOptionalJson(c);
     const res = await linkDiscoveredSessions({
       store,
       boardSlug: slug,
@@ -629,7 +652,7 @@ export function createApp(options: AppOptions): {
   // Seamless Auto-Backfill Engine
   app.post('/api/boards/:slug/backfill/run', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
-    const body = ((await readByteCountedJson(c).catch(() => ({}))) ?? {}) as Record<string, unknown>;
+    const body = await readOptionalJson(c);
     const res = await runSeamlessBackfill({
       store,
       boardSlug: slug,
@@ -643,10 +666,18 @@ export function createApp(options: AppOptions): {
   app.post('/api/boards/:slug/hooks/install', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
     const snap = await store.getSnapshot(slug);
-    const candidateDir =
-      snap.config.projectPath && fs.existsSync(path.join(snap.config.projectPath, '.contextdeck'))
-        ? snap.config.projectPath
-        : store.projectRoot || store.rootDir;
+    let candidateDir = store.projectRoot || store.rootDir;
+    if (snap.config.projectPath) {
+      try {
+        const projStat = fs.lstatSync(snap.config.projectPath);
+        const deckStat = fs.lstatSync(path.join(snap.config.projectPath, '.contextdeck'));
+        if (projStat.isDirectory() && !projStat.isSymbolicLink() && deckStat.isDirectory() && !deckStat.isSymbolicLink()) {
+          candidateDir = snap.config.projectPath;
+        }
+      } catch {
+        // Fall back to workspace root if external projectPath does not exist or has no real .contextdeck
+      }
+    }
     await store.writeLiveContextMirror(slug);
     const res = await installAutoSyncHooks(candidateDir, slug);
     return c.json({ projectPath: candidateDir, ...res });
@@ -753,7 +784,7 @@ export function createApp(options: AppOptions): {
         triggerReason: `${decision.id} superseded ${decision.supersedes}`,
         broadcast,
         pushToCliSessions: false,
-      });
+      }).catch(() => {});
     }
     return c.json(decision, 201);
   });
@@ -766,7 +797,21 @@ export function createApp(options: AppOptions): {
       await readByteCountedJson(c),
     );
     const decision = await store.updateDecision(slug, id, patch, actor ?? { type: 'human', label: 'web-ui' });
+    await store.writeLiveContextMirror(slug).catch(() => {});
     broadcast('board.changed', slug);
+
+    if (patch.supersedes) {
+      const snap = await store.getSnapshot(slug);
+      if (snap.config.autoBackfill) {
+        void runSeamlessBackfill({
+          store,
+          boardSlug: slug,
+          triggerReason: `${decision.id} superseded ${patch.supersedes}`,
+          broadcast,
+          pushToCliSessions: false,
+        }).catch(() => {});
+      }
+    }
     return c.json(decision);
   });
 
@@ -1175,7 +1220,7 @@ export function createApp(options: AppOptions): {
         annotationId: ann.id,
         preferredHarness: input.runnerHarness,
         broadcast,
-      });
+      }).catch(() => {});
     }
     return c.json(ann, 201);
   });
@@ -1195,14 +1240,21 @@ export function createApp(options: AppOptions): {
   app.post('/api/boards/:slug/annotations/:id/dispatch', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
     const id = validateEntityId(c.req.param('id'), 'annotationId');
-    const body = ((await readByteCountedJson(c).catch(() => ({}))) ?? {}) as Record<string, unknown>;
+    const body = await readOptionalJson(c);
+    const existing = (await store.listAnnotations(slug)).find((a) => a.id === id);
+    if (!existing) {
+      throw new NotFoundError(`Annotation "${id}" not found.`);
+    }
+    if (existing.kind === 'note') {
+      throw new ValidationError('Personal notes cannot be dispatched to a local runner.');
+    }
     void dispatchAnnotationToLocalRunner({
       store,
       boardSlug: slug,
       annotationId: id,
       preferredHarness: typeof body.runnerHarness === 'string' ? body.runnerHarness : undefined,
       broadcast,
-    });
+    }).catch(() => {});
     return c.json({ dispatched: true, id });
   });
 

@@ -303,6 +303,8 @@ function QuizRunner({
       });
       onSubmitted();
       onJumpToQa(created.id);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
       setCoaching(false);
     }

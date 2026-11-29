@@ -35,6 +35,7 @@ import {
 import type { BoardSnapshot, DiscoveredLocalSession, Session, SessionStatus } from '../types';
 import type { ThemeId, ThemeMode } from '../theme';
 import { api } from '../api';
+import { isSafeHttpUrl } from '../security';
 import { buildSessionDeltaMarkdown } from '../utils/delta';
 import { DecisionChip, HarnessBadge, StatusBadge } from './Badge';
 import { SectionNotesPin } from './SectionNotesPin';
@@ -392,7 +393,7 @@ export function SessionsLens({
   };
 
   const handleToggleAutoBackfill = async () => {
-    const nextVal = !(snapshot.config.autoBackfill ?? true);
+    const nextVal = !(snapshot.config.autoBackfill ?? false);
     await api.updateBoardConfig(snapshot.config.slug, { autoBackfill: nextVal });
     onRefresh();
   };
@@ -444,7 +445,8 @@ export function SessionsLens({
   const selectedLag =
     selectedSession &&
     selectedSession.status !== 'completed' &&
-    selectedSession.status !== 'archived'
+    selectedSession.status !== 'archived' &&
+    selectedSession.status !== 'idle'
       ? Math.max(0, snapshot.config.revision - selectedSession.lastSyncedRevision)
       : 0;
 
@@ -794,11 +796,11 @@ export function SessionsLens({
               {selectedSession.externalRef && (
                 <div className="text-xs">
                   <span className="text-[var(--muted)]">External Ref: </span>
-                  {selectedSession.externalRef.startsWith('http') ? (
+                  {isSafeHttpUrl(selectedSession.externalRef) ? (
                     <a
                       href={selectedSession.externalRef}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 font-mono text-[var(--accent-ink)] underline break-all"
                     >
                       {selectedSession.externalRef} <ExternalLink className="w-3 h-3" />

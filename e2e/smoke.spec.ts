@@ -1124,4 +1124,114 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
       });
     }
   });
+
+  test('v4 Studio Integration: SSE authenticates cleanly, Depth Zoom, CommandPalette, ThemePicker, Reference Sheet & Pinned Note underlines work end-to-end', async ({
+    browser,
+  }) => {
+    const authHeaders = {
+      Authorization: `Bearer ${bearerToken}`,
+      'Content-Type': 'application/json',
+    };
+
+    // Create a pinned note with legacy lens: 'board' and selectedText matching the Brief
+    const noteRes = await fetch(`${BASE_URL}/api/boards/realtime-sync-v2/annotations`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        kind: 'note',
+        lens: 'board',
+        selectedText: 'Realtime',
+        regionLabel: 'brief-document',
+        prompt: 'Pinned E2E review note for inline underline check',
+        dispatch: false,
+      }),
+    });
+    expect(noteRes.status).toBe(201);
+    const createdNote = (await noteRes.json()) as { id: string };
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    const sseStatuses: number[] = [];
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('response', (res) => {
+      if (res.url().includes('/api/events')) {
+        sseStatuses.push(res.status());
+      }
+    });
+
+    try {
+      await authenticateViaLaunchUrl(page);
+      await page.waitForTimeout(300);
+
+      // SSE must connect AFTER initSession with 200 (never 401!)
+      expect(sseStatuses.length).toBeGreaterThan(0);
+      expect(sseStatuses).not.toContain(401);
+      expect(sseStatuses).toContain(200);
+
+      // Go to Brief (Depth Zoom)
+      await page.locator('button[data-lens="brief"]').click();
+      await expect(page.getByRole('button', { name: /1 · Glance/i })).toBeVisible();
+      await page.getByRole('button', { name: /2 · Detail/i }).click();
+      await page.getByRole('button', { name: /3 · Deep/i }).click();
+
+      // Inline dotted note underline (.cd-note-mark) renders and clicking it opens Notes drawer
+      const noteMark = page.locator('.cd-note-mark').first();
+      await expect(noteMark).toBeVisible({ timeout: 5_000 });
+      await noteMark.click();
+      await expect(page.getByText('Notes, Q&A & Agent Inbox')).toBeVisible();
+
+      // Clicking "From Brief" on a legacy lens:'board' annotation normalizes to 'brief' (never blank!)
+      await page.getByRole('button', { name: /From /i }).first().click();
+      await expect(page.getByRole('button', { name: /1 · Glance/i })).toBeVisible();
+
+      // Open Reference Sheet drawer from BoardLens and close with Escape
+      await page.locator('[data-cd-region="media-shelf"]').getByRole('button', { name: /^Open$/i }).click();
+      await expect(page.locator('[data-cd-region="reference-sheet-drawer"]')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.locator('[data-cd-region="reference-sheet-drawer"]')).toHaveCount(0);
+
+      // Command Palette navigates cleanly to Tasks and back to Brief
+      await page.getByRole('button', { name: 'Command Palette' }).click();
+      await page.getByRole('button', { name: /Go to Tasks/i }).click();
+      await expect(page.locator('[data-cd-region="tasks-board"]')).toBeVisible();
+
+      await page.getByRole('button', { name: 'Command Palette' }).click();
+      await page.getByRole('button', { name: /Go to Brief/i }).click();
+      await expect(page.getByRole('button', { name: /1 · Glance/i })).toBeVisible();
+
+      // Switch to a named palette in ThemePicker (Tokyo Night -> Catppuccin Latte)
+      await page.getByRole('button', { name: /Change theme/i }).click();
+      await page.getByRole('button', { name: /Tokyo Night/i }).click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'tokyo-night');
+
+      await page.getByRole('button', { name: /Change theme/i }).click();
+      await page.getByRole('button', { name: /Catppuccin Latte/i }).click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'catppuccin-latte');
+      await expect(page.locator('html')).toHaveClass(/\blight\b/);
+
+      // Auto-Backfill toggle on Sessions lens flips OFF -> ON on first click!
+      await page.locator('button[data-lens="sessions"]').click();
+      const backfillBtn = page.getByRole('button', { name: /Auto-Backfill:/i });
+      await expect(backfillBtn).toContainText('OFF');
+      await backfillBtn.click();
+      await expect(backfillBtn).toContainText('ON', { timeout: 5_000 });
+      // Restore back to OFF
+      await backfillBtn.click();
+      await expect(backfillBtn).toContainText('OFF', { timeout: 5_000 });
+
+      expect(await getCspViolations(page)).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally {
+      await context.close();
+      await fetch(`${BASE_URL}/api/boards/realtime-sync-v2/annotations/${createdNote.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+    }
+  });
 });

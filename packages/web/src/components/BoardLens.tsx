@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -31,6 +31,7 @@ import type {
 } from '../types';
 import type { ThemeId, ThemeMode } from '../theme';
 import { api } from '../api';
+import { isSafeHttpsUrl } from '../security';
 import { DEPTH_META, deriveDepthSectionsFromMarkdown } from '../utils/depth';
 import { MermaidViewport } from './DecisionsCanvasLens';
 import { TasksLens } from './TasksLens';
@@ -38,6 +39,8 @@ import { DecisionChip, HarnessBadge, MarkdownView, StatusBadge } from './Badge';
 import { AnnotatedMarkdown, AnnotatedText } from './AnnotatedText';
 import { SectionNotesPin } from './SectionNotesPin';
 import { Tooltip } from './Tooltip';
+
+const ExcalidrawCanvasLazy = lazy(() => import('./ExcalidrawCanvas'));
 
 export type MediaJumpTarget =
   | { kind: 'media'; id: string }
@@ -161,6 +164,14 @@ export function BoardLens({
   const [editingBrief, setEditingBrief] = useState(false);
   const [briefDraft, setBriefDraft] = useState(snapshot.brief);
   const [savingBrief, setSavingBrief] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditingBrief(false);
+    setEditingMermaid(false);
+    setActionError(null);
+    setBriefDraft(snapshot.brief);
+  }, [snapshot.config.slug]);
 
   // Zero-layout-shift floating hover preview (portal + pointer-events-none + gentle delay)
   const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
@@ -228,6 +239,7 @@ export function BoardLens({
   const handleSaveMermaid = async () => {
     if (!selectedDiagram) return;
     setSavingDiag(true);
+    setActionError(null);
     try {
       await api.upsertDiagram(snapshot.config.slug, {
         id: selectedDiagram.id,
@@ -239,6 +251,8 @@ export function BoardLens({
       });
       setEditingMermaid(false);
       onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingDiag(false);
     }
@@ -246,10 +260,13 @@ export function BoardLens({
 
   const handleSaveBrief = async () => {
     setSavingBrief(true);
+    setActionError(null);
     try {
       await api.updateBrief(snapshot.config.slug, briefDraft, snapshot.config.revision);
       setEditingBrief(false);
       onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingBrief(false);
     }
@@ -257,12 +274,15 @@ export function BoardLens({
 
   const handleTriggerBackfill = async () => {
     setRunningBackfill(true);
+    setActionError(null);
     try {
       await api.runBackfill(snapshot.config.slug, {
         reason: 'Manual backfill from Board header',
         pushToCliSessions: true,
       });
       onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunningBackfill(false);
     }
@@ -391,6 +411,22 @@ export function BoardLens({
         </Tooltip>
       </div>
 
+      {actionError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs text-[var(--danger)] flex items-center justify-between gap-2"
+        >
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="cd-btn-ghost px-1.5 py-0.5 rounded text-[11px]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* ── ROW 1 (VISUAL HERO FIRST): ARCHITECTURE DIAGRAM ── */}
       <section className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
@@ -489,6 +525,29 @@ export function BoardLens({
               />
             </div>
           </div>
+        ) : selectedDiagram && selectedDiagram.kind === 'excalidraw' ? (
+          <Suspense
+            fallback={
+              <div className="cd-well rounded-xl py-14 text-center text-xs text-[var(--muted)]">
+                Loading Excalidraw canvas...
+              </div>
+            }
+          >
+            <ExcalidrawCanvasLazy
+              diagram={selectedDiagram}
+              onSave={async (content) => {
+                await api.upsertDiagram(snapshot.config.slug, {
+                  id: selectedDiagram.id,
+                  title: selectedDiagram.title,
+                  kind: 'excalidraw',
+                  content,
+                  description: selectedDiagram.description,
+                  basedOnDecisions: selectedDiagram.basedOnDecisions,
+                });
+                onRefresh();
+              }}
+            />
+          </Suspense>
         ) : (
           <div className="cd-well rounded-xl py-14 text-center text-xs text-[var(--muted)]">
             No architecture diagram yet. Ask your agent to add one.
@@ -942,19 +1001,23 @@ export function BoardLens({
 
                 {entry.kind === 'media' && entry.item.kind === 'video' && (
                   <div className="grid grid-cols-12 gap-2.5 items-start">
-                    {(entry.item.filePath || entry.item.externalUrl) && (
+                    {entry.item.filePath ? (
                       <video
                         muted
                         playsInline
                         preload="metadata"
                         className="col-span-6 w-full rounded-lg border border-[var(--border)] bg-black aspect-video object-cover"
-                        src={
-                          entry.item.filePath
-                            ? `/api/boards/${encodeURIComponent(snapshot.config.slug)}/media/${encodeURIComponent(entry.item.id)}/file#t=1`
-                            : entry.item.externalUrl
-                        }
+                        src={`/api/boards/${encodeURIComponent(snapshot.config.slug)}/media/${encodeURIComponent(entry.item.id)}/file?v=${entry.item.version ?? 1}#t=1`}
                       />
-                    )}
+                    ) : isSafeHttpsUrl(entry.item.externalUrl) ? (
+                      <video
+                        muted
+                        playsInline
+                        preload="none"
+                        className="col-span-6 w-full rounded-lg border border-[var(--border)] bg-black aspect-video object-cover"
+                        src={entry.item.externalUrl}
+                      />
+                    ) : null}
                     <div className="col-span-6 space-y-1">
                       <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted)]">
                         {entry.item.chapters.length} Chapters

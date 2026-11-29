@@ -25,7 +25,6 @@ import {
 import { AuthExpiredError, api, setAuthExpiredHandler } from './api';
 import { buildBoardTreeOptions } from './board-tree';
 import { useTheme } from './theme';
-import { DEPTH_META } from './utils/depth';
 import type {
   BoardConfig,
   BoardSnapshot,
@@ -75,6 +74,7 @@ export function App() {
   const [globalDepth, setGlobalDepth] = useState<DepthLevel>(1);
 
   const [loading, setLoading] = useState(true);
+  const [authenticated, setAuthenticated] = useState(false);
   const [authExpired, setAuthExpired] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [seedingDemo, setSeedingDemo] = useState(false);
@@ -101,13 +101,22 @@ export function App() {
 
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const initialLensChosenForSlugRef = useRef<string | null>(null);
+  const userPickedLensRef = useRef<boolean>(false);
   const selectedSlugRef = useRef<string | null>(null);
   selectedSlugRef.current = selectedSlug;
+
+  const navigateLens = useCallback((lens: string) => {
+    const normalized = lens === 'board' ? 'brief' : lens;
+    const valid = LENS_TABS.some((t) => t.id === normalized) ? normalized : 'brief';
+    userPickedLensRef.current = true;
+    setActiveLens(valid);
+  }, []);
 
   const boardOptions = useMemo(() => buildBoardTreeOptions(boards), [boards]);
 
   useEffect(() => {
     setAuthExpiredHandler(() => {
+      setAuthenticated(false);
       setAuthExpired(true);
     });
     return () => setAuthExpiredHandler(null);
@@ -124,7 +133,9 @@ export function App() {
       setError(null);
       if (options?.autoPickInitialLens || initialLensChosenForSlugRef.current !== slug) {
         initialLensChosenForSlugRef.current = slug;
-        setActiveLens(report.hasUnseen ? 'catchup' : 'brief');
+        if (options?.autoPickInitialLens || !userPickedLensRef.current) {
+          setActiveLens(report.hasUnseen ? 'catchup' : 'brief');
+        }
       }
       api
         .getRunners(slug)
@@ -132,6 +143,7 @@ export function App() {
         .catch(() => {});
     } catch (err) {
       if (err instanceof AuthExpiredError) {
+        setAuthenticated(false);
         setAuthExpired(true);
       } else {
         setError(err instanceof Error ? err.message : String(err));
@@ -143,6 +155,7 @@ export function App() {
     setLoading(true);
     try {
       await api.initSession();
+      setAuthenticated(true);
       const { boards: list, defaultBoard } = await api.listBoards();
       setBoards(list);
       const nextSlug =
@@ -161,6 +174,7 @@ export function App() {
       setAuthExpired(false);
     } catch (err) {
       if (err instanceof AuthExpiredError) {
+        setAuthenticated(false);
         setAuthExpired(true);
       } else {
         setError(err instanceof Error ? err.message : String(err));
@@ -174,9 +188,9 @@ export function App() {
     void loadWorkspace();
   }, [loadWorkspace]);
 
-  // Live SSE reload on backend / CLI / MCP / file changes
+  // Live SSE reload on backend / CLI / MCP / file changes (wait for session cookie before subscribing!)
   useEffect(() => {
-    if (authExpired) return;
+    if (!authenticated || authExpired) return;
     const es = new EventSource('/api/events');
     const handleRefresh = () => {
       const slug = selectedSlugRef.current;
@@ -194,7 +208,7 @@ export function App() {
     return () => {
       es.close();
     };
-  }, [authExpired, loadBoard]);
+  }, [authenticated, authExpired, loadBoard]);
 
   // Close mobile More menu on outside click / Escape
   useEffect(() => {
@@ -265,6 +279,7 @@ export function App() {
   const handleSelectBoard = (slug: string) => {
     setSelectedSlug(slug);
     initialLensChosenForSlugRef.current = null;
+    userPickedLensRef.current = false;
     void loadBoard(slug, { autoPickInitialLens: true });
   };
 
@@ -387,7 +402,7 @@ export function App() {
               <button
                 type="button"
                 aria-label={`${unseenCount} unseen updates`}
-                onClick={() => setActiveLens('catchup')}
+                onClick={() => navigateLens('catchup')}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-indigo-600 text-white hover:bg-indigo-500 transition shrink-0"
               >
                 <span>{unseenCount}</span>
@@ -398,27 +413,6 @@ export function App() {
 
           {/* Right: Desktop Studio Controls + Mobile Overflow Menu */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Depth Zoom quick switcher when viewing Brief */}
-            {snapshot && activeLens === 'brief' && (
-              <div className="hidden xl:inline-flex items-center rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 mr-1">
-                {([1, 2, 3] as DepthLevel[]).map((lvl) => (
-                  <button
-                    key={lvl}
-                    type="button"
-                    onClick={() => setGlobalDepth(lvl)}
-                    className="px-2 py-1 rounded-md text-[11px] font-medium transition"
-                    style={{
-                      background: globalDepth === lvl ? 'var(--surface)' : 'transparent',
-                      color: globalDepth === lvl ? 'var(--ink)' : 'var(--muted)',
-                    }}
-                    title={DEPTH_META[lvl].desc}
-                  >
-                    {lvl} {DEPTH_META[lvl].label}
-                  </button>
-                ))}
-              </div>
-            )}
-
             {/* Desktop Action Cluster */}
             <div className="hidden md:flex items-center gap-1.5">
               {snapshot && (
@@ -652,7 +646,7 @@ export function App() {
                     key={tab.id}
                     type="button"
                     data-lens={tab.id}
-                    onClick={() => setActiveLens(tab.id)}
+                    onClick={() => navigateLens(tab.id)}
                     className={`inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition whitespace-nowrap shrink-0 ${
                       active
                         ? 'border-indigo-500 text-[var(--ink)]'
@@ -751,7 +745,7 @@ export function App() {
               themeId={themeId}
               onRefresh={() => void loadBoard(snapshot.config.slug)}
               onInspectDecision={(id) => setInspectedDecisionId(id)}
-              onNavigateLens={(lens) => setActiveLens(lens)}
+              onNavigateLens={navigateLens}
               onOpenNote={handleOpenNote}
             />
           </Suspense>
@@ -809,7 +803,7 @@ export function App() {
               setFocusAnnotationId(null);
             }}
             onRefresh={() => void loadBoard(snapshot.config.slug)}
-            onNavigateLens={(lens) => setActiveLens(lens)}
+            onNavigateLens={navigateLens}
           />
 
           <ReferenceSheetDrawer
@@ -828,7 +822,7 @@ export function App() {
             onSelectDecision={(id) => setInspectedDecisionId(id)}
             onNavigateLens={(lens) => {
               setInspectedDecisionId(null);
-              setActiveLens(lens);
+              navigateLens(lens);
             }}
             onRefresh={() => void loadBoard(snapshot.config.slug)}
           />
@@ -850,7 +844,7 @@ export function App() {
         theme={theme}
         themeId={themeId}
         onSelectBoard={handleSelectBoard}
-        onNavigateLens={(lens) => setActiveLens(lens)}
+        onNavigateLens={navigateLens}
         onInspectDecision={(id) => setInspectedDecisionId(id)}
         onOpenPack={(mode) => setPackModal(mode)}
         onToggleTheme={toggleTheme}

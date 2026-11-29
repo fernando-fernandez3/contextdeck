@@ -67,9 +67,12 @@ export function CommandPalette({
 
   const items = useMemo<CommandItem[]>(() => {
     const out: CommandItem[] = [
-      { id: 'lens-board', group: 'Navigate', title: 'Go to Board (Architecture + Brief)', shortcut: '1', icon: 'lens', run: () => onNavigateLens('board') },
-      { id: 'lens-sessions', group: 'Navigate', title: 'Go to Sessions & Auto-Backfill', shortcut: '2', icon: 'lens', run: () => onNavigateLens('sessions') },
-      { id: 'lens-media', group: 'Navigate', title: 'Open Reference Material Sheet', shortcut: '3', icon: 'lens', run: () => onNavigateLens('media') },
+      { id: 'lens-catchup', group: 'Navigate', title: 'Go to Catch up (Unseen Changes)', shortcut: '1', icon: 'lens', run: () => onNavigateLens('catchup') },
+      { id: 'lens-brief', group: 'Navigate', title: 'Go to Brief (Depth Zoom + Architecture)', shortcut: '2', icon: 'lens', run: () => onNavigateLens('brief') },
+      { id: 'lens-sessions', group: 'Navigate', title: 'Go to Sessions & Auto-Backfill', shortcut: '3', icon: 'lens', run: () => onNavigateLens('sessions') },
+      { id: 'lens-decisions', group: 'Navigate', title: 'Go to Architecture & Decisions', shortcut: '4', icon: 'lens', run: () => onNavigateLens('decisions') },
+      { id: 'lens-tasks', group: 'Navigate', title: 'Go to Tasks (Work Board)', shortcut: '5', icon: 'task', run: () => onNavigateLens('tasks') },
+      { id: 'lens-media', group: 'Navigate', title: 'Go to Media & Mastery', shortcut: '6', icon: 'media', run: () => onNavigateLens('media') },
       { id: 'act-copy', group: 'Actions', title: 'Web Chat Bridge (Copy Context Pack)', shortcut: 'C', icon: 'action', run: () => onOpenPack('export') },
       { id: 'act-paste', group: 'Actions', title: 'Web Chat Bridge (Paste Update)', icon: 'action', run: () => onOpenPack('import') },
       {
@@ -131,7 +134,7 @@ export function CommandPalette({
           title: t.title,
           subtitle: `${t.column} · ${t.assignee}`,
           icon: 'task',
-          run: () => onNavigateLens('board'),
+          run: () => onNavigateLens('tasks'),
         });
       }
       for (const m of snapshot.media) {

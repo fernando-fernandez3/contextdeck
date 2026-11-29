@@ -84,6 +84,18 @@ export function AnnotationsDrawer({
   }, [open, initialFilter]);
 
   useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (document.querySelector('[data-cd-annotator="true"]')) return;
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  useEffect(() => {
     if (!open || !focusAnnotationId) return;
     const t = setTimeout(() => {
       const el = document.querySelector(`[data-annotation-id="${CSS.escape(focusAnnotationId)}"]`);
@@ -277,7 +289,11 @@ export function AnnotationsDrawer({
 
               // Familiar 2-Way Chat Thread: User bubble on RIGHT, Agent response on LEFT
               return (
-                <div key={ann.id} className="cd-card rounded-2xl p-4 space-y-3.5">
+                <div
+                  key={ann.id}
+                  data-annotation-id={ann.id}
+                  className="cd-card rounded-2xl p-4 space-y-3.5"
+                >
                   {/* Thread Origin Header */}
                   <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[var(--border)]">
                     <div className="flex items-center gap-2 min-w-0 flex-wrap">
