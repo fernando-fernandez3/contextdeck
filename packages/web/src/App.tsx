@@ -719,8 +719,6 @@ export function App() {
           >
             <SessionsLensLazy
               snapshot={snapshot}
-              theme={theme}
-              themeId={themeId}
               onRefresh={() => void loadBoard(snapshot.config.slug)}
               onInspectDecision={(id) => setInspectedDecisionId(id)}
               onNavigateLens={navigateLens}

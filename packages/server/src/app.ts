@@ -20,6 +20,7 @@ import {
   CreateBoardInputSchema,
   CreateQuizInputSchema,
   CreateRefreshJobInputSchema,
+  EntityIdSchema,
   MediaKindSchema,
   NotFoundError,
   PatchTaskInputSchema,
@@ -154,6 +155,27 @@ function parseCookies(headerValue: string | undefined): Record<string, string> {
 }
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+const DiscoverLinkInputSchema = z
+  .object({
+    externalRefs: z.array(z.string().min(1).max(256)).max(100).optional(),
+    parentSessionId: EntityIdSchema.nullable().optional(),
+    branchReason: z.string().max(300).optional(),
+  })
+  .strict();
+
+const RunBackfillInputSchema = z
+  .object({
+    reason: z.string().max(500).optional(),
+    pushToCliSessions: z.boolean().optional(),
+  })
+  .strict();
+
+const DispatchAnnotationInputSchema = z
+  .object({
+    runnerHarness: z.string().min(1).max(100).optional(),
+  })
+  .strict();
 
 async function readByteCountedRawBody(
   rawBody: ReadableStream<Uint8Array>,
@@ -333,6 +355,9 @@ export function createApp(options: AppOptions): {
       return err.getResponse();
     }
     if (err instanceof ContextDeckError) {
+      if (err.statusCode === 413) {
+        c.header('Connection', 'close');
+      }
       return c.json(
         {
           error: err.message,
@@ -485,7 +510,10 @@ export function createApp(options: AppOptions): {
   // 5. Streaming JSON body limit (1 MB) on JSON endpoints and /mcp (AC2.8, D5)
   const jsonBodyLimit = bodyLimit({
     maxSize: JSON_BODY_LIMIT_BYTES,
-    onError: (c) => c.json({ error: 'Payload too large (1 MB JSON limit).' }, 413),
+    onError: (c) => {
+      c.header('Connection', 'close');
+      return c.json({ error: 'Payload too large (1 MB JSON limit).' }, 413);
+    },
   });
 
   app.use('/api/*', async (c, next) => {
@@ -656,15 +684,13 @@ export function createApp(options: AppOptions): {
 
   app.post('/api/boards/:slug/sessions/discover-link', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
-    const body = await readOptionalJson(c);
+    const body = parseBodyStrict(DiscoverLinkInputSchema, await readOptionalJson(c));
     const res = await linkDiscoveredSessions({
       store,
       boardSlug: slug,
-      externalRefs: Array.isArray(body.externalRefs)
-        ? body.externalRefs.filter((r): r is string => typeof r === 'string')
-        : undefined,
-      parentSessionId: typeof body.parentSessionId === 'string' ? body.parentSessionId : undefined,
-      branchReason: typeof body.branchReason === 'string' ? body.branchReason : undefined,
+      externalRefs: body.externalRefs,
+      parentSessionId: body.parentSessionId,
+      branchReason: body.branchReason,
     });
     await store.writeLiveContextMirror(slug).catch(() => {});
     broadcast('board.changed', slug);
@@ -687,13 +713,13 @@ export function createApp(options: AppOptions): {
   // Seamless Auto-Backfill Engine
   app.post('/api/boards/:slug/backfill/run', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
-    const body = await readOptionalJson(c);
+    const body = parseBodyStrict(RunBackfillInputSchema, await readOptionalJson(c));
     const res = await runSeamlessBackfill({
       store,
       boardSlug: slug,
-      triggerReason: typeof body.reason === 'string' ? body.reason : 'Manual backfill trigger',
+      triggerReason: body.reason ?? 'Manual backfill trigger',
       broadcast,
-      pushToCliSessions: Boolean(body.pushToCliSessions),
+      pushToCliSessions: body.pushToCliSessions ?? false,
     });
     return c.json(res);
   });
@@ -780,13 +806,8 @@ export function createApp(options: AppOptions): {
   app.post('/api/boards/:slug/sessions/:id/sync', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
     const id = validateEntityId(c.req.param('id'), 'sessionId');
-    let ackRevision: number | undefined;
-    const ct = (c.req.header('content-type') ?? '').toLowerCase();
-    if (ct.includes('application/json')) {
-      const parsed = parseBodyStrict(SyncSessionInputSchema, await readByteCountedJson(c));
-      ackRevision = parsed.ackRevision;
-    }
-    const res = await store.syncSession(slug, id, { ackRevision });
+    const parsed = parseBodyStrict(SyncSessionInputSchema, await readOptionalJson(c));
+    const res = await store.syncSession(slug, id, { ackRevision: parsed.ackRevision });
     broadcast('board.changed', slug);
     return c.json(res);
   });
@@ -1275,7 +1296,7 @@ export function createApp(options: AppOptions): {
   app.post('/api/boards/:slug/annotations/:id/dispatch', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
     const id = validateEntityId(c.req.param('id'), 'annotationId');
-    const body = await readOptionalJson(c);
+    const body = parseBodyStrict(DispatchAnnotationInputSchema, await readOptionalJson(c));
     const existing = (await store.listAnnotations(slug)).find((a) => a.id === id);
     if (!existing) {
       throw new NotFoundError(`Annotation "${id}" not found.`);
@@ -1287,7 +1308,7 @@ export function createApp(options: AppOptions): {
       store,
       boardSlug: slug,
       annotationId: id,
-      preferredHarness: typeof body.runnerHarness === 'string' ? body.runnerHarness : undefined,
+      preferredHarness: body.runnerHarness,
       broadcast,
     }).catch(() => {});
     return c.json({ dispatched: true, id });
