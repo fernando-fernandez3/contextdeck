@@ -173,14 +173,16 @@ export function AnnotatedMarkdown({
 
   useEffect(() => {
     const root = hostRef.current;
-    if (!root || validNotes.length === 0) return;
+    if (!root) return;
 
-    // Remove previous marks before re-applying
+    // Always remove previous marks before re-applying (or when the last note is deleted)
     const existingMarks = root.querySelectorAll('span.cd-note-mark');
     existingMarks.forEach((mark) => {
       mark.replaceWith(document.createTextNode(mark.textContent || ''));
     });
     root.normalize();
+
+    if (validNotes.length === 0) return;
 
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const textNodes: Text[] = [];

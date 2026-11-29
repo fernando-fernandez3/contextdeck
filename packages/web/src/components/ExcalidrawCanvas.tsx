@@ -43,7 +43,7 @@ export default function ExcalidrawCanvas({
     typeof document !== 'undefined' ? document.documentElement.classList.contains('light') : false,
   );
 
-  // R2-8: Follow html.light class changes via MutationObserver (matching MermaidDiagram.tsx)
+  // R2-8: Follow html.light class changes via MutationObserver
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const syncTheme = () => setIsLight(document.documentElement.classList.contains('light'));

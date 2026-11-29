@@ -12,7 +12,7 @@ function rawPost(
   urlStr: string,
   headers: Record<string, string>,
   body?: string,
-): Promise<{ status: number; body: string }> {
+): Promise<{ status: number; body: string; headers: http.IncomingHttpHeaders }> {
   return new Promise((resolve, reject) => {
     const url = new URL(urlStr);
     const req = http.request(
@@ -27,7 +27,11 @@ function rawPost(
         const chunks: Buffer[] = [];
         res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
         res.on('end', () => {
-          resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') });
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+            headers: res.headers,
+          });
         });
       },
     );
@@ -36,6 +40,58 @@ function rawPost(
       req.write(body);
     }
     req.end();
+  });
+}
+
+function rawTcpRequest(
+  port: number,
+  frames: string | string[],
+): Promise<{ status: number; raw: string }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const list = Array.isArray(frames) ? frames : [frames];
+    const chunks: Buffer[] = [];
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const firstLine = raw.split('\r\n')[0] ?? '';
+      const match = firstLine.match(/^HTTP\/\d\.\d\s+(\d{3})/);
+      resolve({ status: match ? Number(match[1]) : 0, raw });
+    };
+
+    const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+      let idx = 0;
+      const writeNext = () => {
+        if (settled || sock.destroyed || !sock.writable || idx >= list.length) return;
+        const ok = sock.write(list[idx++]);
+        if (idx < list.length) {
+          if (ok) {
+            setImmediate(writeNext);
+          } else {
+            sock.once('drain', writeNext);
+          }
+        }
+      };
+      writeNext();
+    });
+
+    sock.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    sock.on('end', finish);
+    sock.on('close', () => {
+      if (chunks.length > 0) finish();
+    });
+    sock.once('error', (err) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      if ((code === 'ECONNRESET' || code === 'EPIPE') && chunks.length > 0) {
+        finish();
+        return;
+      }
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
   });
 }
 
@@ -473,16 +529,130 @@ describe('v4 visual studio + v0.2 backend integration', () => {
       });
       expect(malformed.status).toBe(400);
 
-      // 6. Real TCP oversized (>1MB) JSON POST is rejected with 413
-      const oversized = await fetch(endpoint, {
+      // 6. Real TCP oversized (>1MB) JSON POST is rejected with 413 and sends Connection: close
+      // so HTTP/1.1 keep-alive clients do not hit ECONNRESET on the subsequent request.
+      const hostHeader = `127.0.0.1:${port}`;
+      const oversized = await rawTcpRequest(port, [
+        `POST /api/boards/${slug}/backfill/run HTTP/1.1\r\n` +
+          `Host: ${hostHeader}\r\n` +
+          `Authorization: Bearer ${srv.token}\r\n` +
+          `Content-Type: application/json\r\n` +
+          `Content-Length: 1200000\r\n` +
+          `Connection: keep-alive\r\n\r\n`,
+        '{"reason":"' + 'x'.repeat(32_768),
+      ]);
+      expect(oversized.status).toBe(413);
+      expect(oversized.raw.toLowerCase()).toContain('connection: close');
+
+      // 7. Chunked 0-byte POST with no Content-Type succeeds (200)
+      const chunkedEmpty = await rawTcpRequest(
+        port,
+        `POST /api/boards/${slug}/backfill/run HTTP/1.1\r\n` +
+          `Host: ${hostHeader}\r\n` +
+          `Authorization: Bearer ${srv.token}\r\n` +
+          `Transfer-Encoding: chunked\r\n` +
+          `Connection: close\r\n\r\n` +
+          `0\r\n\r\n`,
+      );
+      expect(chunkedEmpty.status).toBe(200);
+
+      // 8. Chunked non-empty POST with no Content-Type is rejected with 415
+      const chunkedPayload = JSON.stringify({ reason: 'chunked without ct' });
+      const chunkedNonEmpty = await rawTcpRequest(
+        port,
+        `POST /api/boards/${slug}/backfill/run HTTP/1.1\r\n` +
+          `Host: ${hostHeader}\r\n` +
+          `Authorization: Bearer ${srv.token}\r\n` +
+          `Transfer-Encoding: chunked\r\n` +
+          `Connection: close\r\n\r\n` +
+          `${Buffer.byteLength(chunkedPayload).toString(16)}\r\n${chunkedPayload}\r\n0\r\n\r\n`,
+      );
+      expect(chunkedNonEmpty.status).toBe(415);
+
+      // 9. Chunked >1MB POST with no Content-Type is rejected with 413
+      const chunk64k = 'a'.repeat(65_536);
+      const chunkFrame = `${Buffer.byteLength(chunk64k).toString(16)}\r\n${chunk64k}\r\n`;
+      const chunkedOversized = await rawTcpRequest(port, [
+        `POST /api/boards/${slug}/backfill/run HTTP/1.1\r\n` +
+          `Host: ${hostHeader}\r\n` +
+          `Authorization: Bearer ${srv.token}\r\n` +
+          `Transfer-Encoding: chunked\r\n` +
+          `Connection: close\r\n\r\n`,
+        ...Array.from({ length: 18 }, () => chunkFrame),
+        '0\r\n\r\n',
+      ]);
+      expect(chunkedOversized.status).toBe(413);
+
+      // 10. Bare POST with no Content-Length / Transfer-Encoding / Content-Type succeeds (200)
+      const barePost = await rawTcpRequest(
+        port,
+        `POST /api/boards/${slug}/backfill/run HTTP/1.1\r\n` +
+          `Host: ${hostHeader}\r\n` +
+          `Authorization: Bearer ${srv.token}\r\n` +
+          `Connection: close\r\n\r\n`,
+      );
+      expect(barePost.status).toBe(200);
+
+      // 11. Strict schema validation rejects string boolean coercion & invalid parentSessionId
+      const badBoolBackfill = await fetch(endpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${srv.token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ reason: 'x'.repeat(1_200_000) }),
+        body: JSON.stringify({ pushToCliSessions: 'false' }),
       });
-      expect(oversized.status).toBe(413);
+      expect(badBoolBackfill.status).toBe(400);
+
+      const badDiscoverLink = await fetch(`${srv.url}/api/boards/${slug}/sessions/discover-link`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${srv.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ parentSessionId: '../../etc/passwd', externalRefs: ['nonexistent'] }),
+      });
+      expect(badDiscoverLink.status).toBe(400);
+
+      // 12. Real TCP empty POSTs across discover-link, dispatch, and sessions/:id/sync + 415 on sync text/plain
+      const sess = await store.registerSession(slug, { title: 'HTTP Sync Session', harness: 'codex' });
+      const note = await store.createAnnotation(slug, {
+        kind: 'note',
+        lens: 'brief',
+        prompt: 'Note cannot be dispatched',
+      });
+
+      const emptySync = await rawPost(`${srv.url}/api/boards/${slug}/sessions/${sess.id}/sync`, {
+        Authorization: `Bearer ${srv.token}`,
+        'Content-Length': '0',
+      });
+      expect(emptySync.status).toBe(200);
+
+      const syncWrongCt = await fetch(`${srv.url}/api/boards/${slug}/sessions/${sess.id}/sync`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${srv.token}`,
+          'Content-Type': 'text/plain',
+        },
+        body: 'not json',
+      });
+      expect(syncWrongCt.status).toBe(415);
+
+      const emptyDispatchNote = await rawPost(
+        `${srv.url}/api/boards/${slug}/annotations/${note.id}/dispatch`,
+        {
+          Authorization: `Bearer ${srv.token}`,
+          'Content-Length': '0',
+        },
+      );
+      // Passes readOptionalJson and hits business validation (400), not 415
+      expect(emptyDispatchNote.status).toBe(400);
+
+      const emptyDiscoverLink = await rawPost(`${srv.url}/api/boards/${slug}/sessions/discover-link`, {
+        Authorization: `Bearer ${srv.token}`,
+        'Content-Length': '0',
+      });
+      expect(emptyDiscoverLink.status).toBe(200);
     } finally {
       await srv.close();
     }

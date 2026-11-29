@@ -32,7 +32,6 @@ import {
   Zap,
 } from 'lucide-react';
 import type { BoardSnapshot, DiscoveredLocalSession, Session, SessionStatus } from '../types';
-import type { ThemeId, ThemeMode } from '../theme';
 import { api } from '../api';
 import { isSafeHttpUrl } from '../security';
 import { buildSessionDeltaMarkdown } from '../utils/delta';
@@ -42,8 +41,6 @@ import { InfoHint, Tooltip } from './Tooltip';
 
 interface SessionsLensProps {
   snapshot: BoardSnapshot;
-  theme: ThemeMode;
-  themeId: ThemeId;
   onRefresh: () => void;
   onInspectDecision: (decisionId: string) => void;
   onNavigateLens: (lens: string) => void;
@@ -134,7 +131,6 @@ function computeHierarchyLayout(
   driftBySessionId: Map<string, number>,
   currentRevision: number,
   selectedId: string | null,
-  _theme: ThemeMode,
 ) {
   const byId = new Map(sessions.map((s) => [s.id, s]));
   const depthMap = new Map<string, number>();
@@ -215,8 +211,6 @@ function computeHierarchyLayout(
 
 export function SessionsLens({
   snapshot,
-  theme,
-  themeId: _themeId,
   onRefresh,
   onInspectDecision,
   onNavigateLens,
@@ -224,7 +218,6 @@ export function SessionsLens({
 }: SessionsLensProps) {
   const [selectedId, setSelectedId] = useState<string | null>(snapshot.sessions[0]?.id ?? null);
   const [filter, setFilter] = useState<'all' | 'open' | 'done'>('all');
-  const [showCreate, setShowCreate] = useState(false);
   const [showDiscover, setShowDiscover] = useState(false);
   const [discovered, setDiscovered] = useState<DiscoveredLocalSession[]>([]);
   const [scanning, setScanning] = useState(false);
@@ -235,11 +228,10 @@ export function SessionsLens({
   const [copiedDelta, setCopiedDelta] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const [newTitle, setNewTitle] = useState('');
-  const [newHarness, setNewHarness] = useState('claude-code');
-  const [newParent, setNewParent] = useState('');
-  const [newSummary, setNewSummary] = useState('');
-  const [newRef, setNewRef] = useState('');
+  useEffect(() => {
+    setSelectedId(snapshot.sessions[0]?.id ?? null);
+    setConfirmDelete(false);
+  }, [snapshot.config.slug]);
 
   const filteredSessions = useMemo(() => {
     if (filter === 'open') {
@@ -256,7 +248,9 @@ export function SessionsLens({
     [snapshot.drift.driftedSessions],
   );
 
-  const selectedSession = snapshot.sessions.find((s) => s.id === selectedId) ?? null;
+  const selectedSession =
+    snapshot.sessions.find((s) => s.id === selectedId) ?? snapshot.sessions[0] ?? null;
+  const activeSelectedId = selectedSession?.id ?? null;
 
   const computed = useMemo(
     () =>
@@ -264,10 +258,9 @@ export function SessionsLens({
         filteredSessions,
         driftBySessionId,
         snapshot.config.revision,
-        selectedId,
-        theme,
+        activeSelectedId,
       ),
-    [filteredSessions, driftBySessionId, snapshot.config.revision, selectedId, theme],
+    [filteredSessions, driftBySessionId, snapshot.config.revision, activeSelectedId],
   );
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<SessionNodeData>>(computed.nodes);
@@ -315,24 +308,6 @@ export function SessionsLens({
     },
     [snapshot.config.slug, onRefresh],
   );
-
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newTitle.trim()) return;
-    const created = await api.registerSession(snapshot.config.slug, {
-      title: newTitle.trim(),
-      harness: newHarness,
-      parentSessionId: newParent || null,
-      summary: newSummary.trim(),
-      externalRef: newRef.trim() || undefined,
-    });
-    setNewTitle('');
-    setNewSummary('');
-    setNewRef('');
-    setShowCreate(false);
-    setSelectedId(created.id);
-    onRefresh();
-  };
 
   const handleUpdateField = async (patch: Partial<Session>) => {
     if (!selectedSession) return;
@@ -942,97 +917,6 @@ export function SessionsLens({
               )}
             </div>
           </div>
-        </div>
-      )}
-
-      {showCreate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <form
-            onSubmit={handleCreate}
-            className="cd-card w-full max-w-md rounded-xl p-5 space-y-4"
-            style={{ boxShadow: 'var(--shadow-modal)' }}
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-[var(--ink)]">Register Session</h3>
-              <button type="button" onClick={() => setShowCreate(false)} className="cd-btn-ghost p-1 rounded">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Session Title</label>
-                <input
-                  required
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder="e.g. Implement OAuth PKCE flow"
-                  className="cd-input w-full rounded-lg px-3 py-2 text-xs"
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Harness</label>
-                  <select
-                    value={newHarness}
-                    onChange={(e) => setNewHarness(e.target.value)}
-                    className="cd-input w-full rounded-lg px-2.5 py-2 text-xs"
-                  >
-                    <option value="antigravity">antigravity</option>
-                    <option value="claude-code">claude-code</option>
-                    <option value="codex">codex</option>
-                    <option value="cursor">cursor</option>
-                    <option value="grok">grok</option>
-                    <option value="skill">skill</option>
-                    <option value="custom">custom</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Parent Session</label>
-                  <select
-                    value={newParent}
-                    onChange={(e) => setNewParent(e.target.value)}
-                    className="cd-input w-full rounded-lg px-2.5 py-2 text-xs"
-                  >
-                    <option value="">None (Root)</option>
-                    {snapshot.sessions.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.title}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Summary</label>
-                <textarea
-                  rows={3}
-                  value={newSummary}
-                  onChange={(e) => setNewSummary(e.target.value)}
-                  placeholder="What is this thread working on?"
-                  className="cd-input w-full rounded-lg px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">
-                  External Thread Ref / URL (optional)
-                </label>
-                <input
-                  value={newRef}
-                  onChange={(e) => setNewRef(e.target.value)}
-                  placeholder="cursor://... or https://..."
-                  className="cd-input w-full rounded-lg px-3 py-2 text-xs"
-                />
-              </div>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowCreate(false)} className="cd-btn-ghost px-3 py-1.5 rounded-lg text-xs">
-                Cancel
-              </button>
-              <button type="submit" className="cd-btn-primary px-4 py-1.5 rounded-lg text-xs">
-                Register
-              </button>
-            </div>
-          </form>
         </div>
       )}
     </div>
