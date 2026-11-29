@@ -15,6 +15,20 @@ import {
   type MediaKind,
 } from '@contextdeck/core';
 import { createContextDeckMcpServer } from './mcp.js';
+import {
+  detectLocalRunners,
+  dispatchAnnotationToLocalRunner,
+  resolveAutoRunner,
+} from './runner.js';
+import {
+  discoverAllLocalSessions,
+  linkDiscoveredSessions,
+} from './session-discovery.js';
+import {
+  installAutoSyncHooks,
+  runSeamlessBackfill,
+  syncSingleSessionViaCli,
+} from './backfill.js';
 
 export interface AppOptions {
   store: ContextDeckStore;
@@ -92,6 +106,25 @@ export function createApp(options: AppOptions): {
     });
   });
 
+  // Auto-detect installed local agent CLIs (agy, claude, codex)
+  app.get('/api/runners', async (c) => {
+    const slug = c.req.query('board');
+    const available = detectLocalRunners();
+    let autoDetected: string | null = available[0]?.harness ?? null;
+    let reason = available[0] ? `Default available CLI (${available[0].label})` : 'No local CLI detected';
+    if (store.isInitialized()) {
+      try {
+        const snapshot = await store.getSnapshot(slug || undefined);
+        const resolved = resolveAutoRunner(snapshot, 'auto');
+        autoDetected = resolved.runner?.harness ?? null;
+        reason = resolved.reason;
+      } catch {
+        // ignore if workspace not initialized
+      }
+    }
+    return c.json({ available, autoDetected, reason });
+  });
+
   // Live SSE stream for real-time UI updates
   app.get('/api/events', (c) => {
     return streamSSE(c, async (stream) => {
@@ -149,6 +182,88 @@ export function createApp(options: AppOptions): {
     const slug = c.req.param('slug');
     const snapshot = await store.getSnapshot(slug);
     return c.json(snapshot);
+  });
+
+  app.patch('/api/boards/:slug/config', async (c) => {
+    const slug = c.req.param('slug');
+    const body = await c.req.json();
+    const updated = await store.updateBoardConfig(slug, body);
+    await store.writeLiveContextMirror(slug).catch(() => {});
+    broadcast('board.changed', slug);
+    return c.json(updated);
+  });
+
+  app.put('/api/boards/:slug/brief-depth', async (c) => {
+    const slug = c.req.param('slug');
+    const body = await c.req.json();
+    const sections = await store.updateBriefDepth(
+      slug,
+      Array.isArray(body.sections) ? body.sections : [],
+      body.actor ?? { type: 'human', label: 'web-ui' },
+    );
+    await store.writeLiveContextMirror(slug).catch(() => {});
+    broadcast('board.changed', slug);
+    return c.json({ sections });
+  });
+
+  // Real local session discovery (Antigravity, Claude Code, Codex)
+  app.get('/api/sessions/discover', async (c) => {
+    const slug = c.req.query('board');
+    const includeInternal = c.req.query('includeInternal') === 'true';
+    const existingSessions = slug ? await store.listSessions(slug).catch(() => []) : [];
+    const discovered = await discoverAllLocalSessions({ includeInternal, existingSessions });
+    return c.json({ discovered });
+  });
+
+  app.post('/api/boards/:slug/sessions/discover-link', async (c) => {
+    const slug = c.req.param('slug');
+    const body = await c.req.json().catch(() => ({}));
+    const res = await linkDiscoveredSessions({
+      store,
+      boardSlug: slug,
+      externalRefs: Array.isArray(body.externalRefs) ? body.externalRefs : undefined,
+      parentSessionId: body.parentSessionId ?? undefined,
+      branchReason: typeof body.branchReason === 'string' ? body.branchReason : undefined,
+    });
+    await store.writeLiveContextMirror(slug).catch(() => {});
+    broadcast('board.changed', slug);
+    return c.json(res);
+  });
+
+  app.post('/api/boards/:slug/sessions/:id/cli-sync', async (c) => {
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
+    const job = await syncSingleSessionViaCli({
+      store,
+      boardSlug: slug,
+      sessionId: id,
+      triggerReason: 'Direct CLI session sync',
+      broadcast,
+    });
+    return c.json({ job });
+  });
+
+  // Seamless Auto-Backfill Engine
+  app.post('/api/boards/:slug/backfill/run', async (c) => {
+    const slug = c.req.param('slug');
+    const body = await c.req.json().catch(() => ({}));
+    const res = await runSeamlessBackfill({
+      store,
+      boardSlug: slug,
+      triggerReason: typeof body.reason === 'string' ? body.reason : 'Manual backfill trigger',
+      broadcast,
+      pushToCliSessions: Boolean(body.pushToCliSessions),
+    });
+    return c.json(res);
+  });
+
+  app.post('/api/boards/:slug/hooks/install', async (c) => {
+    const slug = c.req.param('slug');
+    const snap = await store.getSnapshot(slug);
+    const targetDir = snap.config.projectPath || store.rootDir;
+    await store.writeLiveContextMirror(slug);
+    const res = await installAutoSyncHooks(targetDir, slug);
+    return c.json({ projectPath: targetDir, ...res });
   });
 
   app.get('/api/boards/:slug/context-pack', async (c) => {
@@ -222,7 +337,20 @@ export function createApp(options: AppOptions): {
     const slug = c.req.param('slug');
     const body = await c.req.json();
     const decision = await store.recordDecision(slug, body, body.actor ?? { type: 'human', label: 'web-ui' });
+    await store.writeLiveContextMirror(slug).catch(() => {});
     broadcast('board.changed', slug);
+
+    // Seamless auto-backfill whenever a decision supersedes an older one
+    const snap = await store.getSnapshot(slug);
+    if (snap.config.autoBackfill && decision.supersedes) {
+      void runSeamlessBackfill({
+        store,
+        boardSlug: slug,
+        triggerReason: `${decision.id} superseded ${decision.supersedes}`,
+        broadcast,
+        pushToCliSessions: false,
+      });
+    }
     return c.json(decision, 201);
   });
 
@@ -430,6 +558,65 @@ export function createApp(options: AppOptions): {
     await store.refreshArtifactDecisions(slug, type, id, { type: 'human', label: 'web-ui' });
     broadcast('board.changed', slug);
     return c.json({ refreshed: true });
+  });
+
+  // 2-Way Annotations (Notes, Inline Q&A, Agent Change Requests)
+  app.post('/api/boards/:slug/annotations', async (c) => {
+    const slug = c.req.param('slug');
+    const body = await c.req.json();
+    const shouldDispatch =
+      body.dispatch !== false && (body.kind === 'question' || body.kind === 'change_request');
+    const ann = await store.createAnnotation(
+      slug,
+      {
+        ...body,
+        status: shouldDispatch ? 'running' : body.kind === 'note' ? 'resolved' : 'open',
+      },
+      body.actor ?? { type: 'human', label: 'web-ui' },
+    );
+    broadcast('board.changed', slug);
+
+    if (shouldDispatch) {
+      void dispatchAnnotationToLocalRunner({
+        store,
+        boardSlug: slug,
+        annotationId: ann.id,
+        preferredHarness: body.runnerHarness,
+        broadcast,
+      });
+    }
+    return c.json(ann, 201);
+  });
+
+  app.patch('/api/boards/:slug/annotations/:id', async (c) => {
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
+    const body = await c.req.json();
+    const updated = await store.updateAnnotation(slug, id, body, body.actor ?? { type: 'human', label: 'web-ui' });
+    broadcast('board.changed', slug);
+    return c.json(updated);
+  });
+
+  app.post('/api/boards/:slug/annotations/:id/dispatch', async (c) => {
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
+    const body = await c.req.json().catch(() => ({}));
+    void dispatchAnnotationToLocalRunner({
+      store,
+      boardSlug: slug,
+      annotationId: id,
+      preferredHarness: body.runnerHarness,
+      broadcast,
+    });
+    return c.json({ dispatched: true, id });
+  });
+
+  app.delete('/api/boards/:slug/annotations/:id', async (c) => {
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
+    await store.deleteAnnotation(slug, id);
+    broadcast('board.changed', slug);
+    return c.json({ deleted: true });
   });
 
   // Streamable HTTP MCP Endpoint (/mcp) — stateless per-request for zero-friction multi-client compatibility

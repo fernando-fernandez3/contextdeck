@@ -283,6 +283,8 @@ mediaCmd
   .option('--file <path>', 'Local file to copy into the board')
   .option('--url <url>', 'External URL')
   .option('--transcript <text>', 'Transcript text or path to .txt/.md file')
+  .option('--chapters <path>', 'Path to chapters JSON array or /idea-to-video timeline.json')
+  .option('--duration <seconds>', 'Media duration in seconds')
   .option('--based-on <csv>', 'Comma-separated decision IDs')
   .option('--tags <csv>', 'Comma-separated tags')
   .action(async (title, opts) => {
@@ -295,12 +297,46 @@ mediaCmd
         // treat as literal text
       }
     }
+
+    let chapters: Array<{ timeSec: number; title: string }> | undefined;
+    let durationSec = opts.duration ? Number.parseFloat(String(opts.duration)) : undefined;
+
+    if (opts.chapters) {
+      const parsed = JSON.parse(await fs.readFile(path.resolve(opts.chapters), 'utf8'));
+      if (Array.isArray(parsed)) {
+        chapters = parsed.map((c: Record<string, unknown>) => ({
+          timeSec: Math.round(Number(c.timeSec ?? c.start ?? 0) * 10) / 10,
+          title: String(c.title ?? c.label ?? 'Chapter'),
+        }));
+      } else if (parsed && Array.isArray(parsed.scenes)) {
+        chapters = parsed.scenes.map((s: Record<string, unknown>) => ({
+          timeSec: Math.round(Number(s.start ?? s.timeSec ?? 0) * 10) / 10,
+          title: String(s.label ?? s.title ?? s.id ?? 'Scene'),
+        }));
+        if (!durationSec && typeof parsed.total_duration === 'number') {
+          durationSec = Math.round(parsed.total_duration);
+        }
+        if (!transcript) {
+          transcript = parsed.scenes
+            .map((s: Record<string, unknown>) => {
+              const start = Number(s.start ?? 0);
+              const m = Math.floor(start / 60);
+              const sec = String(Math.floor(start % 60)).padStart(2, '0');
+              return `[${m}:${sec}] ${String(s.label ?? s.id ?? '')}\n${String(s.narration ?? '')}`.trim();
+            })
+            .join('\n\n');
+        }
+      }
+    }
+
     const artifact = await store.addMedia(opts.board, {
       title,
       kind: opts.type as MediaKind,
       sourceFilePath: opts.file ? path.resolve(opts.file) : undefined,
       externalUrl: opts.url,
       transcript,
+      chapters,
+      durationSec: Number.isFinite(durationSec) ? durationSec : undefined,
       basedOnDecisions: opts.basedOn
         ? String(opts.basedOn).split(',').map((s) => s.trim()).filter(Boolean)
         : [],

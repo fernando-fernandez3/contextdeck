@@ -4,5 +4,8 @@ dist/
 *.log
 .DS_Store
 .contextdeck/.cache/
+.contextdeck/LIVE_CONTEXT.md
+.contextdeck/boards/*/LIVE_CONTEXT.md
+.contextdeck/boards/*/backfill/
 coverage/
 *.tsbuildinfo

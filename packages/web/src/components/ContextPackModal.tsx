@@ -46,7 +46,7 @@ export function ContextPackModal({
     setStatusMsg(null);
     try {
       const res = await api.applyContextUpdate(boardSlug, importText);
-      setStatusMsg(`Applied ${res.appliedCount} update(s) to board "${boardSlug}"!`);
+      setStatusMsg(`Applied ${res.appliedCount} update(s) to "${boardSlug}".`);
       setImportText('');
       onApplied();
     } catch (err) {
@@ -57,16 +57,19 @@ export function ContextPackModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-      <div className="w-full max-w-3xl rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-zinc-800">
-          <div className="flex items-center gap-2">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <div
+        className="cd-card w-full max-w-3xl rounded-xl overflow-hidden flex flex-col max-h-[85vh]"
+        style={{ boxShadow: 'var(--shadow-modal)' }}
+      >
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border)] bg-[var(--surface-2)]">
+          <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5">
             <button
               onClick={() => setMode('export')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition ${
                 mode === 'export'
-                  ? 'bg-indigo-500/20 text-indigo-200 border border-indigo-500/40'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                  : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
               }`}
             >
               <Download className="w-3.5 h-3.5" />
@@ -74,17 +77,17 @@ export function ContextPackModal({
             </button>
             <button
               onClick={() => setMode('import')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition ${
                 mode === 'import'
-                  ? 'bg-indigo-500/20 text-indigo-200 border border-indigo-500/40'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                  : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
               }`}
             >
               <Upload className="w-3.5 h-3.5" />
               Paste Web-Chat Update
             </button>
           </div>
-          <button onClick={onClose} className="text-zinc-400 hover:text-zinc-100 p-1">
+          <button onClick={onClose} className="cd-btn-ghost p-1.5 rounded-md">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -92,16 +95,16 @@ export function ContextPackModal({
         <div className="p-5 overflow-y-auto flex-1 space-y-3">
           {mode === 'export' ? (
             <>
-              <div className="flex items-center justify-between gap-4">
-                <p className="text-xs text-zinc-400">
-                  Paste this compact snapshot into <strong className="text-zinc-200">Grok, ChatGPT, Claude Web</strong>, or any chat without local MCP access.
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <p className="text-xs text-[var(--ink-2)]">
+                  Paste this compact snapshot into <strong className="text-[var(--ink)]">Grok, ChatGPT, Claude Web</strong>, or any chat without local MCP access.
                 </p>
-                <label className="inline-flex items-center gap-2 text-xs text-zinc-300 shrink-0 cursor-pointer">
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--ink-2)] shrink-0 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={includeProtocol}
                     onChange={(e) => setIncludeProtocol(e.target.checked)}
-                    className="rounded border-zinc-700 bg-zinc-800"
+                    className="rounded"
                   />
                   Include JSON sync-back prompt
                 </label>
@@ -109,12 +112,12 @@ export function ContextPackModal({
               <textarea
                 readOnly
                 value={packText}
-                className="w-full h-96 rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-zinc-200 focus:outline-none"
+                className="cd-well w-full h-96 rounded-lg p-3.5 font-mono text-xs text-[var(--ink)] focus:outline-none"
               />
-              <div className="flex justify-end gap-2">
+              <div className="flex justify-end">
                 <button
                   onClick={handleCopy}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition"
+                  className="cd-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs"
                 >
                   {copied ? <Check className="w-3.5 h-3.5" /> : <ClipboardCopy className="w-3.5 h-3.5" />}
                   {copied ? 'Copied!' : 'Copy to Clipboard'}
@@ -123,22 +126,22 @@ export function ContextPackModal({
             </>
           ) : (
             <>
-              <p className="text-xs text-zinc-400">
-                Paste a response from Grok, ChatGPT, or Claude Web containing a fenced JSON update block (decisions, tasks, diagrams, quizzes, or session summary).
+              <p className="text-xs text-[var(--ink-2)]">
+                Paste a response from Grok, ChatGPT, or Claude Web containing a fenced JSON update block.
               </p>
               <textarea
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
                 placeholder={'{\n  "sessionTitle": "Grok Architecture Chat",\n  "harness": "grok",\n  "sessionSummary": "Agreed to cache parsed diagrams in memory",\n  "decisions": [{ "title": "...", "summary": "..." }]\n}'}
-                className="w-full h-80 rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-zinc-200 focus:outline-none focus:border-indigo-500"
+                className="cd-input w-full h-80 rounded-lg p-3.5 font-mono text-xs"
               />
               {errorMsg && (
-                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                <div className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]">
                   {errorMsg}
                 </div>
               )}
               {statusMsg && (
-                <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                <div className="rounded-lg border border-[var(--ok-border)] bg-[var(--ok-soft)] px-3 py-2 text-xs text-[var(--ok)]">
                   {statusMsg}
                 </div>
               )}
@@ -146,7 +149,7 @@ export function ContextPackModal({
                 <button
                   disabled={busy || !importText.trim()}
                   onClick={handleImport}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white transition"
+                  className="cd-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs disabled:opacity-50"
                 >
                   <Upload className="w-3.5 h-3.5" />
                   {busy ? 'Applying...' : 'Apply Updates to Board'}

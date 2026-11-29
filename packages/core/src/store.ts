@@ -4,10 +4,13 @@ import { existsSync } from 'node:fs';
 import yaml from 'js-yaml';
 import chokidar, { type FSWatcher } from 'chokidar';
 import {
+  AnnotationSchema,
+  BackfillJobSchema,
   BoardConfigSchema,
   BoardEventSchema,
   DEFAULT_LENSES,
   DecisionSchema,
+  DepthBriefSectionSchema,
   DiagramSchema,
   MediaArtifactSchema,
   QuizAttemptSchema,
@@ -15,12 +18,17 @@ import {
   SessionSchema,
   TaskSchema,
   type Actor,
+  type Annotation,
+  type AnnotationKind,
+  type AnnotationStatus,
+  type BackfillJob,
   type BoardConfig,
   type BoardEvent,
   type BoardSnapshot,
   type ContextUpdatePayload,
   type Decision,
   type DecisionStatus,
+  type DepthBriefSection,
   type Diagram,
   type DiagramKind,
   type LensConfig,
@@ -385,6 +393,194 @@ export class ContextDeckStore {
     return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
+  public async listAnnotations(slug: string): Promise<Annotation[]> {
+    const dir = path.join(this.boardPath(slug), 'annotations');
+    const files = await listFiles(dir, '.json');
+    const out: Annotation[] = [];
+    for (const file of files) {
+      try {
+        const raw = await fs.readFile(path.join(dir, file), 'utf8');
+        const parsed = AnnotationSchema.safeParse(JSON.parse(raw));
+        if (parsed.success) out.push(parsed.data);
+      } catch {
+        // ignore invalid annotation
+      }
+    }
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  public async updateBoardConfig(
+    boardSlug: string | undefined,
+    patch: Partial<Pick<BoardConfig, 'title' | 'description' | 'projectPath' | 'autoBackfill'>>,
+  ): Promise<BoardConfig> {
+    const slug = await this.resolveBoardSlug(boardSlug);
+    const cfg = await this.readBoardConfig(slug);
+    const next = BoardConfigSchema.parse({
+      ...cfg,
+      ...patch,
+      updatedAt: nowIso(),
+    });
+    await writeYamlFile(path.join(this.boardPath(slug), 'board.yaml'), next);
+    return next;
+  }
+
+  public async readBriefDepth(slug: string): Promise<DepthBriefSection[]> {
+    const filePath = path.join(this.boardPath(slug), 'brief.depth.json');
+    try {
+      const raw = await fs.readFile(filePath, 'utf8');
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      const out: DepthBriefSection[] = [];
+      for (const item of arr) {
+        const parsed = DepthBriefSectionSchema.safeParse(item);
+        if (parsed.success) out.push(parsed.data);
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  public async updateBriefDepth(
+    boardSlug: string | undefined,
+    sections: DepthBriefSection[],
+    actor: Actor = DEFAULT_ACTOR,
+  ): Promise<DepthBriefSection[]> {
+    const slug = await this.resolveBoardSlug(boardSlug);
+    const validated = sections.map((s) => DepthBriefSectionSchema.parse(s));
+    await fs.writeFile(
+      path.join(this.boardPath(slug), 'brief.depth.json'),
+      `${JSON.stringify(validated, null, 2)}\n`,
+      'utf8',
+    );
+    const cfg = await this.bumpRevision(slug);
+    await this.appendEvent(slug, {
+      revision: cfg.revision,
+      actor,
+      kind: 'brief.depth_updated',
+      summary: `Updated depth-layered brief (${validated.length} sections)`,
+    });
+    return validated;
+  }
+
+  public async listBackfillJobs(slug: string): Promise<BackfillJob[]> {
+    const filePath = path.join(this.boardPath(slug), 'backfill', 'jobs.json');
+    try {
+      const raw = await fs.readFile(filePath, 'utf8');
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      const out: BackfillJob[] = [];
+      for (const item of arr) {
+        const parsed = BackfillJobSchema.safeParse(item);
+        if (parsed.success) out.push(parsed.data);
+      }
+      return out.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    } catch {
+      return [];
+    }
+  }
+
+  public async upsertBackfillJob(
+    boardSlug: string | undefined,
+    job: BackfillJob,
+  ): Promise<BackfillJob> {
+    const slug = await this.resolveBoardSlug(boardSlug);
+    const dir = path.join(this.boardPath(slug), 'backfill');
+    await ensureDir(dir);
+    const validated = BackfillJobSchema.parse(job);
+    const list = await this.listBackfillJobs(slug);
+    const filtered = list.filter((j) => j.id !== validated.id);
+    const next = [validated, ...filtered].slice(0, 40);
+    await fs.writeFile(path.join(dir, 'jobs.json'), `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+    return validated;
+  }
+
+  public async writeLiveContextMirror(boardSlug?: string): Promise<string[]> {
+    const slug = await this.resolveBoardSlug(boardSlug);
+    const snap = await this.getSnapshot(slug);
+    const accepted = snap.decisions.filter((d) => d.status === 'accepted');
+    const superseded = snap.decisions.filter((d) => d.status === 'superseded');
+    const openTasks = snap.tasks.filter((t) => t.column !== 'done');
+    const recentQa = snap.annotations.filter((a) => a.kind === 'question' && a.response).slice(0, 5);
+    const activeSessions = snap.sessions.filter((s) => s.status === 'active' || s.status === 'paused');
+
+    const lines: string[] = [
+      `# ContextDeck Live Context — ${snap.config.title}`,
+      `> Board: \`${snap.config.slug}\` | Revision: **r${snap.config.revision}** | Updated: ${snap.config.updatedAt}`,
+      `> Auto-generated by ContextDeck. Sibling agent sessions read this file to stay aligned without copy/paste.`,
+      '',
+    ];
+
+    if (snap.briefDepth.length > 0) {
+      lines.push('## At a Glance');
+      for (const sec of snap.briefDepth) {
+        lines.push(`### ${sec.title}`);
+        for (const bullet of sec.glance) lines.push(`- ${bullet}`);
+      }
+      lines.push('');
+    } else if (snap.brief.trim()) {
+      lines.push('## Brief', snap.brief.trim().slice(0, 1200), '');
+    }
+
+    lines.push(`## Governing Decisions (${accepted.length} accepted)`);
+    for (const d of accepted) {
+      lines.push(`- **${d.id} — ${d.title}**: ${d.summary || '(accepted)'}`);
+    }
+    if (superseded.length > 0) {
+      lines.push('', '## Superseded (DO NOT USE)');
+      for (const d of superseded) {
+        lines.push(`- ~~${d.id} — ${d.title}~~ -> replaced by **${d.supersededBy ?? 'newer decision'}**`);
+      }
+    }
+    lines.push('');
+
+    if (openTasks.length > 0) {
+      lines.push(`## Open Work (${openTasks.length})`);
+      for (const t of openTasks.slice(0, 8)) {
+        lines.push(`- [${t.column}] **${t.title}** (${t.priority}, @${t.assignee})`);
+      }
+      lines.push('');
+    }
+
+    if (activeSessions.length > 0) {
+      lines.push(`## Active Sibling Sessions (${activeSessions.length})`);
+      for (const s of activeSessions) {
+        lines.push(
+          `- **${s.title}** (${s.harness}, ${s.status}${s.branchReason ? `, ${s.branchReason}` : ''}) — synced r${s.lastSyncedRevision}/${snap.config.revision}`,
+        );
+      }
+      lines.push('');
+    }
+
+    if (recentQa.length > 0) {
+      lines.push('## Recent Q&A');
+      for (const qa of recentQa) {
+        lines.push(`- **Q:** ${qa.prompt}`, `  **A:** ${qa.response.replace(/\s+/g, ' ').slice(0, 220)}`);
+      }
+      lines.push('');
+    }
+
+    const content = `${lines.join('\n')}\n`;
+    const written: string[] = [];
+    const boardMirror = path.join(this.boardPath(slug), 'LIVE_CONTEXT.md');
+    await fs.writeFile(boardMirror, content, 'utf8');
+    written.push(boardMirror);
+
+    const workspaceMirror = path.join(this.deckDir, 'LIVE_CONTEXT.md');
+    await fs.writeFile(workspaceMirror, content, 'utf8');
+    written.push(workspaceMirror);
+
+    if (snap.config.projectPath && existsSync(snap.config.projectPath)) {
+      const projDeckDir = path.join(snap.config.projectPath, CONTEXTDECK_DIR_NAME);
+      await ensureDir(projDeckDir);
+      const projMirror = path.join(projDeckDir, 'LIVE_CONTEXT.md');
+      await fs.writeFile(projMirror, content, 'utf8');
+      written.push(projMirror);
+    }
+
+    return written;
+  }
+
   public async getSnapshot(boardSlug?: string): Promise<BoardSnapshot> {
     const slug = await this.resolveBoardSlug(boardSlug);
     const config = await this.readBoardConfig(slug);
@@ -395,13 +591,27 @@ export class ContextDeckStore {
       brief = '';
     }
 
-    const [sessions, decisions, tasks, diagrams, media, quizzes, events] = await Promise.all([
+    const [
+      briefDepth,
+      sessions,
+      decisions,
+      tasks,
+      diagrams,
+      media,
+      quizzes,
+      annotations,
+      backfillJobs,
+      events,
+    ] = await Promise.all([
+      this.readBriefDepth(slug),
       this.listSessions(slug),
       this.listDecisions(slug),
       this.listTasks(slug),
       this.listDiagrams(slug),
       this.listMedia(slug),
       this.listQuizzes(slug),
+      this.listAnnotations(slug),
+      this.listBackfillJobs(slug),
       this.readEvents(slug),
     ]);
 
@@ -419,12 +629,15 @@ export class ContextDeckStore {
     return {
       config,
       brief,
+      briefDepth,
       sessions,
       decisions,
       tasks,
       diagrams,
       media,
       quizzes,
+      annotations,
+      backfillJobs,
       events,
       drift,
     };
@@ -459,6 +672,9 @@ export class ContextDeckStore {
       status?: SessionStatus;
       summary?: string;
       focusFiles?: string[];
+      source?: 'manual' | 'discovered';
+      model?: string;
+      branchReason?: string;
       lastSyncedRevision?: number;
     },
     actor: Actor = DEFAULT_ACTOR,
@@ -476,6 +692,9 @@ export class ContextDeckStore {
       status: input.status ?? 'active',
       summary: input.summary ?? '',
       focusFiles: input.focusFiles ?? [],
+      source: input.source ?? 'manual',
+      model: input.model,
+      branchReason: input.branchReason,
       lastSyncedRevision: input.lastSyncedRevision ?? cfg.revision,
       createdAt: now,
       updatedAt: now,
@@ -515,6 +734,9 @@ export class ContextDeckStore {
         | 'status'
         | 'summary'
         | 'focusFiles'
+        | 'source'
+        | 'model'
+        | 'branchReason'
         | 'lastSyncedRevision'
       >
     >,
@@ -1305,6 +1527,98 @@ export class ContextDeckStore {
 
     const snapshot = await this.getSnapshot(slug);
     return { appliedCount, sessionId: activeSessionId, snapshot };
+  }
+
+  public async createAnnotation(
+    boardSlug: string | undefined,
+    input: {
+      id?: string;
+      kind: AnnotationKind;
+      status?: AnnotationStatus;
+      lens?: string;
+      selectedText?: string;
+      regionLabel?: string;
+      regionRect?: { x: number; y: number; width: number; height: number } | null;
+      prompt: string;
+      response?: string;
+      runnerHarness?: string;
+      targetSessionId?: string | null;
+      savedToMastery?: boolean;
+    },
+    actor: Actor = { type: 'human', label: 'web-ui' },
+  ): Promise<Annotation> {
+    const slug = await this.resolveBoardSlug(boardSlug);
+    const dir = path.join(this.boardPath(slug), 'annotations');
+    await fs.mkdir(dir, { recursive: true });
+    const now = nowIso();
+    const id = input.id ?? shortId('ann');
+    const annotation = AnnotationSchema.parse({
+      id,
+      kind: input.kind,
+      status: input.status ?? (input.kind === 'note' ? 'resolved' : 'open'),
+      lens: input.lens ?? 'brief',
+      selectedText: input.selectedText ?? '',
+      regionLabel: input.regionLabel ?? '',
+      regionRect: input.regionRect ?? null,
+      prompt: input.prompt,
+      response: input.response ?? '',
+      runnerHarness: input.runnerHarness ?? 'auto',
+      targetSessionId: input.targetSessionId ?? null,
+      resultingDecisionId: null,
+      savedToMastery: input.savedToMastery ?? input.kind === 'question',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await fs.writeFile(path.join(dir, `${id}.json`), JSON.stringify(annotation, null, 2), 'utf8');
+    const cfg = await this.bumpRevision(slug);
+    await this.appendEvent(slug, {
+      revision: cfg.revision,
+      actor,
+      kind: `annotation.${annotation.kind}`,
+      entityId: annotation.id,
+      summary: `${annotation.kind === 'note' ? 'Pinned note' : annotation.kind === 'question' ? 'Asked Q&A' : 'Requested change'} on ${annotation.lens}: "${annotation.prompt.slice(0, 72)}"`,
+    });
+    return annotation;
+  }
+
+  public async updateAnnotation(
+    boardSlug: string | undefined,
+    annotationId: string,
+    patch: Partial<
+      Pick<
+        Annotation,
+        'status' | 'prompt' | 'response' | 'error' | 'runnerHarness' | 'resultingDecisionId' | 'savedToMastery'
+      >
+    >,
+    actor: Actor = DEFAULT_ACTOR,
+  ): Promise<Annotation> {
+    const slug = await this.resolveBoardSlug(boardSlug);
+    const filePath = path.join(this.boardPath(slug), 'annotations', `${annotationId}.json`);
+    const existingRaw = await fs.readFile(filePath, 'utf8');
+    const existing = AnnotationSchema.parse(JSON.parse(existingRaw));
+    const updated = AnnotationSchema.parse({
+      ...existing,
+      ...patch,
+      updatedAt: nowIso(),
+    });
+    await fs.writeFile(filePath, JSON.stringify(updated, null, 2), 'utf8');
+    if (patch.status === 'answered' || patch.status === 'resolved') {
+      const cfg = await this.bumpRevision(slug);
+      await this.appendEvent(slug, {
+        revision: cfg.revision,
+        actor,
+        kind: `annotation.${patch.status}`,
+        entityId: updated.id,
+        summary: `${patch.status === 'answered' ? 'Answered Q&A' : 'Resolved change request'}: "${updated.prompt.slice(0, 68)}"`,
+      });
+    }
+    return updated;
+  }
+
+  public async deleteAnnotation(boardSlug: string | undefined, annotationId: string): Promise<void> {
+    const slug = await this.resolveBoardSlug(boardSlug);
+    const filePath = path.join(this.boardPath(slug), 'annotations', `${annotationId}.json`);
+    await fs.rm(filePath, { force: true });
   }
 
   public watch(onChange: (boardSlug: string | null, changedPath: string) => void): FSWatcher {

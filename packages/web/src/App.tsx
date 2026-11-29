@@ -1,73 +1,95 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  AlertTriangle,
-  ClipboardCopy,
-  Compass,
+  BookOpen,
+  Clock,
   GitBranch,
-  Kanban,
-  Layers,
-  Network,
-  PlayCircle,
-  Plus,
-  Sparkles,
-  Upload,
-  X,
+  Inbox,
+  Loader2,
+  MessageSquarePlus,
+  Moon,
+  Search,
+  Sun,
 } from 'lucide-react';
-import type { BoardConfig, BoardSnapshot } from './types';
+import type { BoardConfig, BoardSnapshot, DepthLevel, RunnersResponse } from './types';
 import { api } from './api';
-import { BriefLens } from './components/BriefLens';
+import { useTheme } from './theme';
+import { BoardLens, type MediaJumpTarget } from './components/BoardLens';
 import { SessionsLens } from './components/SessionsLens';
-import { DecisionsCanvasLens } from './components/DecisionsCanvasLens';
-import { TasksLens } from './components/TasksLens';
-import { MediaMasteryLens } from './components/MediaMasteryLens';
+import { ReferenceSheetDrawer } from './components/ReferenceSheetDrawer';
 import { ContextPackModal } from './components/ContextPackModal';
+import { DecisionDrawer } from './components/DecisionDrawer';
+import { CommandPalette } from './components/CommandPalette';
+import { AnnotatorLayer } from './components/AnnotatorLayer';
+import { AnnotationsDrawer } from './components/AnnotationsDrawer';
+import { HistoryDrawer } from './components/HistoryDrawer';
+import { ThemePicker } from './components/ThemePicker';
+import { Tooltip } from './components/Tooltip';
 
-const LENS_TABS = [
-  { id: 'brief', label: 'Brief', icon: Compass },
-  { id: 'sessions', label: 'Sessions', icon: GitBranch },
-  { id: 'decisions', label: 'Architecture & Decisions', icon: Network },
-  { id: 'tasks', label: 'Tasks', icon: Kanban },
-  { id: 'media', label: 'Media & Mastery', icon: PlayCircle },
-] as const;
+function ContextDeckMark() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="3" y="4" width="14" height="10" rx="2" stroke="currentColor" strokeWidth="1.75" />
+      <path d="M7 18H19C20.1 18 21 17.1 21 16V8" stroke="var(--accent)" strokeWidth="1.75" strokeLinecap="round" />
+      <circle cx="7.5" cy="9" r="1.5" fill="var(--accent)" />
+      <path d="M11 9H14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
 
 export function App() {
+  const { themeId, theme, setThemeId, toggleTheme } = useTheme();
   const [boards, setBoards] = useState<BoardConfig[]>([]);
   const [activeSlug, setActiveSlug] = useState<string>('');
   const [snapshot, setSnapshot] = useState<BoardSnapshot | null>(null);
-  const [activeLens, setActiveLens] = useState<string>('brief');
+  const [runners, setRunners] = useState<RunnersResponse | null>(null);
+  const [activeLens, setActiveLens] = useState<'board' | 'sessions'>('board');
+  const [globalDepth, setGlobalDepth] = useState<DepthLevel>(1);
+
+  // Slide-out sheets (never navigate away from Board!)
+  const [referenceOpen, setReferenceOpen] = useState(false);
+  const [referenceSelection, setReferenceSelection] = useState<MediaJumpTarget | null>(null);
+  const [annotationsOpen, setAnnotationsOpen] = useState(false);
+  const [annotationsFilter, setAnnotationsFilter] = useState<'all' | 'question' | 'change_request' | 'note'>('all');
+  const [focusAnnotationId, setFocusAnnotationId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [inspectedDecisionId, setInspectedDecisionId] = useState<string | null>(null);
+
   const [sseConnected, setSseConnected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [packModal, setPackModal] = useState<'export' | 'import' | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [regionMode, setRegionMode] = useState(false);
 
-  // Create Board modal
-  const [showNewBoard, setShowNewBoard] = useState(false);
-  const [newBoardTitle, setNewBoardTitle] = useState('');
-  const [newBoardDesc, setNewBoardDesc] = useState('');
-
-  const loadBoardsAndSnapshot = useCallback(async (preferredSlug?: string) => {
-    try {
-      const list = await api.listBoards();
-      setBoards(list.boards);
-      const slug = preferredSlug || activeSlug || list.defaultBoard || list.boards[0]?.slug;
-      if (slug) {
-        setActiveSlug(slug);
-        const snap = await api.getBoard(slug);
-        setSnapshot(snap);
+  const loadBoardsAndSnapshot = useCallback(
+    async (preferredSlug?: string) => {
+      try {
+        const list = await api.listBoards();
+        setBoards(list.boards);
+        const slug = preferredSlug || activeSlug || list.defaultBoard || list.boards[0]?.slug;
+        if (slug) {
+          setActiveSlug(slug);
+          const [snap, r] = await Promise.all([
+            api.getBoard(slug),
+            api.getRunners(slug).catch(() => null),
+          ]);
+          setSnapshot(snap);
+          if (r) setRunners(r);
+        }
+        setError(null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
       }
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [activeSlug]);
+    },
+    [activeSlug],
+  );
 
   useEffect(() => {
     void loadBoardsAndSnapshot();
   }, []);
 
-  // Subscribe to SSE live push for external agent / file changes
   useEffect(() => {
     const es = new EventSource('/api/events');
     es.addEventListener('connected', () => setSseConnected(true));
@@ -83,192 +105,408 @@ export function App() {
     };
   }, [activeSlug, loadBoardsAndSnapshot]);
 
+  // Global keyboard shortcuts:
+  // Cmd+K palette | Cmd+. / ] zoom depth IN | Cmd+, / [ zoom depth OUT
+  // 1 Board | 2 Sessions | 3 Reference Material Sheet | A Annotate Region
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === '.') {
+        e.preventDefault();
+        setGlobalDepth((d) => (d < 3 ? ((d + 1) as DepthLevel) : 3));
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+        e.preventDefault();
+        setGlobalDepth((d) => (d > 1 ? ((d - 1) as DepthLevel) : 1));
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (inInput || e.metaKey || e.ctrlKey || e.altKey || paletteOpen || packModal) {
+        return;
+      }
+      if (e.key === '1') {
+        setReferenceOpen(false);
+        setActiveLens('board');
+      } else if (e.key === '2') {
+        setReferenceOpen(false);
+        setActiveLens('sessions');
+      } else if (e.key === '3') {
+        setReferenceOpen((v) => !v);
+      } else if (e.key === ']') {
+        e.preventDefault();
+        setGlobalDepth((d) => (d < 3 ? ((d + 1) as DepthLevel) : 3));
+      } else if (e.key === '[') {
+        e.preventDefault();
+        setGlobalDepth((d) => (d > 1 ? ((d - 1) as DepthLevel) : 1));
+      } else if (e.key.toLowerCase() === 'a' && snapshot) {
+        e.preventDefault();
+        setRegionMode((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [paletteOpen, packModal, snapshot]);
+
   const handleSelectBoard = async (slug: string) => {
     setActiveSlug(slug);
-    const snap = await api.getBoard(slug);
+    setInspectedDecisionId(null);
+    setReferenceSelection(null);
+    setReferenceOpen(false);
+    const [snap, r] = await Promise.all([
+      api.getBoard(slug),
+      api.getRunners(slug).catch(() => null),
+    ]);
     setSnapshot(snap);
+    if (r) setRunners(r);
   };
 
-  const handleCreateBoard = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newBoardTitle.trim()) return;
-    const created = await api.createBoard({
-      title: newBoardTitle.trim(),
-      description: newBoardDesc.trim(),
-    });
-    setNewBoardTitle('');
-    setNewBoardDesc('');
-    setShowNewBoard(false);
-    await loadBoardsAndSnapshot(created.slug);
+  const handleNavigate = (lens: string) => {
+    if (lens === 'media') {
+      setReferenceOpen(true);
+      return;
+    }
+    setReferenceOpen(false);
+    setActiveLens(lens === 'sessions' ? 'sessions' : 'board');
   };
 
-  const handleSeedDemo = async () => {
-    const snap = await api.seedDemo();
-    await loadBoardsAndSnapshot(snap.config.slug);
+  const handleOpenReference = (target?: MediaJumpTarget | null) => {
+    if (target) setReferenceSelection(target);
+    setReferenceOpen(true);
   };
 
-  const totalDriftAlerts =
-    (snapshot?.drift.staleArtifacts.length ?? 0) + (snapshot?.drift.driftedSessions.length ?? 0);
+  const handleOpenNote = (annotationId: string) => {
+    setAnnotationsFilter('note');
+    setFocusAnnotationId(annotationId);
+    setAnnotationsOpen(true);
+  };
+
+  const behindSessions = snapshot?.drift.driftedSessions.length ?? 0;
+  const staleArtifacts = snapshot?.drift.staleArtifacts.length ?? 0;
+  const totalDrift = behindSessions + staleArtifacts;
+  const runningAnnotations = (snapshot?.annotations ?? []).filter((a) => a.status === 'running').length;
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
-      {/* Top Studio Header */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/90 backdrop-blur-md">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="flex items-center gap-2 shrink-0">
-              <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shadow-md shadow-indigo-500/20">
-                <Layers className="w-4 h-4 text-white" />
-              </div>
-              <span className="font-bold text-sm tracking-tight text-zinc-100">ContextDeck</span>
-            </div>
-
-            <span className="text-zinc-700">/</span>
-
-            <select
-              aria-label="Select Board"
-              value={activeSlug}
-              onChange={(e) => void handleSelectBoard(e.target.value)}
-              className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-100 max-w-[220px] truncate"
-            >
-              {boards.map((b) => (
-                <option key={b.slug} value={b.slug}>
-                  {b.title} ({b.slug})
-                </option>
-              ))}
-            </select>
-
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--ink)] flex">
+      {/* ── COLLAPSED 56px ICON-ONLY RAIL (EVERY ICON EARNS ITS PLACE) ── */}
+      <aside className="hidden sm:flex w-14 shrink-0 sticky top-0 h-screen flex-col items-center justify-between py-3 bg-[var(--surface)] border-r border-[var(--border)] select-none z-30">
+        <div className="flex flex-col items-center gap-2">
+          <Tooltip
+            title="ContextDeck"
+            content="Main visual board — Architecture, Brief, and Reference Material. Shortcut: 1"
+            placement="right"
+          >
             <button
-              onClick={() => setShowNewBoard(true)}
-              className="p-1.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100"
-              title="New Topic Board"
+              type="button"
+              onClick={() => {
+                setReferenceOpen(false);
+                setActiveLens('board');
+              }}
+              aria-label="ContextDeck Board"
+              className="w-9 h-9 rounded-lg flex items-center justify-center transition"
+              style={{
+                background: activeLens === 'board' && !referenceOpen ? 'var(--accent-soft)' : 'transparent',
+                color: activeLens === 'board' && !referenceOpen ? 'var(--accent-ink)' : 'var(--ink)',
+              }}
             >
-              <Plus className="w-3.5 h-3.5" />
+              <ContextDeckMark />
             </button>
+          </Tooltip>
 
-            {!boards.some((b) => b.slug === 'realtime-sync-v2') && (
-              <button
-                onClick={handleSeedDemo}
-                className="hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/20 text-[11px] font-medium text-indigo-300"
-              >
-                <Sparkles className="w-3 h-3" /> Load Demo Board
-              </button>
-            )}
-          </div>
+          <Tooltip title="Search · ⌘K" content="Jump to boards, decisions, tasks, themes, or Web Chat Bridge." placement="right">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="Search (Cmd+K)"
+              className="w-9 h-9 rounded-lg flex items-center justify-center text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-2)] transition"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+          </Tooltip>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {snapshot && (
-              <div
-                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-zinc-800 bg-zinc-900 text-[11px] font-mono text-zinc-300"
-                title={sseConnected ? 'Live SSE sync active' : 'Reconnecting SSE...'}
+          <div className="w-6 border-t border-[var(--border)] my-0.5" />
+
+          <Tooltip
+            title="Sessions"
+            content={
+              behindSessions > 0
+                ? `${behindSessions} local session(s) are behind the latest board updates. Click to view real sessions & auto-backfill. Shortcut: 2`
+                : 'View real local Antigravity, Claude Code & Codex sessions and Auto-Backfill controls. Shortcut: 2'
+            }
+            placement="right"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setReferenceOpen(false);
+                setActiveLens('sessions');
+              }}
+              aria-label="Sessions"
+              className="relative w-9 h-9 rounded-lg flex items-center justify-center transition"
+              style={{
+                background: activeLens === 'sessions' && !referenceOpen ? 'var(--accent-soft)' : 'transparent',
+                color: activeLens === 'sessions' && !referenceOpen ? 'var(--accent-ink)' : 'var(--ink-2)',
+              }}
+            >
+              <GitBranch className="w-4 h-4" />
+              {behindSessions > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[var(--warn)]" />
+              )}
+            </button>
+          </Tooltip>
+
+          <Tooltip
+            title="Reference Material"
+            content="Slide in videos, cheat sheets, saved Q&A, and mastery quizzes from the right without leaving your board. Shortcut: 3"
+            placement="right"
+          >
+            <button
+              type="button"
+              onClick={() => setReferenceOpen((v) => !v)}
+              aria-label="Reference Material"
+              className="relative w-9 h-9 rounded-lg flex items-center justify-center transition"
+              style={{
+                background: referenceOpen ? 'var(--accent-soft)' : 'transparent',
+                color: referenceOpen ? 'var(--accent-ink)' : 'var(--ink-2)',
+              }}
+            >
+              <BookOpen className="w-4 h-4" />
+              {staleArtifacts > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[var(--warn)]" />
+              )}
+            </button>
+          </Tooltip>
+
+          <div className="w-6 border-t border-[var(--border)] my-0.5" />
+
+          {snapshot && (
+            <>
+              <Tooltip
+                title="Annotate Region · A"
+                content={`Drag a box anywhere (even inside slide-out sheets) or highlight text to save a Note, Ask, or Request a Change via ${runners?.autoDetected ?? 'auto'}.`}
+                placement="right"
               >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    sseConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+                <button
+                  type="button"
+                  onClick={() => setRegionMode((v) => !v)}
+                  aria-label="Annotate Region (A)"
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center transition ${
+                    regionMode ? 'cd-btn-primary ring-2 ring-[var(--accent-border)]' : 'cd-btn-primary'
                   }`}
+                >
+                  <MessageSquarePlus className="w-4 h-4" />
+                </button>
+              </Tooltip>
+
+              <Tooltip
+                title="Notes & Agent Inbox"
+                content="View your pinned margin notes, Q&A chats, and change requests in a resizable right-side drawer."
+                placement="right"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAnnotationsFilter('all');
+                    setFocusAnnotationId(null);
+                    setAnnotationsOpen(true);
+                  }}
+                  aria-label="Notes & Agent Inbox"
+                  className="w-9 h-9 rounded-lg flex items-center justify-center border border-[var(--border)] bg-[var(--surface-2)] text-[var(--ink-2)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition"
+                >
+                  {runningAnnotations > 0 ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-ink)]" />
+                  ) : (
+                    <Inbox className="w-4 h-4" />
+                  )}
+                </button>
+              </Tooltip>
+            </>
+          )}
+        </div>
+
+        {/* Bottom: Hidden Revision History + Theme Picker */}
+        <div className="flex flex-col items-center gap-2">
+          {snapshot && (
+            <Tooltip
+              title={`Revision History (rev ${snapshot.config.revision})`}
+              content={
+                totalDrift > 0
+                  ? `${sseConnected ? 'Live sync connected.' : 'Reconnecting...'} ${totalDrift} item(s) out of sync. Click to view revision log.`
+                  : `${sseConnected ? 'Live sync connected.' : 'Reconnecting...'} Click to inspect hidden revision history.`
+              }
+              placement="right"
+            >
+              <button
+                type="button"
+                onClick={() => setHistoryOpen(true)}
+                aria-label="Revision History"
+                className="relative w-9 h-9 rounded-lg flex items-center justify-center text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-2)] transition"
+              >
+                <Clock className="w-4 h-4" />
+                <span
+                  className="absolute bottom-1.5 right-1.5 w-2 h-2 rounded-full border border-[var(--surface)]"
+                  style={{ backgroundColor: sseConnected ? 'var(--ok)' : 'var(--warn)' }}
                 />
-                rev {snapshot.config.revision}
-              </div>
-            )}
-
-            {totalDriftAlerts > 0 && (
-              <button
-                onClick={() => setActiveLens('brief')}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-amber-500/35 bg-amber-500/10 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
-              >
-                <AlertTriangle className="w-3 h-3" />
-                {totalDriftAlerts} drift
               </button>
-            )}
+            </Tooltip>
+          )}
 
-            {snapshot && (
-              <>
-                <button
-                  onClick={() => setPackModal('export')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition"
-                >
-                  <ClipboardCopy className="w-3.5 h-3.5" />
-                  <span className="hidden md:inline">Copy Context Pack</span>
-                </button>
-                <button
-                  onClick={() => setPackModal('import')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span className="hidden md:inline">Paste Update</span>
-                </button>
-              </>
-            )}
+          <ThemePicker themeId={themeId} onSelectTheme={setThemeId} compact />
+        </div>
+      </aside>
+
+      {/* ── MAIN WORKSPACE CANVAS ── */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Compact mobile top bar */}
+        <div className="sm:hidden sticky top-0 z-30 h-12 px-4 flex items-center justify-between border-b border-[var(--border)] bg-[var(--surface)]">
+          <div className="flex items-center gap-2">
+            <ContextDeckMark />
+            <span className="text-xs font-semibold truncate">{snapshot?.config.title ?? 'ContextDeck'}</span>
+          </div>
+          <div className="flex items-center gap-1">
+            <button onClick={() => setReferenceOpen(true)} className="cd-btn-ghost p-1.5 rounded-md">
+              <BookOpen className="w-4 h-4" />
+            </button>
+            <button onClick={() => setAnnotationsOpen(true)} className="cd-btn-ghost p-1.5 rounded-md">
+              <Inbox className="w-4 h-4" />
+            </button>
+            <button onClick={toggleTheme} className="cd-btn-ghost p-1.5 rounded-md">
+              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+            </button>
           </div>
         </div>
 
-        {/* Lens Tab Navigation */}
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 flex items-center gap-1 overflow-x-auto border-t border-zinc-900">
-          {LENS_TABS.map((tab) => {
-            const Icon = tab.icon;
-            const active = activeLens === tab.id;
-            return (
-              <button
-                key={tab.id}
-                onClick={() => setActiveLens(tab.id)}
-                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium border-b-2 transition whitespace-nowrap ${
-                  active
-                    ? 'border-indigo-400 text-zinc-100'
-                    : 'border-transparent text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
-      </header>
+        <main className="flex-1 w-full max-w-[1520px] mx-auto px-5 sm:px-7 py-5">
+          {loading ? (
+            <div className="py-24 text-center text-xs text-[var(--muted)] font-mono">
+              Loading workspace...
+            </div>
+          ) : error ? (
+            <div className="rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] p-5 text-xs text-[var(--danger)]">
+              Error loading workspace: {error}
+            </div>
+          ) : snapshot ? (
+            <>
+              {activeLens === 'board' && (
+                <BoardLens
+                  boards={boards}
+                  snapshot={snapshot}
+                  theme={theme}
+                  themeId={themeId}
+                  globalDepth={globalDepth}
+                  onSelectBoard={(slug) => void handleSelectBoard(slug)}
+                  onChangeGlobalDepth={setGlobalDepth}
+                  onRefresh={() => void loadBoardsAndSnapshot(activeSlug)}
+                  onInspectDecision={setInspectedDecisionId}
+                  onOpenReference={handleOpenReference}
+                  onOpenNote={handleOpenNote}
+                />
+              )}
+              {activeLens === 'sessions' && (
+                <SessionsLens
+                  snapshot={snapshot}
+                  theme={theme}
+                  themeId={themeId}
+                  onRefresh={() => void loadBoardsAndSnapshot(activeSlug)}
+                  onInspectDecision={setInspectedDecisionId}
+                  onNavigateLens={handleNavigate}
+                  onOpenNote={handleOpenNote}
+                />
+              )}
+            </>
+          ) : null}
+        </main>
+      </div>
 
-      {/* Main Workspace */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6">
-        {loading ? (
-          <div className="py-24 text-center text-xs text-zinc-500">Loading ContextDeck...</div>
-        ) : error ? (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-5 text-xs text-rose-200">
-            Error loading workspace: {error}
-          </div>
-        ) : snapshot ? (
-          <>
-            {activeLens === 'brief' && (
-              <BriefLens
-                snapshot={snapshot}
-                onRefresh={() => void loadBoardsAndSnapshot(activeSlug)}
-                onNavigateLens={setActiveLens}
-              />
-            )}
-            {activeLens === 'sessions' && (
-              <SessionsLens
-                snapshot={snapshot}
-                onRefresh={() => void loadBoardsAndSnapshot(activeSlug)}
-              />
-            )}
-            {activeLens === 'decisions' && (
-              <DecisionsCanvasLens
-                snapshot={snapshot}
-                onRefresh={() => void loadBoardsAndSnapshot(activeSlug)}
-              />
-            )}
-            {activeLens === 'tasks' && (
-              <TasksLens
-                snapshot={snapshot}
-                onRefresh={() => void loadBoardsAndSnapshot(activeSlug)}
-              />
-            )}
-            {activeLens === 'media' && (
-              <MediaMasteryLens
-                snapshot={snapshot}
-                onRefresh={() => void loadBoardsAndSnapshot(activeSlug)}
-              />
-            )}
-          </>
-        ) : null}
-      </main>
+      {/* Large Resizable Right-Side Reference Material Slide-In Sheet */}
+      {snapshot && (
+        <ReferenceSheetDrawer
+          open={referenceOpen}
+          snapshot={snapshot}
+          initialSelection={referenceSelection}
+          onClose={() => setReferenceOpen(false)}
+          onRefresh={() => void loadBoardsAndSnapshot(activeSlug)}
+          onInspectDecision={setInspectedDecisionId}
+        />
+      )}
+
+      {/* Global Highlight + Drag-Region Annotator (works over main AND all slide-out sheets!) */}
+      {snapshot && (
+        <AnnotatorLayer
+          boardSlug={snapshot.config.slug}
+          activeLens={referenceOpen ? 'media' : activeLens}
+          regionMode={regionMode}
+          runners={runners}
+          onExitRegionMode={() => setRegionMode(false)}
+          onSubmitted={() => {
+            setAnnotationsOpen(true);
+            void loadBoardsAndSnapshot(activeSlug);
+          }}
+        />
+      )}
+
+      {/* Resizable Chat-Style Notes & Agent Inbox Drawer */}
+      {snapshot && (
+        <AnnotationsDrawer
+          open={annotationsOpen}
+          snapshot={snapshot}
+          initialFilter={annotationsFilter}
+          focusAnnotationId={focusAnnotationId}
+          onClose={() => {
+            setAnnotationsOpen(false);
+            setFocusAnnotationId(null);
+          }}
+          onRefresh={() => void loadBoardsAndSnapshot(activeSlug)}
+          onNavigateLens={handleNavigate}
+        />
+      )}
+
+      {/* Hidden Revision History Drawer */}
+      {snapshot && (
+        <HistoryDrawer
+          open={historyOpen}
+          snapshot={snapshot}
+          onClose={() => setHistoryOpen(false)}
+        />
+      )}
+
+      {/* Global Resizable Slide-Over Decision Drawer */}
+      {snapshot && (
+        <DecisionDrawer
+          snapshot={snapshot}
+          decisionId={inspectedDecisionId}
+          onClose={() => setInspectedDecisionId(null)}
+          onSelectDecision={setInspectedDecisionId}
+          onNavigateLens={handleNavigate}
+          onRefresh={() => void loadBoardsAndSnapshot(activeSlug)}
+        />
+      )}
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        boards={boards}
+        snapshot={snapshot}
+        theme={theme}
+        themeId={themeId}
+        onSelectBoard={(slug) => void handleSelectBoard(slug)}
+        onNavigateLens={handleNavigate}
+        onInspectDecision={setInspectedDecisionId}
+        onOpenPack={setPackModal}
+        onToggleTheme={toggleTheme}
+        onSelectTheme={setThemeId}
+      />
 
       {packModal && snapshot && (
         <ContextPackModal
@@ -277,54 +515,6 @@ export function App() {
           onClose={() => setPackModal(null)}
           onApplied={() => void loadBoardsAndSnapshot(activeSlug)}
         />
-      )}
-
-      {showNewBoard && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <form
-            onSubmit={handleCreateBoard}
-            className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900 p-5 space-y-4 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-zinc-100">Create Topic / Project Board</h3>
-              <button type="button" onClick={() => setShowNewBoard(false)} className="text-zinc-400 hover:text-white">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs text-zinc-400 mb-1">Board Title</label>
-                <input
-                  required
-                  value={newBoardTitle}
-                  onChange={(e) => setNewBoardTitle(e.target.value)}
-                  placeholder="e.g. OAuth Migration or Distributed Raft Study"
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-zinc-400 mb-1">Description (optional)</label>
-                <textarea
-                  rows={3}
-                  value={newBoardDesc}
-                  onChange={(e) => setNewBoardDesc(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
-                />
-              </div>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowNewBoard(false)} className="px-3 py-1.5 text-xs text-zinc-400">
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white"
-              >
-                Create Board
-              </button>
-            </div>
-          </form>
-        </div>
       )}
     </div>
   );

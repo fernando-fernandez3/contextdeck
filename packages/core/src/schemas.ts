@@ -38,6 +38,8 @@ export const BoardConfigSchema = z.object({
   title: z.string().min(1),
   description: z.string().default(''),
   revision: z.number().int().min(1).default(1),
+  projectPath: z.string().optional(),
+  autoBackfill: z.boolean().default(true),
   lenses: z.array(LensConfigSchema).default(DEFAULT_LENSES),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -58,6 +60,9 @@ export const SessionSchema = z.object({
   status: SessionStatusSchema.default('active'),
   summary: z.string().default(''),
   focusFiles: z.array(z.string()).default([]),
+  source: z.enum(['manual', 'discovered']).default('manual'),
+  model: z.string().optional(),
+  branchReason: z.string().optional(),
   lastSyncedRevision: z.number().int().min(0).default(1),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -218,6 +223,69 @@ export const BoardEventSchema = z.object({
 
 export type BoardEvent = z.infer<typeof BoardEventSchema>;
 
+export const AnnotationKindSchema = z.enum(['note', 'question', 'change_request']);
+export type AnnotationKind = z.infer<typeof AnnotationKindSchema>;
+
+export const AnnotationStatusSchema = z.enum(['open', 'running', 'answered', 'resolved', 'error']);
+export type AnnotationStatus = z.infer<typeof AnnotationStatusSchema>;
+
+export const AnnotationRegionSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+  width: z.number(),
+  height: z.number(),
+});
+
+export const AnnotationSchema = z.object({
+  id: z.string().min(1),
+  kind: AnnotationKindSchema,
+  status: AnnotationStatusSchema.default('open'),
+  lens: z.string().default('brief'),
+  selectedText: z.string().default(''),
+  regionLabel: z.string().default(''),
+  regionRect: AnnotationRegionSchema.nullable().optional(),
+  prompt: z.string().min(1),
+  response: z.string().default(''),
+  error: z.string().optional(),
+  runnerHarness: z.string().default('auto'),
+  targetSessionId: z.string().nullable().optional(),
+  resultingDecisionId: z.string().nullable().optional(),
+  savedToMastery: z.boolean().default(false),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export type Annotation = z.infer<typeof AnnotationSchema>;
+
+export const DepthBriefSectionSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  glance: z.array(z.string()).default([]),
+  detail: z.string().default(''),
+  deep: z.string().optional(),
+  linkedDecisionIds: z.array(z.string()).default([]),
+});
+
+export type DepthBriefSection = z.infer<typeof DepthBriefSectionSchema>;
+
+export const BackfillJobStatusSchema = z.enum(['queued', 'running', 'completed', 'error']);
+export type BackfillJobStatus = z.infer<typeof BackfillJobStatusSchema>;
+
+export const BackfillJobSchema = z.object({
+  id: z.string().min(1),
+  status: BackfillJobStatusSchema.default('queued'),
+  targetType: z.enum(['media', 'diagram', 'session', 'live_context']),
+  targetId: z.string().min(1),
+  targetTitle: z.string().min(1),
+  triggerReason: z.string().default(''),
+  summary: z.string().optional(),
+  error: z.string().optional(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+});
+
+export type BackfillJob = z.infer<typeof BackfillJobSchema>;
+
 export interface StaleArtifactNotice {
   artifactType: 'diagram' | 'media' | 'quiz' | 'task';
   artifactId: string;
@@ -245,12 +313,15 @@ export interface DriftReport {
 export interface BoardSnapshot {
   config: BoardConfig;
   brief: string;
+  briefDepth: DepthBriefSection[];
   sessions: Session[];
   decisions: Decision[];
   tasks: Task[];
   diagrams: Diagram[];
   media: MediaArtifact[];
   quizzes: Quiz[];
+  annotations: Annotation[];
+  backfillJobs: BackfillJob[];
   events: BoardEvent[];
   drift: DriftReport;
 }

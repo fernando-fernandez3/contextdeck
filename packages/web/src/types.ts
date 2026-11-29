@@ -13,6 +13,8 @@ export interface BoardConfig {
   title: string;
   description: string;
   revision: number;
+  projectPath?: string;
+  autoBackfill?: boolean;
   lenses: LensConfig[];
   createdAt: string;
   updatedAt: string;
@@ -30,6 +32,9 @@ export interface Session {
   status: SessionStatus;
   summary: string;
   focusFiles: string[];
+  source?: 'manual' | 'discovered';
+  model?: string;
+  branchReason?: string;
   lastSyncedRevision: number;
   createdAt: string;
   updatedAt: string;
@@ -177,15 +182,94 @@ export interface DriftedSessionNotice {
   missedEvents: BoardEvent[];
 }
 
+export type AnnotationKind = 'note' | 'question' | 'change_request';
+export type AnnotationStatus = 'open' | 'running' | 'answered' | 'resolved' | 'error';
+
+export interface Annotation {
+  id: string;
+  kind: AnnotationKind;
+  status: AnnotationStatus;
+  lens: string;
+  selectedText: string;
+  regionLabel: string;
+  regionRect?: { x: number; y: number; width: number; height: number } | null;
+  prompt: string;
+  response: string;
+  error?: string;
+  runnerHarness: string;
+  targetSessionId?: string | null;
+  resultingDecisionId?: string | null;
+  savedToMastery: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LocalRunnerInfo {
+  harness: 'antigravity' | 'claude-code' | 'codex';
+  cli: string;
+  binaryPath: string;
+  label: string;
+}
+
+export interface RunnersResponse {
+  available: LocalRunnerInfo[];
+  autoDetected: string | null;
+  reason: string;
+}
+
+export interface DepthBriefSection {
+  id: string;
+  title: string;
+  glance: string[];
+  detail: string;
+  deep?: string;
+  linkedDecisionIds: string[];
+}
+
+export type BackfillJobStatus = 'queued' | 'running' | 'completed' | 'error';
+
+export interface BackfillJob {
+  id: string;
+  status: BackfillJobStatus;
+  targetType: 'media' | 'diagram' | 'session' | 'live_context';
+  targetId: string;
+  targetTitle: string;
+  triggerReason: string;
+  summary?: string;
+  error?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface DiscoveredLocalSession {
+  externalRef: string;
+  harness: 'antigravity' | 'claude-code' | 'codex';
+  title: string;
+  summary: string;
+  model?: string;
+  workspacePath?: string;
+  branchReason?: string;
+  isInternalSubrun: boolean;
+  messageCount: number;
+  lastActiveAt: string;
+  createdAt: string;
+  linkedSessionId?: string | null;
+}
+
+export type DepthLevel = 1 | 2 | 3;
+
 export interface BoardSnapshot {
   config: BoardConfig;
   brief: string;
+  briefDepth: DepthBriefSection[];
   sessions: Session[];
   decisions: Decision[];
   tasks: Task[];
   diagrams: Diagram[];
   media: MediaArtifact[];
   quizzes: Quiz[];
+  annotations: Annotation[];
+  backfillJobs: BackfillJob[];
   events: BoardEvent[];
   drift: {
     currentRevision: number;
