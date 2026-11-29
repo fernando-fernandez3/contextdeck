@@ -247,7 +247,7 @@ export function BoardLens({
   const handleSaveBrief = async () => {
     setSavingBrief(true);
     try {
-      await api.updateBrief(snapshot.config.slug, briefDraft);
+      await api.updateBrief(snapshot.config.slug, briefDraft, snapshot.config.revision);
       setEditingBrief(false);
       onRefresh();
     } finally {

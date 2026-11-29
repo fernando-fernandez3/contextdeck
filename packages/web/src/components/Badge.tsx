@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
-import { marked } from 'marked';
 import type { Decision } from '../types';
+import { sanitizeMarkdownHtml } from '../security';
 import { Tooltip } from './Tooltip';
 
 const HARNESS_DOT: Record<string, string> = {
@@ -12,7 +12,6 @@ const HARNESS_DOT: Record<string, string> = {
   antigravity: '#0f6a62',
   chatgpt: '#15803d',
   skill: '#b45309',
-  fernando: '#334155',
   human: '#334155',
 };
 
@@ -30,33 +29,43 @@ export function HarnessBadge({ harness }: { harness: string }) {
   );
 }
 
-export function StatusBadge({ status }: { status: string }) {
-  if (status === 'active' || status === 'accepted') {
+export function StatusBadge({ status, label }: { status: string; label?: string }) {
+  const key = status.toLowerCase();
+  const text = label ?? status;
+  if (key === 'active' || key === 'accepted' || key === 'confirmed') {
     return (
       <span className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium rounded-md border border-[var(--ok-border)] bg-[var(--ok-soft)] text-[var(--ok)]">
         <span className="w-1.5 h-1.5 rounded-full bg-current" />
-        {status}
+        {text}
       </span>
     );
   }
-  if (status === 'paused' || status === 'proposed') {
+  if (key === 'paused' || key === 'proposed' || key === 'stale') {
     return (
       <span className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium rounded-md border border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn)]">
         <span className="w-1.5 h-1.5 rounded-full bg-current" />
-        {status}
+        {text}
       </span>
     );
   }
-  if (status === 'superseded') {
+  if (key === 'refreshing' || key === 'queued' || key === 'claimed') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]">
+        <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" />
+        {text}
+      </span>
+    );
+  }
+  if (key === 'superseded' || key === 'deprecated') {
     return (
       <span className="inline-flex items-center px-2 py-0.5 text-[11px] font-medium rounded-md border border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)] line-through">
-        {status}
+        {text}
       </span>
     );
   }
   return (
     <span className="inline-flex items-center px-2 py-0.5 text-[11px] font-medium rounded-md border border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]">
-      {status}
+      {text}
     </span>
   );
 }
@@ -127,11 +136,7 @@ export function MarkdownView({
   className?: string;
 }) {
   const html = useMemo(() => {
-    const raw = marked.parse(content || '', { async: false, breaks: true }) as string;
-    return raw.replace(
-      /<a\s+href=/gi,
-      '<a target="_blank" rel="noopener noreferrer" href=',
-    );
+    return sanitizeMarkdownHtml(content || '');
   }, [content]);
 
   return (

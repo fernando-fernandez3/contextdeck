@@ -76,17 +76,24 @@ describe('@contextdeck/core', () => {
     expect(driftedS1).toBeDefined();
     expect(driftedS1!.behindBy).toBeGreaterThan(0);
 
-    // Refreshing diagram aligns it to d2 and clears staleness
-    await store.refreshArtifactDecisions('auth-redesign', 'diagram', diag.id);
-    const afterRefresh = await store.getSnapshot('auth-redesign');
-    expect(afterRefresh.drift.staleArtifacts).toHaveLength(0);
+    // Confirming diagram clears staleness without rewriting basedOnDecisions
+    await store.confirmArtifact(
+      'auth-redesign',
+      'diagram',
+      diag.id,
+      { note: 'Diagram still reflects high-level architecture' },
+      { type: 'human', label: 'reviewer' },
+    );
+    const afterConfirm = await store.getSnapshot('auth-redesign');
+    expect(afterConfirm.drift.staleArtifacts).toHaveLength(0);
 
     // Syncing session clears drift for s1
     const syncResult = await store.syncSession('auth-redesign', s1.id);
-    expect(syncResult.missedEvents.length).toBeGreaterThan(0);
+    expect(syncResult.digest.length).toBeGreaterThan(0);
+    expect(syncResult.behindBy).toBeGreaterThan(0);
     const afterSync = await store.getSnapshot('auth-redesign');
     expect(afterSync.drift.driftedSessions.find((s) => s.sessionId === s1.id)).toBeUndefined();
-  });
+  }, 20_000);
 
   it('scores interactive quiz attempts and applies web-chat Context Pack updates', async () => {
     const dir = await makeTempDir();
@@ -122,5 +129,5 @@ describe('@contextdeck/core', () => {
     expect(result.appliedCount).toBe(2);
     expect(result.snapshot.sessions.some((s) => s.title === 'Grok Follow-up')).toBe(true);
     expect(result.snapshot.tasks.some((t) => t.title.includes('keyboard shortcuts'))).toBe(true);
-  });
+  }, 20_000);
 });

@@ -106,14 +106,14 @@ export const THEMES: ThemeDefinition[] = [
 ];
 
 const THEME_MAP = new Map<ThemeId, ThemeDefinition>(THEMES.map((t) => [t.id, t]));
-const STORAGE_KEY = 'contextdeck-theme';
+const STORAGE_KEY = 'contextdeck_theme';
 
 export function getThemeDefinition(id: ThemeId): ThemeDefinition {
   return THEME_MAP.get(id) ?? THEMES[0];
 }
 
 export function getInitialTheme(): ThemeId {
-  if (typeof window === 'undefined') return 'studio-paper';
+  if (typeof window === 'undefined') return 'studio-obsidian';
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved === 'light') return 'studio-paper';
@@ -122,11 +122,20 @@ export function getInitialTheme(): ThemeId {
   } catch {
     // ignore storage errors
   }
-  return 'studio-paper';
+  return 'studio-obsidian';
+}
+
+function persistThemePreference(id: ThemeId): void {
+  try {
+    const value = id === 'studio-paper' ? 'light' : id === 'studio-obsidian' ? 'dark' : id;
+    window.localStorage.setItem(STORAGE_KEY, value);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function useTheme() {
-  const [themeId, setThemeId] = useState<ThemeId>(getInitialTheme);
+  const [themeId, setThemeIdState] = useState<ThemeId>(getInitialTheme);
   const definition = getThemeDefinition(themeId);
   const mode: ThemeMode = definition.mode;
 
@@ -135,17 +144,20 @@ export function useTheme() {
     root.setAttribute('data-theme', themeId);
     root.setAttribute('data-color-mode', mode);
     root.classList.toggle('dark', mode === 'dark');
-    try {
-      window.localStorage.setItem(STORAGE_KEY, themeId);
-    } catch {
-      // ignore storage errors
-    }
+    root.classList.toggle('light', mode === 'light');
   }, [themeId, mode]);
 
+  const setThemeId = (nextId: ThemeId) => {
+    setThemeIdState(nextId);
+    persistThemePreference(nextId);
+  };
+
   const toggleTheme = () => {
-    setThemeId((prev) => {
+    setThemeIdState((prev) => {
       const curr = getThemeDefinition(prev);
-      return curr.mode === 'light' ? 'studio-obsidian' : 'studio-paper';
+      const next: ThemeId = curr.mode === 'light' ? 'studio-obsidian' : 'studio-paper';
+      persistThemePreference(next);
+      return next;
     });
   };
 

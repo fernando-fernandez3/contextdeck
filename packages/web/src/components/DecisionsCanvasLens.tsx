@@ -1,7 +1,6 @@
 import { Suspense, lazy, useEffect, useId, useMemo, useRef, useState } from 'react';
 import mermaid from 'mermaid';
 import {
-  AlertTriangle,
   CheckCircle2,
   Code2,
   Eye,
@@ -10,7 +9,6 @@ import {
   Maximize2,
   Minimize2,
   Plus,
-  RefreshCw,
   RotateCcw,
   Save,
   Trash2,
@@ -18,17 +16,16 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { BoardSnapshot, DecisionStatus, Diagram } from '../types';
+import type { BoardSnapshot, DecisionStatus, RefreshJob } from '../types';
 import type { ThemeId, ThemeMode } from '../theme';
 import { api } from '../api';
+import { MERMAID_CONFIG, sanitizeMermaidSvg } from '../security';
 import { useDrawerWidth } from '../utils/useDrawerWidth';
-import { MarkdownView, StatusBadge } from './Badge';
+import { DecisionChip, StatusBadge } from './Badge';
+import { ConfirmationBadges, StaleArtifactActions } from './ArtifactActions';
 import { Tooltip } from './Tooltip';
 
-const ExcalidrawLazy = lazy(async () => {
-  const mod = await import('@excalidraw/excalidraw');
-  return { default: mod.Excalidraw };
-});
+const ExcalidrawCanvasLazy = lazy(() => import('./ExcalidrawCanvas'));
 
 function readCssVar(name: string, fallback: string): string {
   if (typeof window === 'undefined') return fallback;
@@ -67,7 +64,7 @@ export function MermaidViewport({
   code,
   theme,
   themeId,
-  heightClass = 'h-[calc(100vh-118px)] min-h-[600px]',
+  heightClass = 'h-[calc(100vh-150px)] min-h-[420px]',
 }: {
   code: string;
   theme: ThemeMode;
@@ -91,18 +88,19 @@ export function MermaidViewport({
     const raf = requestAnimationFrame(() => {
       if (!active) return;
       mermaid.initialize({
-        startOnLoad: false,
+        ...MERMAID_CONFIG,
         theme: 'base',
         themeVariables: getMermaidThemeVars(theme),
-        securityLevel: 'loose',
         flowchart: { useMaxWidth: false, htmlLabels: true, curve: 'basis', padding: 16 },
-        fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif',
       });
       mermaid
-        .render(`mmd_${reactId}_${themeId.replace(/-/g, '_')}_${Date.now()}`, code || 'flowchart LR\n  A[Empty Diagram]')
+        .render(
+          `mmd_${reactId}_${themeId.replace(/-/g, '_')}_${Date.now()}`,
+          code || 'flowchart LR\n  A[Empty Diagram]',
+        )
         .then((res) => {
           if (!active) return;
-          setSvg(res.svg);
+          setSvg(sanitizeMermaidSvg(res.svg));
           setError(null);
         })
         .catch((err) => {
@@ -125,10 +123,13 @@ export function MermaidViewport({
       const vb = svgEl.viewBox?.baseVal;
       const naturalW = (vb && vb.width > 0 ? vb.width : svgEl.getBoundingClientRect().width) || 900;
       const naturalH = (vb && vb.height > 0 ? vb.height : svgEl.getBoundingClientRect().height) || 500;
-      const pad = 72;
+      const pad = 64;
       const nextFit = Math.min(
         1.25,
-        Math.max(0.28, Math.min((vp.clientWidth - pad) / naturalW, (vp.clientHeight - pad) / naturalH)),
+        Math.max(
+          0.28,
+          Math.min((vp.clientWidth - pad) / naturalW, (vp.clientHeight - pad) / naturalH),
+        ),
       );
       const rounded = Number(nextFit.toFixed(2));
       setFitScale(rounded);
@@ -149,7 +150,7 @@ export function MermaidViewport({
 
   if (error) {
     return (
-      <div className="rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] p-5 text-xs font-mono text-[var(--danger)] whitespace-pre-wrap">
+      <div className="rounded-xl border border-[var(--danger-border)] bg-[var(--danger-soft)] p-5 text-xs font-mono text-[var(--danger)] whitespace-pre-wrap break-words">
         Mermaid syntax error: {error}
       </div>
     );
@@ -159,7 +160,7 @@ export function MermaidViewport({
     <div
       ref={viewportRef}
       data-cd-region="architecture-diagram"
-      className={`cd-well group relative overflow-hidden select-none ${
+      className={`cd-well group relative overflow-hidden select-none max-w-full ${
         fullscreen
           ? 'w-full h-full rounded-none border-0'
           : `w-full ${heightClass} rounded-xl`
@@ -188,7 +189,7 @@ export function MermaidViewport({
       {/* Floating Zoom / Pan Toolbar */}
       <div
         data-cd-ignore="true"
-        className="absolute top-3.5 right-3.5 z-10 inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-1"
+        className="absolute top-3 right-3 z-10 inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-1"
         style={{ boxShadow: 'var(--shadow-card)' }}
         onMouseDown={(e) => e.stopPropagation()}
       >
@@ -247,9 +248,10 @@ export function MermaidViewport({
         Drag to pan · Press A to annotate
       </div>
 
-      <div className="w-full h-full flex items-center justify-center p-6 overflow-hidden">
+      <div className="w-full h-full flex items-center justify-center p-4 sm:p-6 overflow-hidden">
         <div
           ref={svgHostRef}
+          data-mermaid-rendered={svg ? 'true' : 'false'}
           style={{
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
             transformOrigin: 'center center',
@@ -270,92 +272,6 @@ export function MermaidViewport({
   }
 
   return canvasBody;
-}
-
-function ExcalidrawEditor({
-  diagram,
-  theme,
-  onSave,
-}: {
-  diagram: Diagram;
-  theme: ThemeMode;
-  onSave: (content: string) => Promise<void>;
-}) {
-  const latestRef = useRef<{ elements: readonly unknown[]; appState?: Record<string, unknown> } | null>(null);
-  const [saving, setSaving] = useState(false);
-  const defaultBg = theme === 'dark' ? '#14171b' : '#ffffff';
-
-  const initialData = useMemo(() => {
-    try {
-      const parsed = JSON.parse(diagram.content || '{}');
-      return {
-        elements: Array.isArray(parsed.elements) ? parsed.elements : [],
-        appState: {
-          theme,
-          viewBackgroundColor: defaultBg,
-          ...(parsed.appState ?? {}),
-        },
-      };
-    } catch {
-      return {
-        elements: [],
-        appState: { theme, viewBackgroundColor: defaultBg },
-      };
-    }
-  }, [diagram.id, diagram.updatedAt, theme, defaultBg]);
-
-  const handleSave = async () => {
-    setSaving(true);
-    try {
-      const payload = {
-        type: 'excalidraw',
-        version: 2,
-        source: 'contextdeck',
-        elements: latestRef.current?.elements ?? initialData.elements,
-        appState: {
-          viewBackgroundColor: latestRef.current?.appState?.viewBackgroundColor ?? defaultBg,
-        },
-      };
-      await onSave(JSON.stringify(payload, null, 2));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <div className="space-y-2.5" data-cd-region="architecture-excalidraw">
-      <div className="flex justify-end">
-        <button
-          disabled={saving}
-          onClick={handleSave}
-          className="cd-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs"
-        >
-          <Save className="w-3.5 h-3.5" /> {saving ? 'Saving...' : 'Save Excalidraw to Git'}
-        </button>
-      </div>
-      <div className="h-[calc(100vh-160px)] min-h-[560px] w-full rounded-xl overflow-hidden border border-[var(--border)]">
-        <Suspense
-          fallback={
-            <div className="h-full flex items-center justify-center text-xs text-[var(--muted)]">
-              Loading Excalidraw canvas...
-            </div>
-          }
-        >
-          <ExcalidrawLazy
-            key={`${diagram.id}-${theme}`}
-            initialData={initialData as never}
-            theme={theme}
-            onChange={(elements, appState) => {
-              latestRef.current = {
-                elements,
-                appState: { viewBackgroundColor: appState.viewBackgroundColor },
-              };
-            }}
-          />
-        </Suspense>
-      </div>
-    </div>
-  );
 }
 
 interface DecisionsCanvasLensProps {
@@ -412,11 +328,25 @@ export function DecisionsCanvasLens({
     }
   }, [selectedDiagram?.id, selectedDiagram?.updatedAt]);
 
-  const staleMap = new Map(
-    snapshot.drift.staleArtifacts
-      .filter((s) => s.artifactType === 'diagram')
-      .map((s) => [s.artifactId, s]),
+  const staleMap = useMemo(
+    () =>
+      new Map(
+        snapshot.drift.staleArtifacts
+          .filter((s) => s.artifactType === 'diagram')
+          .map((s) => [s.artifactId, s]),
+      ),
+    [snapshot.drift.staleArtifacts],
   );
+
+  const openJobByDiag = useMemo(() => {
+    const map = new Map<string, RefreshJob>();
+    for (const job of snapshot.jobs ?? []) {
+      if (job.artifactType === 'diagram' && (job.status === 'queued' || job.status === 'claimed')) {
+        map.set(job.artifactId, job);
+      }
+    }
+    return map;
+  }, [snapshot.jobs]);
 
   const blastRadiusCount = (decId: string) =>
     snapshot.diagrams.filter((d) => d.basedOnDecisions.includes(decId)).length +
@@ -476,7 +406,7 @@ export function DecisionsCanvasLens({
               type: 'excalidraw',
               version: 2,
               elements: [],
-              appState: { viewBackgroundColor: theme === 'dark' ? '#14171b' : '#ffffff' },
+              appState: { viewBackgroundColor: theme === 'dark' ? '#09090b' : '#ffffff' },
             },
             null,
             2,
@@ -505,56 +435,44 @@ export function DecisionsCanvasLens({
     onRefresh();
   };
 
+  const selectedStale = selectedDiagram ? staleMap.get(selectedDiagram.id) : undefined;
+  const selectedActiveJob = selectedDiagram ? openJobByDiag.get(selectedDiagram.id) ?? null : null;
+
   return (
-    <div className="space-y-3">
-      {/* Slim Single-Row Header — Maximum Space Reserved for the Diagram */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-          {snapshot.diagrams.length > 1 ? (
-            <select
-              aria-label="Select Diagram"
-              value={selectedDiagram?.id ?? ''}
-              onChange={(e) => setSelectedDiagId(e.target.value)}
-              className="cd-input rounded-lg px-2.5 py-1.5 text-xs font-semibold"
-            >
-              {snapshot.diagrams.map((d) => (
-                <option key={d.id} value={d.id}>
-                  [{d.kind}] {d.title}
-                </option>
-              ))}
-            </select>
+    <div className="space-y-3 min-w-0">
+      {/* Compact Studio Header with 1-click diagram switcher buttons */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
+          {snapshot.diagrams.length === 0 ? (
+            <h1 className="text-sm font-semibold text-[var(--ink)]">Architecture</h1>
           ) : (
-            <h1 className="text-sm font-semibold text-[var(--ink)] truncate">
-              {selectedDiagram ? selectedDiagram.title : 'Architecture'}
-            </h1>
-          )}
-
-          {selectedDiagram && selectedDiagram.basedOnDecisions.length > 0 && (
-            <div className="hidden sm:flex items-center gap-1">
-              {selectedDiagram.basedOnDecisions.map((id) => (
+            snapshot.diagrams.map((d) => {
+              const active = selectedDiagram?.id === d.id;
+              const isStale = staleMap.has(d.id);
+              const job = openJobByDiag.get(d.id);
+              return (
                 <button
-                  key={id}
-                  onClick={() => onInspectDecision(id)}
-                  className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-ink)] hover:underline"
-                  title={`Inspect ${id}`}
+                  key={d.id}
+                  type="button"
+                  onClick={() => setSelectedDiagId(d.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition max-w-full ${
+                    active
+                      ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-2)] hover:border-[var(--border-strong)] hover:text-[var(--ink)]'
+                  }`}
                 >
-                  {id}
+                  <span className="truncate max-w-[200px] sm:max-w-[260px]">{d.title}</span>
+                  <span className="text-[10px] font-mono opacity-70 shrink-0">
+                    {d.kind === 'excalidraw' ? 'canvas' : 'mmd'} · v{d.version ?? 1}
+                  </span>
+                  {job ? (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
+                  ) : isStale ? (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--warn)] shrink-0" />
+                  ) : null}
                 </button>
-              ))}
-            </div>
-          )}
-
-          {selectedDiagram && staleMap.has(selectedDiagram.id) && (
-            <button
-              onClick={async () => {
-                await api.refreshArtifact(snapshot.config.slug, 'diagram', selectedDiagram.id);
-                onRefresh();
-              }}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--warn-border)] bg-[var(--warn-soft)] text-[11px] font-medium text-[var(--warn)]"
-              title="Click to mark aligned with latest decisions"
-            >
-              <AlertTriangle className="w-3 h-3" /> Outdated · Mark Aligned
-            </button>
+              );
+            })
           )}
         </div>
 
@@ -562,6 +480,7 @@ export function DecisionsCanvasLens({
           {selectedDiagram?.kind === 'mermaid' && (
             <>
               <button
+                type="button"
                 onClick={() => setMermaidMode(mermaidMode === 'split' ? 'preview' : 'split')}
                 className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
               >
@@ -577,6 +496,7 @@ export function DecisionsCanvasLens({
               </button>
               {mermaidMode === 'split' && (
                 <button
+                  type="button"
                   disabled={savingDiag}
                   onClick={() => void handleSaveMermaid()}
                   className="cd-btn-primary inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
@@ -588,6 +508,7 @@ export function DecisionsCanvasLens({
           )}
 
           <button
+            type="button"
             onClick={() => setShowNewDiagram(true)}
             className="cd-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs"
           >
@@ -600,6 +521,7 @@ export function DecisionsCanvasLens({
             placement="bottom"
           >
             <button
+              type="button"
               onClick={() => setLedgerOpen(true)}
               className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
             >
@@ -612,12 +534,14 @@ export function DecisionsCanvasLens({
             (confirmDeleteDiag ? (
               <div className="inline-flex items-center gap-1">
                 <button
+                  type="button"
                   onClick={() => void handleDeleteDiagram(selectedDiagram.id)}
                   className="px-2 py-1 rounded text-xs font-semibold bg-[var(--danger-soft)] border border-[var(--danger-border)] text-[var(--danger)]"
                 >
                   Delete
                 </button>
                 <button
+                  type="button"
                   onClick={() => setConfirmDeleteDiag(false)}
                   className="cd-btn-ghost px-1.5 py-1 rounded text-xs"
                 >
@@ -626,6 +550,7 @@ export function DecisionsCanvasLens({
               </div>
             ) : (
               <button
+                type="button"
                 onClick={() => setConfirmDeleteDiag(true)}
                 className="cd-btn-ghost p-1.5 rounded-lg hover:text-[var(--danger)]"
                 title="Delete diagram"
@@ -635,6 +560,52 @@ export function DecisionsCanvasLens({
             ))}
         </div>
       </div>
+
+      {/* Linked decision chips + honest staleness actions + confirmations */}
+      {selectedDiagram &&
+        (selectedDiagram.basedOnDecisions.length > 0 ||
+          selectedStale ||
+          Object.keys(selectedDiagram.confirmations ?? {}).length > 0) && (
+          <div className="space-y-2">
+            {selectedDiagram.basedOnDecisions.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {selectedDiagram.basedOnDecisions.map((id) => (
+                  <DecisionChip
+                    key={id}
+                    id={id}
+                    decisions={snapshot.decisions}
+                    onInspect={onInspectDecision}
+                  />
+                ))}
+              </div>
+            )}
+
+            {selectedStale && (
+              <div className="cd-card rounded-xl p-3.5 border-[var(--warn-border)] space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge
+                    status={selectedActiveJob ? 'refreshing' : 'stale'}
+                    label={selectedActiveJob ? 'Refreshing' : 'Stale'}
+                  />
+                  <span className="text-xs text-[var(--ink-2)]">
+                    {selectedStale.reasons.join(' · ')}
+                  </span>
+                </div>
+                <StaleArtifactActions
+                  boardSlug={snapshot.config.slug}
+                  artifactType="diagram"
+                  artifactId={selectedDiagram.id}
+                  artifactVersion={selectedStale.artifactVersion ?? selectedDiagram.version ?? 1}
+                  expectedAgainst={selectedStale.expectedAgainst ?? {}}
+                  activeJob={selectedActiveJob}
+                  onUpdated={onRefresh}
+                />
+              </div>
+            )}
+
+            <ConfirmationBadges confirmations={selectedDiagram.confirmations} />
+          </div>
+        )}
 
       {/* Full-Canvas Diagram Stage */}
       {selectedDiagram ? (
@@ -648,34 +619,42 @@ export function DecisionsCanvasLens({
               <textarea
                 value={mermaidDraft}
                 onChange={(e) => setMermaidDraft(e.target.value)}
-                className="cd-input xl:col-span-4 w-full h-[calc(100vh-118px)] min-h-[600px] rounded-xl p-4 font-mono text-xs leading-relaxed"
+                className="cd-input xl:col-span-4 w-full h-[420px] xl:h-[calc(100vh-150px)] rounded-xl p-4 font-mono text-xs leading-relaxed"
               />
             )}
-            <div className={mermaidMode === 'split' ? 'xl:col-span-8' : ''}>
+            <div className={mermaidMode === 'split' ? 'xl:col-span-8 min-w-0' : 'min-w-0'}>
               <MermaidViewport code={mermaidDraft} theme={theme} themeId={themeId} />
             </div>
           </div>
         ) : (
-          <ExcalidrawEditor
-            diagram={selectedDiagram}
-            theme={theme}
-            onSave={async (content) => {
-              await api.upsertDiagram(snapshot.config.slug, {
-                id: selectedDiagram.id,
-                title: selectedDiagram.title,
-                kind: 'excalidraw',
-                content,
-                description: selectedDiagram.description,
-                basedOnDecisions: selectedDiagram.basedOnDecisions,
-              });
-              onRefresh();
-            }}
-          />
+          <Suspense
+            fallback={
+              <div className="h-[420px] rounded-xl border border-[var(--border)] bg-[var(--surface-2)] flex items-center justify-center text-xs text-[var(--muted)]">
+                Loading Excalidraw canvas...
+              </div>
+            }
+          >
+            <ExcalidrawCanvasLazy
+              diagram={selectedDiagram}
+              onSave={async (content) => {
+                await api.upsertDiagram(snapshot.config.slug, {
+                  id: selectedDiagram.id,
+                  title: selectedDiagram.title,
+                  kind: 'excalidraw',
+                  content,
+                  description: selectedDiagram.description,
+                  basedOnDecisions: selectedDiagram.basedOnDecisions,
+                });
+                onRefresh();
+              }}
+            />
+          </Suspense>
         )
       ) : (
         <div className="cd-card rounded-xl py-24 text-center space-y-3">
           <div className="text-sm font-semibold text-[var(--ink)]">No architecture diagram yet</div>
           <button
+            type="button"
             onClick={() => setShowNewDiagram(true)}
             className="cd-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs"
           >
@@ -684,9 +663,12 @@ export function DecisionsCanvasLens({
         </div>
       )}
 
-      {/* Secondary Slide-Over Decision Ledger Drawer (out of the way until opened) */}
+      {/* Secondary Slide-Over Decision Ledger Drawer */}
       {ledgerOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/40" onClick={() => setLedgerOpen(false)}>
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/45"
+          onClick={() => setLedgerOpen(false)}
+        >
           <aside
             data-cd-annotatable="true"
             data-cd-region="decision-ledger-drawer"
@@ -711,6 +693,7 @@ export function DecisionsCanvasLens({
                 <GripVertical className="w-2.5 h-2.5 text-[var(--muted)]" />
               </div>
             </div>
+
             <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border)] bg-[var(--surface-2)]">
               <div className="flex items-center gap-2">
                 <GitCommitHorizontal className="w-4 h-4 text-[var(--accent-ink)]" />
@@ -720,6 +703,7 @@ export function DecisionsCanvasLens({
               </div>
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={() => {
                     setLedgerOpen(false);
                     setShowNewDecision(true);
@@ -728,7 +712,12 @@ export function DecisionsCanvasLens({
                 >
                   <Plus className="w-3.5 h-3.5" /> Record
                 </button>
-                <button onClick={() => setLedgerOpen(false)} className="cd-btn-ghost p-1.5 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setLedgerOpen(false)}
+                  className="cd-btn-ghost p-1.5 rounded-md"
+                  aria-label="Close decision ledger"
+                >
                   <X className="w-4 h-4" />
                 </button>
               </div>
@@ -751,9 +740,6 @@ export function DecisionsCanvasLens({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-ink)]">
-                          {d.id}
-                        </span>
                         <StatusBadge status={d.status} />
                       </div>
                       <span className="font-mono text-[10px] text-[var(--muted)]">
@@ -762,23 +748,36 @@ export function DecisionsCanvasLens({
                     </div>
                     <h3
                       className={`text-sm font-semibold ${
-                        d.status === 'superseded' ? 'line-through text-[var(--muted)]' : 'text-[var(--ink)]'
+                        d.status === 'superseded'
+                          ? 'line-through text-[var(--muted)]'
+                          : 'text-[var(--ink)]'
                       }`}
                     >
                       {d.title}
                     </h3>
-                    {d.summary && <p className="text-xs text-[var(--ink-2)] leading-relaxed">{d.summary}</p>}
+                    {d.summary && (
+                      <p className="text-xs text-[var(--ink-2)] leading-relaxed">{d.summary}</p>
+                    )}
                     {(d.supersedes || d.supersededBy) && (
                       <div className="font-mono text-[11px]">
-                        {d.supersedes && <span className="text-[var(--ok)] mr-3">supersedes {d.supersedes}</span>}
-                        {d.supersededBy && <span className="text-[var(--danger)]">superseded by {d.supersededBy}</span>}
+                        {d.supersedes && (
+                          <span className="text-[var(--ok)] mr-3">supersedes {d.supersedes}</span>
+                        )}
+                        {d.supersededBy && (
+                          <span className="text-[var(--danger)]">
+                            superseded by {d.supersededBy}
+                          </span>
+                        )}
                       </div>
                     )}
                     {d.status === 'proposed' && (
                       <button
+                        type="button"
                         onClick={async (e) => {
                           e.stopPropagation();
-                          await api.updateDecision(snapshot.config.slug, d.id, { status: 'accepted' });
+                          await api.updateDecision(snapshot.config.slug, d.id, {
+                            status: 'accepted',
+                          });
                           onRefresh();
                         }}
                         className="cd-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] text-[var(--ok)]"
@@ -794,33 +793,47 @@ export function DecisionsCanvasLens({
         </div>
       )}
 
+      {/* Record Decision Modal */}
       {showNewDecision && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          onClick={() => setShowNewDecision(false)}
+        >
           <form
             onSubmit={handleCreateDecision}
+            onClick={(e) => e.stopPropagation()}
             className="cd-card w-full max-w-lg rounded-xl p-5 space-y-4"
             style={{ boxShadow: 'var(--shadow-modal)' }}
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-[var(--ink)]">Record Decision</h3>
-              <button type="button" onClick={() => setShowNewDecision(false)} className="cd-btn-ghost p-1 rounded">
+              <button
+                type="button"
+                onClick={() => setShowNewDecision(false)}
+                className="cd-btn-ghost p-1 rounded"
+                aria-label="Close"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="space-y-3">
               <div>
-                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Decision Title</label>
+                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                  Decision Title
+                </label>
                 <input
                   required
                   value={decTitle}
                   onChange={(e) => setDecTitle(e.target.value)}
-                  placeholder="e.g. Stack video chapters vertically next to the player"
+                  placeholder="e.g. Use SQLite WAL for local query caching"
                   className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Status</label>
+                  <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                    Status
+                  </label>
                   <select
                     value={decStatus}
                     onChange={(e) => setDecStatus(e.target.value as DecisionStatus)}
@@ -833,73 +846,94 @@ export function DecisionsCanvasLens({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">
-                    Supersedes (auto-flags stale artifacts)
+                    Supersedes (optional)
                   </label>
                   <select
                     value={decSupersedes}
                     onChange={(e) => setDecSupersedes(e.target.value)}
                     className="cd-input w-full rounded-lg px-2.5 py-2 text-xs"
                   >
-                    <option value="">None (New decision)</option>
+                    <option value="">None</option>
                     {snapshot.decisions
                       .filter((d) => d.status !== 'superseded')
                       .map((d) => (
                         <option key={d.id} value={d.id}>
-                          {d.id} · {d.title}
+                          {d.title}
                         </option>
                       ))}
                   </select>
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">One-line Summary</label>
+                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                  Summary
+                </label>
                 <input
                   value={decSummary}
                   onChange={(e) => setDecSummary(e.target.value)}
+                  placeholder="1-sentence architectural rule"
                   className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Rationale (Markdown)</label>
+                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                  Rationale (Markdown)
+                </label>
                 <textarea
-                  rows={3}
+                  rows={4}
                   value={decRationale}
                   onChange={(e) => setDecRationale(e.target.value)}
                   className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Tags (comma-separated)</label>
+                <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">
+                  Tags (comma separated)
+                </label>
                 <input
                   value={decTags}
                   onChange={(e) => setDecTags(e.target.value)}
-                  placeholder="ux, architecture"
+                  placeholder="storage, latency"
                   className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowNewDecision(false)} className="cd-btn-ghost px-3 py-1.5 rounded-lg text-xs">
+              <button
+                type="button"
+                onClick={() => setShowNewDecision(false)}
+                className="cd-btn-ghost px-3 py-1.5 rounded-lg text-xs"
+              >
                 Cancel
               </button>
               <button type="submit" className="cd-btn-primary px-4 py-1.5 rounded-lg text-xs">
-                Record Decision
+                Save Decision
               </button>
             </div>
           </form>
         </div>
       )}
 
+      {/* New Diagram Modal */}
       {showNewDiagram && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          onClick={() => setShowNewDiagram(false)}
+        >
           <form
             onSubmit={handleCreateDiagram}
+            onClick={(e) => e.stopPropagation()}
             className="cd-card w-full max-w-md rounded-xl p-5 space-y-4"
             style={{ boxShadow: 'var(--shadow-modal)' }}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-[var(--ink)]">Create Diagram</h3>
-              <button type="button" onClick={() => setShowNewDiagram(false)} className="cd-btn-ghost p-1 rounded">
+              <h3 className="text-sm font-semibold text-[var(--ink)]">New Visual Diagram</h3>
+              <button
+                type="button"
+                onClick={() => setShowNewDiagram(false)}
+                className="cd-btn-ghost p-1 rounded"
+                aria-label="Close"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -910,7 +944,7 @@ export function DecisionsCanvasLens({
                   required
                   value={newDiagTitle}
                   onChange={(e) => setNewDiagTitle(e.target.value)}
-                  placeholder="e.g. Request Lifecycle Sequence"
+                  placeholder="e.g. Sync Pipeline Sequence"
                   className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
@@ -919,15 +953,15 @@ export function DecisionsCanvasLens({
                 <select
                   value={newDiagKind}
                   onChange={(e) => setNewDiagKind(e.target.value as 'mermaid' | 'excalidraw')}
-                  className="cd-input w-full rounded-lg px-2.5 py-2 text-xs"
+                  className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 >
-                  <option value="mermaid">Mermaid (Diagrams as Code)</option>
-                  <option value="excalidraw">Excalidraw (Freeform Whiteboard)</option>
+                  <option value="mermaid">Mermaid (Code-Driven Diagram)</option>
+                  <option value="excalidraw">Excalidraw (Interactive Whiteboard)</option>
                 </select>
               </div>
               <div>
                 <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">
-                  Based on Decision IDs (optional)
+                  Based on Decisions (optional)
                 </label>
                 <input
                   value={newDiagDecisions}
@@ -938,11 +972,15 @@ export function DecisionsCanvasLens({
               </div>
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowNewDiagram(false)} className="cd-btn-ghost px-3 py-1.5 rounded-lg text-xs">
+              <button
+                type="button"
+                onClick={() => setShowNewDiagram(false)}
+                className="cd-btn-ghost px-3 py-1.5 rounded-lg text-xs"
+              >
                 Cancel
               </button>
               <button type="submit" className="cd-btn-primary px-4 py-1.5 rounded-lg text-xs">
-                Create
+                Create Diagram
               </button>
             </div>
           </form>

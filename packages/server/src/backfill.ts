@@ -238,16 +238,17 @@ async function backfillDocArtifact(
   const updatedText = cleanOut(res.stdout);
 
   if (res.code === 0 && updatedText.length > 20) {
+    const activeDecisionIds = snapshot.decisions
+      .filter((d) => d.status === 'accepted')
+      .map((d) => d.id);
     await store.updateMedia(
       boardSlug,
       mediaId,
-      { content: updatedText },
-      { type: 'agent', harness: runner.harness, label: 'auto-backfill' },
-    );
-    await store.refreshArtifactDecisions(
-      boardSlug,
-      'media',
-      mediaId,
+      {
+        content: updatedText,
+        basedOnDecisions: activeDecisionIds,
+        note: `Auto-backfill refresh via ${runner.cli}`,
+      },
       { type: 'agent', harness: runner.harness, label: 'auto-backfill' },
     );
     await store.upsertBackfillJob(boardSlug, {
@@ -309,15 +310,19 @@ async function backfillMermaidDiagram(
   const rawOut = cleanOut(res.stdout).replace(/^```(?:mermaid)?\n?/i, '').replace(/\n?```$/i, '').trim();
 
   if (res.code === 0 && rawOut.length > 15) {
+    const activeDecisionIds = snapshot.decisions
+      .filter((d) => d.status === 'accepted')
+      .map((d) => d.id);
     await store.upsertDiagram(
       boardSlug,
-      { id: diag.id, title: diag.title, kind: 'mermaid', content: rawOut },
-      { type: 'agent', harness: runner.harness, label: 'auto-backfill' },
-    );
-    await store.refreshArtifactDecisions(
-      boardSlug,
-      'diagram',
-      diag.id,
+      {
+        id: diag.id,
+        title: diag.title,
+        kind: 'mermaid',
+        content: rawOut,
+        basedOnDecisions: activeDecisionIds,
+        note: `Auto-backfill refresh via ${runner.cli}`,
+      },
       { type: 'agent', harness: runner.harness, label: 'auto-backfill' },
     );
     await store.upsertBackfillJob(boardSlug, {

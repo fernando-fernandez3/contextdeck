@@ -4,47 +4,155 @@ import path from 'node:path';
 import { Command } from 'commander';
 import {
   ContextDeckStore,
+  ValidationError,
+  WorkspaceNotFoundError,
+  capSingleLine,
+  ensureContextDeckGitignore,
   generateContextPack,
+  initGlobalWorkspacePointer,
+  neutralizeUntrustedDelimiters,
+  resolveWorkspace,
   seedDemoBoard,
+  trustWorkerConfig,
+  updateGlobalWorkspacePointerBoard,
+  validateBoardSlug,
+  type Actor,
   type DecisionStatus,
   type DiagramKind,
   type MediaKind,
+  type RefreshJobArtifactType,
+  type RefreshJobStatus,
+  type ResolvedWorkspace,
   type TaskColumn,
   type TaskPriority,
 } from '@contextdeck/core';
-import { startServer, startStdioMcpServer } from '@contextdeck/server';
-import { setupHarness, type HarnessTarget } from './setup.js';
+import { runHookCli } from './hooks.js';
+import { HARNESS_TARGETS, setupHarness, type HarnessTarget } from './setup.js';
+import { runWorkerLoop, runWorkerOnce } from './worker.js';
 
+// Fast-path hook execution: avoids Commander error output and lazy-loads server deps,
+// guaranteeing silent exit 0 on unknown harness/event or any runtime failure (C5, D12)
+// without force-exiting before stdout drains.
+if (process.argv[2] === 'hook') {
+  process.exitCode = 0;
+  void runHookCli(process.argv[3], process.argv[4], process.env, {
+    exitOnHardDeadline: true,
+  }).catch(() => {});
+} else {
 const program = new Command();
 
 program
   .name('cdeck')
   .description('ContextDeck — Local-first, Git-backed shared context board for humans and AI agents')
-  .version('0.1.0');
+  .version('0.2.0');
 
-function getStore(dir?: string): ContextDeckStore {
-  return new ContextDeckStore(dir ? path.resolve(dir) : process.cwd());
+function parseStrictIntFlag(raw: unknown, flagName: string, min: number, max?: number): number {
+  const str = String(raw).trim();
+  if (!/^-?\d+$/.test(str)) {
+    throw new ValidationError(
+      `Invalid value "${str}" for ${flagName}: expected an integer >= ${min}.`,
+    );
+  }
+  const value = Number(str);
+  if (!Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) {
+    throw new ValidationError(
+      `Invalid value "${str}" for ${flagName}: expected an integer >= ${min}${max !== undefined ? ` and <= ${max}` : ''}.`,
+    );
+  }
+  return value;
+}
+
+function resolveStore(dir?: string): { store: ContextDeckStore; resolved: ResolvedWorkspace } {
+  const resolved = resolveWorkspace({ dir });
+  return {
+    store: new ContextDeckStore({
+      deckDir: resolved.deckDir,
+      projectRoot: resolved.projectRoot,
+      defaultBoard: resolved.defaultBoard,
+      pointerPath: resolved.pointerPath,
+    }),
+    resolved,
+  };
+}
+
+async function resolveTargetBoard(
+  store: ContextDeckStore,
+  explicitBoard: string | undefined,
+  sessionId: string | undefined,
+): Promise<string | undefined> {
+  if (explicitBoard) return explicitBoard;
+  if (sessionId) {
+    const sess = await store.getSession(sessionId);
+    if (sess?.board) return sess.board;
+  }
+  return undefined;
 }
 
 program
+  .command('hook <harness> <event>')
+  .description('Handle harness lifecycle hooks (claude-code | codex | cursor)')
+  .action(async (harness: string, event: string) => {
+    await runHookCli(harness, event);
+  });
+
+program
   .command('init')
-  .description('Initialize a .contextdeck workspace in the current directory')
-  .option('-d, --dir <path>', 'Workspace directory')
+  .description('Initialize a .contextdeck workspace (in-repo or via --global <name> pointer)')
+  .option('-d, --dir <path>', 'Project directory')
   .option('-t, --title <title>', 'Default board title', 'Project Context')
   .option('-s, --slug <slug>', 'Default board slug', 'main')
+  .option('-g, --global <name>', 'Store workspace under ~/.contextdeck/workspaces/<name> and write .contextdeck.yaml pointer')
   .option('--demo', 'Also seed the interactive Realtime Sync Engine v2 demo board')
   .action(async (opts) => {
-    const store = getStore(opts.dir);
+    const targetDir = opts.dir ? path.resolve(opts.dir) : process.cwd();
+    const boardSlug = opts.demo ? 'realtime-sync-v2' : validateBoardSlug(opts.slug);
+
+    if (opts.global) {
+      const resolved = await initGlobalWorkspacePointer({
+        projectRoot: targetDir,
+        workspaceName: String(opts.global),
+        boardSlug,
+      });
+      const store = new ContextDeckStore({
+        deckDir: resolved.deckDir,
+        projectRoot: resolved.projectRoot,
+        defaultBoard: resolved.defaultBoard,
+        pointerPath: resolved.pointerPath,
+      });
+      if (opts.demo) {
+        const demoSlug = await seedDemoBoard(store);
+        console.log(
+          `Initialized global ContextDeck "${resolved.workspaceName}" with demo board "${demoSlug}" (pointer: ${resolved.pointerPath})`,
+        );
+        return;
+      }
+      const board = await store.createBoard({
+        title: opts.title,
+        slug: boardSlug,
+        setAsDefault: true,
+      });
+      console.log(
+        `Initialized global ContextDeck "${resolved.workspaceName}" board "${board.title}" (${board.slug}) (pointer: ${resolved.pointerPath})`,
+      );
+      return;
+    }
+
+    const store = new ContextDeckStore({
+      deckDir: path.join(targetDir, '.contextdeck'),
+      projectRoot: targetDir,
+    });
     if (opts.demo) {
       const demoSlug = await seedDemoBoard(store);
+      await ensureContextDeckGitignore(targetDir);
       console.log(`Initialized ContextDeck with demo board "${demoSlug}" in ${store.deckDir}`);
       return;
     }
     const board = await store.createBoard({
       title: opts.title,
-      slug: opts.slug,
+      slug: boardSlug,
       setAsDefault: true,
     });
+    await ensureContextDeckGitignore(targetDir);
     console.log(`Initialized ContextDeck board "${board.title}" (${board.slug}) in ${store.deckDir}`);
   });
 
@@ -54,21 +162,61 @@ program
   .option('-d, --dir <path>', 'Workspace directory')
   .option('-p, --port <number>', 'Port to listen on', '4310')
   .option('-H, --host <host>', 'Host to bind', '127.0.0.1')
-  .option('--demo', 'Seed the demo board if the workspace is empty')
+  .option('--allow-remote', 'Allow binding a non-loopback host or custom --allowed-hosts (plain HTTP)', false)
+  .option('--allowed-hosts <csv>', 'Comma-separated additional allowed Host headers (requires --allow-remote)')
+  .option('--demo', 'Seed the demo board if the workspace is empty or uninitialized')
   .action(async (opts) => {
-    const store = getStore(opts.dir);
+    let store: ContextDeckStore;
+    let defaultBoard: string | undefined;
+    let pointerPath: string | undefined;
+
+    try {
+      const { store: resolvedStore, resolved } = resolveStore(opts.dir);
+      store = resolvedStore;
+      defaultBoard = resolved.defaultBoard;
+      pointerPath = resolved.pointerPath;
+    } catch (err) {
+      if (opts.demo && err instanceof WorkspaceNotFoundError) {
+        const targetDir = opts.dir ? path.resolve(opts.dir) : process.cwd();
+        store = new ContextDeckStore({
+          deckDir: path.join(targetDir, '.contextdeck'),
+          projectRoot: targetDir,
+        });
+        await seedDemoBoard(store);
+        await ensureContextDeckGitignore(targetDir);
+      } else {
+        throw err;
+      }
+    }
+
     if (opts.demo && (await store.listBoards()).length === 0) {
       await seedDemoBoard(store);
     }
+
+    const allowedHosts = opts.allowedHosts
+      ? String(opts.allowedHosts)
+          .split(',')
+          .map((h) => h.trim())
+          .filter(Boolean)
+      : [];
+
+    const { startServer } = await import('@contextdeck/server');
     const srv = await startServer({
-      rootDir: store.rootDir,
+      deckDir: store.deckDir,
+      projectRoot: store.projectRoot,
+      defaultBoard,
+      pointerPath,
       port: Number.parseInt(opts.port, 10),
       host: opts.host,
+      allowRemote: Boolean(opts.allowRemote),
+      allowedHosts,
     });
     console.log(`ContextDeck running:`);
+    console.log(`  Launch URL   : ${srv.launchUrl}`);
     console.log(`  Web UI & API : ${srv.url}`);
     console.log(`  MCP (HTTP)   : ${srv.mcpUrl}`);
     console.log(`  Workspace    : ${store.deckDir}`);
+    console.log(`  Tip          : Launch URL is single-use (120s). Run \`cdeck open\` anytime for a new one.`);
 
     const shutdown = async () => {
       await srv.close();
@@ -79,13 +227,41 @@ program
   });
 
 program
+  .command('open')
+  .description('Mint and print a fresh single-use browser launch URL for a running ContextDeck server')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-p, --port <number>', 'Port where ContextDeck server is running', '4310')
+  .option('-H, --host <host>', 'Host where ContextDeck server is running', '127.0.0.1')
+  .action(async (opts) => {
+    const { store } = resolveStore(opts.dir);
+    const { formatHostForUrl, readWorkspaceToken } = await import('@contextdeck/server');
+    const token = await readWorkspaceToken(store.runtimeDir);
+    const port = Number.parseInt(opts.port, 10);
+    const hostUrl = formatHostForUrl(String(opts.host));
+    const baseUrl = `http://${hostUrl}:${port}`;
+    const res = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`Failed to mint launch URL from ${baseUrl} (${res.status}): ${body}`);
+    }
+    const data = (await res.json()) as { path: string };
+    console.log(`${baseUrl}${data.path}`);
+  });
+
+program
   .command('mcp')
   .description('Run ContextDeck as a stdio MCP server (for Cursor, Claude Code, Codex, etc.)')
   .option('-d, --dir <path>', 'Workspace directory')
   .option('-b, --board <slug>', 'Default board slug')
   .action(async (opts) => {
-    const store = getStore(opts.dir);
-    await store.ensureDefaultBoard();
+    // D4 / D9: Resolve workspace via E4; never auto-initialize
+    const { store } = resolveStore(opts.dir);
+    const { startStdioMcpServer } = await import('@contextdeck/server');
     await startStdioMcpServer(store, opts.board);
   });
 
@@ -96,7 +272,15 @@ program
   .option('-b, --board <slug>', 'Board slug')
   .option('--brief-hook', 'Print a concise hook-friendly summary (exits 0 even if uninitialized)')
   .action(async (opts) => {
-    const store = getStore(opts.dir);
+    let store: ContextDeckStore;
+    try {
+      const { store: resolvedStore } = resolveStore(opts.dir);
+      store = resolvedStore;
+    } catch (err) {
+      if (opts.briefHook) return;
+      console.log(err instanceof Error ? err.message : 'No ContextDeck workspace found. Run `cdeck init`.');
+      return;
+    }
     if (!store.isInitialized()) {
       if (opts.briefHook) return;
       console.log('No .contextdeck workspace found. Run `cdeck init` or `cdeck init --demo`.');
@@ -104,15 +288,18 @@ program
     }
     const snapshot = await store.getSnapshot(opts.board);
     if (opts.briefHook) {
+      const safeTitle = neutralizeUntrustedDelimiters(capSingleLine(snapshot.config.title, 160));
       console.log(
-        `[ContextDeck] Board "${snapshot.config.title}" (${snapshot.config.slug}) is at rev ${snapshot.config.revision} | ${snapshot.decisions.filter((d) => d.status === 'accepted').length} active decisions | ${snapshot.drift.staleArtifacts.length} stale artifacts | ${snapshot.drift.driftedSessions.length} drifted sessions. Call board_get_brief to sync.`,
+        `[ContextDeck] Board "${safeTitle}" (${snapshot.config.slug}) is at rev ${snapshot.config.revision} | ${snapshot.decisions.filter((d) => d.status === 'accepted').length} active decisions | ${snapshot.drift.staleArtifacts.length} stale artifacts | ${snapshot.drift.driftedSessions.length} drifted sessions. Call board_get_brief to sync.`,
       );
       return;
     }
     console.log(`Board: ${snapshot.config.title} (${snapshot.config.slug}) — rev ${snapshot.config.revision}`);
     console.log(`Sessions: ${snapshot.sessions.length} (${snapshot.drift.driftedSessions.length} behind)`);
     console.log(`Decisions: ${snapshot.decisions.length}`);
-    console.log(`Tasks: ${snapshot.tasks.length} | Diagrams: ${snapshot.diagrams.length} | Media: ${snapshot.media.length} | Quizzes: ${snapshot.quizzes.length}`);
+    console.log(
+      `Tasks: ${snapshot.tasks.length} | Diagrams: ${snapshot.diagrams.length} | Media: ${snapshot.media.length} | Quizzes: ${snapshot.quizzes.length}`,
+    );
     if (snapshot.drift.staleArtifacts.length > 0) {
       console.log('\nStale Artifacts:');
       for (const s of snapshot.drift.staleArtifacts) {
@@ -129,13 +316,32 @@ program
 
 program
   .command('brief')
-  .description('Print the living brief or a copy-ready Context Pack for any agent/chat')
+  .description('Print or update the living brief, or emit a copy-ready Context Pack')
   .option('-d, --dir <path>', 'Workspace directory')
   .option('-b, --board <slug>', 'Board slug')
   .option('--pack', 'Output full Context Pack including active decisions, tasks, and web-chat update protocol')
+  .option('--set <markdown>', 'Update the living brief text')
+  .option('--file <path>', 'Update the living brief from a Markdown file')
+  .option('--base-revision <n>', 'Expected board revision for optimistic concurrency check')
+  .option('--session <sessionId>', 'Originating session ID')
   .action(async (opts) => {
-    const store = getStore(opts.dir);
-    const snapshot = await store.getSnapshot(opts.board);
+    const { store } = resolveStore(opts.dir);
+    const board = await resolveTargetBoard(store, opts.board, opts.session);
+    if (opts.set !== undefined || opts.file !== undefined) {
+      const nextBrief =
+        opts.file !== undefined ? await fs.readFile(path.resolve(opts.file), 'utf8') : String(opts.set);
+      const baseRevision =
+        opts.baseRevision !== undefined
+          ? parseStrictIntFlag(opts.baseRevision, '--base-revision', 1)
+          : undefined;
+      const actor: Actor = opts.session
+        ? { type: 'agent', sessionId: String(opts.session), label: 'cli' }
+        : { type: 'human', label: 'cli' };
+      const res = await store.updateBrief(board, nextBrief, actor, { baseRevision });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    const snapshot = await store.getSnapshot(board);
     if (opts.pack) {
       console.log(generateContextPack(snapshot, { includeUpdateProtocol: true }));
     } else {
@@ -149,7 +355,7 @@ boardCmd
   .command('list')
   .option('-d, --dir <path>', 'Workspace directory')
   .action(async (opts) => {
-    const store = getStore(opts.dir);
+    const { store } = resolveStore(opts.dir);
     const boards = await store.listBoards();
     const def = await store.getDefaultBoardSlug();
     for (const b of boards) {
@@ -162,10 +368,48 @@ boardCmd
   .option('-d, --dir <path>', 'Workspace directory')
   .option('-s, --slug <slug>', 'Custom slug')
   .option('--description <text>', 'Description')
+  .option('--parent <slug>', 'Parent board slug')
+  .option('--paths <csv>', 'Comma-separated relative path globs for automatic hook routing')
   .action(async (title, opts) => {
-    const store = getStore(opts.dir);
-    const b = await store.createBoard({ title, slug: opts.slug, description: opts.description });
+    const { store } = resolveStore(opts.dir);
+    const paths = opts.paths
+      ? String(opts.paths)
+          .split(',')
+          .map((p) => p.trim())
+          .filter(Boolean)
+      : undefined;
+    const b = await store.createBoard({
+      title,
+      slug: opts.slug,
+      description: opts.description,
+      ...(opts.parent ? { parentBoard: String(opts.parent) } : {}),
+      ...(paths && paths.length > 0 ? { paths } : {}),
+    });
     console.log(`Created board "${b.title}" (${b.slug})`);
+  });
+
+boardCmd
+  .command('use <slug>')
+  .description('Switch the workspace default board, or rebind a specific session to a board (AC6.4)')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('--session <sessionId>', 'Rebind this session ID instead of changing the workspace default')
+  .action(async (slug: string, opts) => {
+    const { store, resolved } = resolveStore(opts.dir);
+    const validSlug = validateBoardSlug(slug);
+    await store.readBoardConfig(validSlug);
+    if (opts.session) {
+      const rebound = await store.rebindSession(String(opts.session), validSlug, {
+        type: 'human',
+        label: 'cli',
+      });
+      console.log(JSON.stringify(rebound, null, 2));
+      return;
+    }
+    await store.setDefaultBoard(validSlug);
+    if (resolved.mode === 'global' && resolved.pointerPath) {
+      await updateGlobalWorkspacePointerBoard(resolved.pointerPath, validSlug);
+    }
+    console.log(`Switched default board to "${validSlug}".`);
   });
 
 // Session subcommands
@@ -178,7 +422,7 @@ sessionCmd
   .option('--parent <sessionId>', 'Parent session ID')
   .option('--summary <text>', 'Session summary')
   .action(async (title, opts) => {
-    const store = getStore(opts.dir);
+    const { store } = resolveStore(opts.dir);
     const s = await store.registerSession(opts.board, {
       title,
       harness: opts.harness,
@@ -192,9 +436,15 @@ sessionCmd
   .command('sync <sessionId>')
   .option('-d, --dir <path>', 'Workspace directory')
   .option('-b, --board <slug>', 'Board slug')
+  .option('--ack-revision <n>', 'Acknowledge a specific board revision')
   .action(async (sessionId, opts) => {
-    const store = getStore(opts.dir);
-    const res = await store.syncSession(opts.board, sessionId);
+    const { store } = resolveStore(opts.dir);
+    const ackRevision =
+      opts.ackRevision !== undefined
+        ? parseStrictIntFlag(opts.ackRevision, '--ack-revision', 0)
+        : undefined;
+    const board = await resolveTargetBoard(store, opts.board, sessionId);
+    const res = await store.syncSession(board, sessionId, { ackRevision });
     console.log(JSON.stringify(res, null, 2));
   });
 
@@ -211,16 +461,24 @@ decisionCmd
   .option('--session <sessionId>', 'Originating session ID')
   .option('--tags <csv>', 'Comma-separated tags')
   .action(async (title, opts) => {
-    const store = getStore(opts.dir);
-    const dec = await store.recordDecision(opts.board, {
-      title,
-      summary: opts.summary,
-      rationale: opts.rationale,
-      status: opts.status as DecisionStatus,
-      supersedes: opts.supersedes ?? null,
-      sessionId: opts.session ?? null,
-      tags: opts.tags ? String(opts.tags).split(',').map((t) => t.trim()).filter(Boolean) : [],
-    });
+    const { store } = resolveStore(opts.dir);
+    const board = await resolveTargetBoard(store, opts.board, opts.session);
+    const actor: Actor = opts.session
+      ? { type: 'agent', sessionId: String(opts.session), label: 'cli' }
+      : { type: 'human', label: 'cli' };
+    const dec = await store.recordDecision(
+      board,
+      {
+        title,
+        summary: opts.summary,
+        rationale: opts.rationale,
+        status: opts.status as DecisionStatus,
+        supersedes: opts.supersedes ?? null,
+        sessionId: opts.session ?? null,
+        tags: opts.tags ? String(opts.tags).split(',').map((t) => t.trim()).filter(Boolean) : [],
+      },
+      actor,
+    );
     console.log(JSON.stringify(dec, null, 2));
   });
 
@@ -234,19 +492,28 @@ taskCmd
   .option('--priority <prio>', 'low | medium | high | urgent', 'medium')
   .option('--assignee <name>', 'Assignee', 'unassigned')
   .option('--based-on <csv>', 'Comma-separated linked decision IDs')
+  .option('--session <sessionId>', 'Originating session ID')
   .option('--description <text>', 'Description', '')
   .action(async (title, opts) => {
-    const store = getStore(opts.dir);
-    const task = await store.upsertTask(opts.board, {
-      title,
-      column: opts.column as TaskColumn,
-      priority: opts.priority as TaskPriority,
-      assignee: opts.assignee,
-      linkedDecisionIds: opts.basedOn
-        ? String(opts.basedOn).split(',').map((s) => s.trim()).filter(Boolean)
-        : [],
-      description: opts.description,
-    });
+    const { store } = resolveStore(opts.dir);
+    const board = await resolveTargetBoard(store, opts.board, opts.session);
+    const actor: Actor = opts.session
+      ? { type: 'agent', sessionId: String(opts.session), label: 'cli' }
+      : { type: 'human', label: 'cli' };
+    const task = await store.upsertTask(
+      board,
+      {
+        title,
+        column: opts.column as TaskColumn,
+        priority: opts.priority as TaskPriority,
+        assignee: opts.assignee,
+        linkedDecisionIds: opts.basedOn
+          ? String(opts.basedOn).split(',').map((s) => s.trim()).filter(Boolean)
+          : [],
+        description: opts.description,
+      },
+      actor,
+    );
     console.log(JSON.stringify(task, null, 2));
   });
 
@@ -257,24 +524,47 @@ diagramCmd
   .requiredOption('--file <path>', 'Path to .mmd or .excalidraw file')
   .option('-d, --dir <path>', 'Workspace directory')
   .option('-b, --board <slug>', 'Board slug')
-  .option('--kind <kind>', 'mermaid | excalidraw', 'mermaid')
+  .option('--id <diagramId>', 'Existing diagram ID to update (creates a new version)')
+  .option('--kind <kind>', 'mermaid | excalidraw (preserves existing kind on update, defaults to mermaid on create)')
   .option('--based-on <csv>', 'Comma-separated decision IDs')
+  .option('--job <jobId>', 'Optional claimed refresh job ID fulfilled by this version')
+  .option('--lease <token>', 'Active lease token from job claim (required with --job)')
+  .option('--note <text>', 'Optional version note')
+  .option('--session <sessionId>', 'Originating session ID')
   .action(async (title, opts) => {
-    const store = getStore(opts.dir);
+    const { store } = resolveStore(opts.dir);
+    const board = await resolveTargetBoard(store, opts.board, opts.session);
     const content = await fs.readFile(path.resolve(opts.file), 'utf8');
-    const diag = await store.upsertDiagram(opts.board, {
-      title,
-      kind: opts.kind as DiagramKind,
-      content,
-      basedOnDecisions: opts.basedOn
-        ? String(opts.basedOn).split(',').map((s) => s.trim()).filter(Boolean)
-        : [],
-    });
+    const actor: Actor = opts.session
+      ? { type: 'agent', sessionId: String(opts.session), label: 'cli' }
+      : { type: 'human', label: 'cli' };
+    const diag = await store.upsertDiagram(
+      board,
+      {
+        ...(opts.id ? { id: String(opts.id) } : {}),
+        title,
+        ...(opts.kind !== undefined ? { kind: opts.kind as DiagramKind } : {}),
+        content,
+        ...(opts.session !== undefined ? { sessionId: String(opts.session) } : {}),
+        ...(opts.basedOn !== undefined
+          ? {
+              basedOnDecisions: String(opts.basedOn)
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean),
+            }
+          : {}),
+        ...(opts.job ? { jobId: String(opts.job) } : {}),
+        ...(opts.lease ? { leaseToken: String(opts.lease) } : {}),
+        ...(opts.note ? { note: String(opts.note) } : {}),
+      },
+      actor,
+    );
     console.log(JSON.stringify(diag, null, 2));
   });
 
-// Media subcommand (great for idea-to-video + Kokoro TTS skill!)
-const mediaCmd = program.command('media').description('Attach videos, audio, docs, or custom artifacts');
+// Media subcommand (CLI keeps arbitrary readable paths for human intent per AC2.5)
+const mediaCmd = program.command('media').description('Attach, update, or prune media artifacts');
 mediaCmd
   .command('add <title>')
   .option('-d, --dir <path>', 'Workspace directory')
@@ -287,8 +577,10 @@ mediaCmd
   .option('--duration <seconds>', 'Media duration in seconds')
   .option('--based-on <csv>', 'Comma-separated decision IDs')
   .option('--tags <csv>', 'Comma-separated tags')
+  .option('--session <sessionId>', 'Originating session ID')
   .action(async (title, opts) => {
-    const store = getStore(opts.dir);
+    const { store } = resolveStore(opts.dir);
+    const board = await resolveTargetBoard(store, opts.board, opts.session);
     let transcript = opts.transcript as string | undefined;
     if (transcript && (transcript.endsWith('.txt') || transcript.endsWith('.md'))) {
       try {
@@ -297,7 +589,6 @@ mediaCmd
         // treat as literal text
       }
     }
-
     let chapters: Array<{ timeSec: number; title: string }> | undefined;
     let durationSec = opts.duration ? Number.parseFloat(String(opts.duration)) : undefined;
 
@@ -329,52 +620,371 @@ mediaCmd
       }
     }
 
-    const artifact = await store.addMedia(opts.board, {
-      title,
-      kind: opts.type as MediaKind,
-      sourceFilePath: opts.file ? path.resolve(opts.file) : undefined,
-      externalUrl: opts.url,
-      transcript,
-      chapters,
-      durationSec: Number.isFinite(durationSec) ? durationSec : undefined,
-      basedOnDecisions: opts.basedOn
-        ? String(opts.basedOn).split(',').map((s) => s.trim()).filter(Boolean)
-        : [],
-      tags: opts.tags ? String(opts.tags).split(',').map((s) => s.trim()).filter(Boolean) : [],
-    });
+    const actor: Actor = opts.session
+      ? { type: 'agent', sessionId: String(opts.session), label: 'cli' }
+      : { type: 'human', label: 'cli' };
+    const artifact = await store.addMedia(
+      board,
+      {
+        title,
+        kind: opts.type as MediaKind,
+        sourceFilePath: opts.file ? path.resolve(opts.file) : undefined,
+        externalUrl: opts.url,
+        transcript,
+        chapters,
+        durationSec: Number.isFinite(durationSec) ? durationSec : undefined,
+        sessionId: opts.session ?? null,
+        basedOnDecisions: opts.basedOn
+          ? String(opts.basedOn).split(',').map((s) => s.trim()).filter(Boolean)
+          : [],
+        tags: opts.tags ? String(opts.tags).split(',').map((s) => s.trim()).filter(Boolean) : [],
+      },
+      actor,
+    );
     console.log(JSON.stringify(artifact, null, 2));
   });
 
-// Quiz subcommand (great for quiz generator skill!)
-const quizCmd = program.command('quiz').description('Publish interactive quizzes to the board');
+mediaCmd
+  .command('update <mediaId>')
+  .description('Publish a new immutable version (<id>.v<N>.<ext>) of an existing media artifact')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .option('--title <title>', 'Updated title')
+  .option('--file <path>', 'New local file to copy as next immutable version')
+  .option('--url <url>', 'Updated external URL')
+  .option('--transcript <text>', 'Updated transcript text or path to .txt/.md file')
+  .option('--based-on <csv>', 'Updated comma-separated decision IDs')
+  .option('--tags <csv>', 'Updated comma-separated tags')
+  .option('--job <jobId>', 'Claimed refresh job ID fulfilled by this version')
+  .option('--lease <token>', 'Active lease token from job claim (required with --job)')
+  .option('--note <text>', 'Optional version note')
+  .option('--session <sessionId>', 'Originating session ID')
+  .action(async (mediaId: string, opts) => {
+    const { store } = resolveStore(opts.dir);
+    const board = await resolveTargetBoard(store, opts.board, opts.session);
+    let transcript = opts.transcript as string | undefined;
+    if (transcript && (transcript.endsWith('.txt') || transcript.endsWith('.md'))) {
+      try {
+        transcript = await fs.readFile(path.resolve(transcript), 'utf8');
+      } catch {
+        // treat as literal text
+      }
+    }
+    const actor: Actor = opts.session
+      ? { type: 'agent', sessionId: String(opts.session), label: 'cli' }
+      : { type: 'human', label: 'cli' };
+    const updated = await store.updateMedia(
+      board,
+      mediaId,
+      {
+        ...(opts.title !== undefined ? { title: String(opts.title) } : {}),
+        ...(opts.file ? { sourceFilePath: path.resolve(String(opts.file)) } : {}),
+        ...(opts.url !== undefined ? { externalUrl: String(opts.url) } : {}),
+        ...(transcript !== undefined ? { transcript } : {}),
+        ...(opts.basedOn !== undefined
+          ? {
+              basedOnDecisions: String(opts.basedOn)
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean),
+            }
+          : {}),
+        ...(opts.tags !== undefined
+          ? {
+              tags: String(opts.tags)
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean),
+            }
+          : {}),
+        ...(opts.job ? { jobId: String(opts.job) } : {}),
+        ...(opts.lease ? { leaseToken: String(opts.lease) } : {}),
+        ...(opts.note ? { note: String(opts.note) } : {}),
+      },
+      actor,
+    );
+    console.log(JSON.stringify(updated, null, 2));
+  });
+
+mediaCmd
+  .command('prune')
+  .description('Remove older versioned media files while keeping current and open-job versions')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .option('--keep <n>', 'Number of most recent versions to keep per artifact', '1')
+  .option('--dry-run', 'Show files that would be removed without deleting them', false)
+  .action(async (opts) => {
+    const { store } = resolveStore(opts.dir);
+    const keepVersions = parseStrictIntFlag(opts.keep, '--keep', 1);
+    const result = await store.pruneMedia(opts.board, {
+      keepVersions,
+      dryRun: Boolean(opts.dryRun),
+    });
+    console.log(JSON.stringify(result, null, 2));
+  });
+
+// Quiz subcommand
+const quizCmd = program.command('quiz').description('Publish or update interactive quizzes on the board');
 quizCmd
   .command('add')
   .requiredOption('--file <path>', 'Path to a quiz JSON file')
   .option('-d, --dir <path>', 'Workspace directory')
   .option('-b, --board <slug>', 'Board slug')
+  .option('--session <sessionId>', 'Originating session ID')
   .action(async (opts) => {
-    const store = getStore(opts.dir);
+    const { store } = resolveStore(opts.dir);
+    const board = await resolveTargetBoard(store, opts.board, opts.session);
     const raw = JSON.parse(await fs.readFile(path.resolve(opts.file), 'utf8'));
-    const quiz = await store.createQuiz(opts.board, raw);
+    const actor: Actor = opts.session
+      ? { type: 'agent', sessionId: String(opts.session), label: 'cli' }
+      : { type: 'human', label: 'cli' };
+    const quiz = await store.createQuiz(board, raw, actor);
     console.log(JSON.stringify(quiz, null, 2));
+  });
+
+quizCmd
+  .command('update <quizId>')
+  .description('Update quiz questions/metadata while preserving past human attempts')
+  .requiredOption('--file <path>', 'Path to a quiz JSON file')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .option('--job <jobId>', 'Claimed refresh job ID fulfilled by this version')
+  .option('--lease <token>', 'Active lease token from job claim (required with --job)')
+  .option('--note <text>', 'Optional version note')
+  .option('--session <sessionId>', 'Originating session ID')
+  .action(async (quizId: string, opts) => {
+    const { store } = resolveStore(opts.dir);
+    const board = await resolveTargetBoard(store, opts.board, opts.session);
+    const raw = JSON.parse(await fs.readFile(path.resolve(opts.file), 'utf8'));
+    const actor: Actor = opts.session
+      ? { type: 'agent', sessionId: String(opts.session), label: 'cli' }
+      : { type: 'human', label: 'cli' };
+    const quiz = await store.updateQuiz(
+      board,
+      quizId,
+      {
+        ...raw,
+        ...(opts.job ? { jobId: String(opts.job) } : {}),
+        ...(opts.lease ? { leaseToken: String(opts.lease) } : {}),
+        ...(opts.note ? { note: String(opts.note) } : {}),
+      },
+      actor,
+    );
+    console.log(JSON.stringify(quiz, null, 2));
+  });
+
+// Job subcommands (AC7.4, D19)
+const jobCmd = program.command('job').description('Manage artifact refresh jobs');
+
+jobCmd
+  .command('list')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .option('--status <status>', 'Filter by status (queued | claimed | done | failed)')
+  .option('--type <artifactType>', 'Filter by artifactType (diagram | media | quiz)')
+  .action(async (opts) => {
+    const { store } = resolveStore(opts.dir);
+    const jobs = await store.listJobs(opts.board, {
+      ...(opts.status ? { status: opts.status as RefreshJobStatus } : {}),
+      ...(opts.type ? { artifactType: opts.type as RefreshJobArtifactType } : {}),
+    });
+    console.log(JSON.stringify(jobs, null, 2));
+  });
+
+jobCmd
+  .command('create <artifactType> <artifactId>')
+  .description('Queue a refresh job for a diagram, media, or quiz artifact')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .option('--reason <text>', 'Optional reason for regeneration')
+  .option('--session <sessionId>', 'Originating session ID')
+  .action(async (artifactType: string, artifactId: string, opts) => {
+    const { store } = resolveStore(opts.dir);
+    const board = await resolveTargetBoard(store, opts.board, opts.session);
+    const actor: Actor = opts.session
+      ? { type: 'agent', sessionId: String(opts.session), label: 'cli' }
+      : { type: 'human', label: 'cli' };
+    const res = await store.createRefreshJob(
+      board,
+      {
+        artifactType: artifactType as RefreshJobArtifactType,
+        artifactId,
+        ...(opts.reason ? { reason: String(opts.reason) } : {}),
+      },
+      actor,
+    );
+    console.log(JSON.stringify(res, null, 2));
+  });
+
+jobCmd
+  .command('claim [jobId]')
+  .description('Atomically claim a queued or lease-expired refresh job')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .option('--type <artifactType>', 'Filter by artifactType (diagram | media | quiz)')
+  .option('--media-kind <kind>', 'Filter by media kind (video | audio | doc | ...)')
+  .option('--by <label>', 'Claimant label', 'cli')
+  .action(async (jobId: string | undefined, opts) => {
+    const { store } = resolveStore(opts.dir);
+    const claimed = await store.claimJob(
+      opts.board,
+      {
+        ...(jobId ? { jobId } : {}),
+        ...(opts.type ? { artifactType: opts.type as RefreshJobArtifactType } : {}),
+        ...(opts.mediaKind ? { mediaKind: opts.mediaKind as MediaKind } : {}),
+        claimedBy: String(opts.by),
+      },
+      { type: 'agent', label: String(opts.by) },
+    );
+    console.log(JSON.stringify(claimed, null, 2));
+  });
+
+jobCmd
+  .command('renew <jobId>')
+  .requiredOption('--lease <token>', 'Active lease token from claim')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .action(async (jobId: string, opts) => {
+    const { store } = resolveStore(opts.dir);
+    const renewed = await store.renewJob(opts.board, jobId, { leaseToken: String(opts.lease) });
+    console.log(JSON.stringify(renewed, null, 2));
+  });
+
+jobCmd
+  .command('release <jobId>')
+  .requiredOption('--lease <token>', 'Active lease token from claim')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .option('--reason <text>', 'Optional reason')
+  .action(async (jobId: string, opts) => {
+    const { store } = resolveStore(opts.dir);
+    const released = await store.releaseJob(opts.board, jobId, {
+      leaseToken: String(opts.lease),
+      ...(opts.reason ? { reason: String(opts.reason) } : {}),
+    });
+    console.log(JSON.stringify(released, null, 2));
+  });
+
+jobCmd
+  .command('complete <jobId>')
+  .requiredOption('--lease <token>', 'Active lease token from claim')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .option('--artifact-version <n>', 'Artifact version created by this job')
+  .option('--summary <text>', 'Completion summary')
+  .option('--fail <error>', 'Mark the job failed with an error message')
+  .action(async (jobId: string, opts) => {
+    const { store } = resolveStore(opts.dir);
+    const artifactVersion =
+      opts.artifactVersion !== undefined
+        ? parseStrictIntFlag(opts.artifactVersion, '--artifact-version', 1)
+        : undefined;
+    const completed = await store.completeJob(opts.board, jobId, {
+      leaseToken: String(opts.lease),
+      status: opts.fail ? 'failed' : 'done',
+      ...(artifactVersion !== undefined ? { artifactVersion } : {}),
+      ...(opts.summary ? { summary: String(opts.summary) } : {}),
+      ...(opts.fail ? { error: String(opts.fail) } : {}),
+    });
+    console.log(JSON.stringify(completed, null, 2));
+  });
+
+// Local human-started refresh job worker (AC7.5, D18)
+const workerCmd = program
+  .command('worker')
+  .description('Run user-local refresh job handlers from ~/.contextdeck/worker.yaml')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Limit to a single board slug')
+  .option('--once', 'Process at most one available job and exit', false)
+  .option('--interval <seconds>', 'Polling interval in seconds (alias of --poll-ms)')
+  .option('--poll-ms <ms>', 'Polling interval in milliseconds')
+  .option('--name <label>', 'Worker claimant label')
+  .action(async (opts) => {
+    const { store } = resolveStore(opts.dir);
+    if (opts.interval !== undefined && opts.pollMs !== undefined) {
+      throw new ValidationError('Cannot specify both --interval and --poll-ms.');
+    }
+    let pollMs = 3000;
+    if (opts.interval !== undefined) {
+      const trimmed = String(opts.interval).trim();
+      const secs = Number(trimmed);
+      if (!trimmed || !Number.isFinite(secs) || secs < 0.1) {
+        throw new ValidationError('Invalid --interval value: expected a number >= 0.1 seconds.');
+      }
+      pollMs = Math.round(secs * 1000);
+    } else if (opts.pollMs !== undefined) {
+      pollMs = parseStrictIntFlag(opts.pollMs, '--poll-ms', 100);
+    }
+
+    if (opts.once) {
+      const res = await runWorkerOnce(store, {
+        boardSlug: opts.board,
+        workerName: opts.name,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    let stopping = false;
+    const stop = () => {
+      stopping = true;
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+
+    console.log(`ContextDeck worker polling ${store.deckDir} (every ${pollMs}ms)...`);
+    await runWorkerLoop(store, {
+      boardSlug: opts.board,
+      workerName: opts.name,
+      pollMs,
+      shouldStop: () => stopping,
+      onResult: (res) => {
+        console.log(
+          `[worker] ${res.boardSlug}/${res.jobId} -> ${res.status}${res.message ? `: ${res.message}` : ''}`,
+        );
+      },
+      onTransientError: (err) => {
+        console.error(
+          `[worker] transient error (continuing): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      },
+    });
+  });
+
+workerCmd
+  .command('trust')
+  .description('Review and trust the current ~/.contextdeck/worker.yaml handler configuration')
+  .action(async () => {
+    const res = await trustWorkerConfig();
+    console.log(`Trusted worker config: ${res.configPath}`);
+    console.log(`  sha256  : ${res.sha256}`);
+    console.log(`  handlers: ${res.handlers.length > 0 ? res.handlers.join(', ') : '(none)'}`);
   });
 
 // Setup harness adapters
 program
   .command('setup <harness>')
-  .description('Configure harness integration (claude-code | cursor | codex | agents-md)')
-  .option('-d, --dir <path>', 'Workspace directory')
-  .option('--cli <cmd>', 'CLI command name for MCP config', 'cdeck')
+  .description(
+    'Configure or remove harness integration (claude-code | cursor | codex | grok | antigravity | agents-md)',
+  )
+  .option('-d, --dir <path>', 'Project root directory')
+  .option('--uninstall', 'Remove only ContextDeck-managed entries from target config files', false)
+  .option('--apply', 'Execute external CLI registration commands (used by antigravity)', false)
   .action(async (harness: string, opts) => {
-    const valid: HarnessTarget[] = ['claude-code', 'cursor', 'codex', 'agents-md'];
-    if (!valid.includes(harness as HarnessTarget)) {
-      console.error(`Unknown harness "${harness}". Choose one of: ${valid.join(', ')}`);
+    if (!HARNESS_TARGETS.includes(harness as HarnessTarget)) {
+      console.error(
+        `Unknown harness "${harness}". Choose one of: ${HARNESS_TARGETS.join(', ')}`,
+      );
       process.exit(1);
     }
     const rootDir = opts.dir ? path.resolve(opts.dir) : process.cwd();
-    const res = await setupHarness(rootDir, harness as HarnessTarget, { cliCommand: opts.cli });
-    console.log(`Configured ${harness}:`);
+    const res = await setupHarness(rootDir, harness as HarnessTarget, {
+      uninstall: Boolean(opts.uninstall),
+      apply: Boolean(opts.apply),
+    });
+    console.log(`${opts.uninstall ? 'Uninstalled' : 'Configured'} ${harness}:`);
     for (const f of res.filesWritten) console.log(`  wrote ${f}`);
+    for (const f of res.filesRemoved) console.log(`  removed ${f}`);
     for (const n of res.notes) console.log(`  note: ${n}`);
   });
 
@@ -382,3 +992,4 @@ program.parseAsync(process.argv).catch((err) => {
   console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 });
+}

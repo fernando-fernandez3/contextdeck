@@ -2,12 +2,12 @@ import { useMemo, useState } from 'react';
 import { AlertTriangle, Plus, Trash2, X } from 'lucide-react';
 import type { BoardSnapshot, Task, TaskColumn, TaskPriority } from '../types';
 import { api } from '../api';
-import { HarnessBadge, PriorityBadge } from './Badge';
+import { DecisionChip, HarnessBadge, PriorityBadge } from './Badge';
 
 interface TasksLensProps {
   snapshot: BoardSnapshot;
   onRefresh: () => void;
-  onInspectDecision: (decisionId: string) => void;
+  onInspectDecision?: (decisionId: string) => void;
 }
 
 const COLUMNS: Array<{ id: TaskColumn; label: string }> = [
@@ -26,7 +26,7 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
   const [title, setTitle] = useState('');
   const [column, setColumn] = useState<TaskColumn>('backlog');
   const [priority, setPriority] = useState<TaskPriority>('medium');
-  const [assignee, setAssignee] = useState('fernando');
+  const [assignee, setAssignee] = useState('human');
   const [description, setDescription] = useState('');
   const [decisionsRaw, setDecisionsRaw] = useState('');
 
@@ -51,7 +51,7 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
     setTitle('');
     setColumn('backlog');
     setPriority('medium');
-    setAssignee('fernando');
+    setAssignee('human');
     setDescription('');
     setDecisionsRaw('');
     setConfirmDelete(false);
@@ -114,7 +114,7 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
   };
 
   return (
-    <div className="space-y-5" data-cd-region="tasks-board">
+    <div className="space-y-5 min-w-0" data-cd-region="tasks-board">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-bold tracking-tight text-[var(--ink)]">Work Board</h1>
@@ -123,11 +123,12 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5">
+        <div className="flex flex-wrap items-center gap-2 max-w-full">
+          <div className="inline-flex flex-wrap rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 max-w-full">
             {assignees.map((name) => (
               <button
                 key={name}
+                type="button"
                 onClick={() => setAssigneeFilter(name)}
                 className="px-2.5 py-1 rounded-md text-[11px] font-medium transition"
                 style={{
@@ -140,6 +141,7 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
             ))}
           </div>
           <button
+            type="button"
             onClick={openNewModal}
             className="cd-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs"
           >
@@ -161,7 +163,7 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
                 setDraggingId(null);
                 if (task) await handleMove(task, col.id);
               }}
-              className="cd-well rounded-xl p-3 min-h-[460px] flex flex-col gap-3"
+              className="cd-well rounded-xl p-3 min-h-[340px] xl:min-h-[460px] flex flex-col gap-3 min-w-0"
             >
               <div className="flex items-center justify-between px-1.5 py-0.5">
                 <h3 className="text-[11px] font-mono font-semibold uppercase tracking-wider text-[var(--ink-2)]">
@@ -182,19 +184,21 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
                       onDragStart={() => setDraggingId(task.id)}
                       onDragEnd={() => setDraggingId(null)}
                       onClick={() => openEditModal(task)}
-                      className="cd-card rounded-lg hover:border-[var(--border-strong)] p-3.5 space-y-2.5 cursor-pointer transition"
+                      className="cd-card rounded-lg hover:border-[var(--border-strong)] p-3.5 space-y-2.5 cursor-pointer transition min-w-0"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[10px] text-[var(--muted)]">{task.id}</span>
+                        <span className="font-mono text-[10px] text-[var(--muted)] truncate">
+                          {task.id}
+                        </span>
                         <PriorityBadge priority={task.priority} />
                       </div>
 
-                      <div className="text-xs font-semibold text-[var(--ink)] leading-snug">
+                      <div className="text-xs font-semibold text-[var(--ink)] leading-snug break-words">
                         {task.title}
                       </div>
 
                       {task.description && (
-                        <p className="text-[11px] text-[var(--ink-2)] line-clamp-3 leading-relaxed">
+                        <p className="text-[11px] text-[var(--ink-2)] line-clamp-3 leading-relaxed break-words">
                           {task.description}
                         </p>
                       )}
@@ -224,19 +228,17 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
                       </div>
 
                       {task.linkedDecisionIds.length > 0 && (
-                        <div className="flex flex-wrap gap-1">
+                        <div
+                          className="flex flex-wrap gap-1"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           {task.linkedDecisionIds.map((d) => (
-                            <button
+                            <DecisionChip
                               key={d}
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onInspectDecision(d);
-                              }}
-                              className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-ink)] hover:underline"
-                            >
-                              {d}
-                            </button>
+                              id={d}
+                              decisions={snapshot.decisions}
+                              onInspect={(id) => onInspectDecision?.(id)}
+                            />
                           ))}
                         </div>
                       )}
@@ -250,7 +252,10 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
       </div>
 
       {modalTask && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setModalTask(null)}>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          onClick={() => setModalTask(null)}
+        >
           <form
             onSubmit={handleSaveModal}
             onClick={(e) => e.stopPropagation()}
@@ -261,7 +266,12 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
               <h3 className="text-sm font-semibold text-[var(--ink)]">
                 {modalTask === 'new' ? 'Create Task' : `Edit ${modalTask.id}`}
               </h3>
-              <button type="button" onClick={() => setModalTask(null)} className="cd-btn-ghost p-1 rounded">
+              <button
+                type="button"
+                onClick={() => setModalTask(null)}
+                className="cd-btn-ghost p-1 rounded"
+                aria-label="Close"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -275,7 +285,7 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
                   className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <div>
                   <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Column</label>
                   <select

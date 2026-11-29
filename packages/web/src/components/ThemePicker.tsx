@@ -7,9 +7,15 @@ interface ThemePickerProps {
   themeId: ThemeId;
   onSelectTheme: (id: ThemeId) => void;
   compact?: boolean;
+  placement?: 'up' | 'down';
 }
 
-export function ThemePicker({ themeId, onSelectTheme, compact = false }: ThemePickerProps) {
+export function ThemePicker({
+  themeId,
+  onSelectTheme,
+  compact = false,
+  placement = 'down',
+}: ThemePickerProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -121,7 +127,11 @@ export function ThemePicker({ themeId, onSelectTheme, compact = false }: ThemePi
       {open && (
         <div
           className={`absolute ${
-            compact ? 'bottom-0 left-full ml-2.5' : 'bottom-full left-0 mb-2'
+            placement === 'up'
+              ? compact
+                ? 'bottom-0 left-full ml-2.5'
+                : 'bottom-full left-0 mb-2'
+              : 'top-full right-0 mt-2'
           } w-64 max-h-[420px] overflow-y-auto cd-card rounded-xl p-2 space-y-2 z-[90]`}
           style={{ boxShadow: 'var(--shadow-modal)' }}
         >

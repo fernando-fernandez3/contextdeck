@@ -5,6 +5,7 @@ import {
   BookOpen,
   Bot,
   CheckCircle2,
+  ExternalLink,
   FileText,
   Film,
   HelpCircle,
@@ -12,7 +13,6 @@ import {
   MapPin,
   MessageCircleQuestion,
   Plus,
-  RefreshCw,
   RotateCcw,
   Sparkles,
   Trash2,
@@ -21,10 +21,22 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { Annotation, BoardSnapshot, Decision, MediaArtifact, Quiz, QuizQuestion } from '../types';
-import { api } from '../api';
+import type {
+  Annotation,
+  BoardSnapshot,
+  Decision,
+  MediaArtifact,
+  Quiz,
+  QuizQuestion,
+  RefreshJob,
+  StaleArtifactNotice,
+} from '../types';
+import { ApiError, api } from '../api';
+import { computeMasteryTrend, getQuizQuestionStaleness } from '../quiz-helpers';
+import { wrapHtmlArtifactSrcDoc, isSafeHttpUrl, isSafeHttpsUrl } from '../security';
 import { formatRegionLabel } from '../utils/regions';
-import { DecisionChip, HarnessBadge, MarkdownView } from './Badge';
+import { DecisionChip, HarnessBadge, MarkdownView, StatusBadge } from './Badge';
+import { ConfirmationBadges, StaleArtifactActions } from './ArtifactActions';
 import { InfoHint, Tooltip } from './Tooltip';
 
 interface MediaMasteryLensProps {
@@ -32,7 +44,7 @@ interface MediaMasteryLensProps {
   initialSelection?: SelectedItem;
   inSheet?: boolean;
   onRefresh: () => void;
-  onInspectDecision: (decisionId: string) => void;
+  onInspectDecision?: (decisionId: string) => void;
 }
 
 type SelectedItem =
@@ -84,11 +96,87 @@ function isQuestionCorrect(
   );
 }
 
+function MasteryTrendBadge({ quiz }: { quiz: Quiz }) {
+  const trend = computeMasteryTrend(quiz.attempts);
+  if (!trend) return null;
+  const recentScores = trend.scores.slice(-8);
+
+  return (
+    <div className="rounded-lg border border-[var(--ok-border)] bg-[var(--ok-soft)] px-3.5 py-2 flex items-center gap-3 shrink-0">
+      <div className="text-right">
+        <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--ok)] flex items-center gap-1 justify-end">
+          <Award className="w-3.5 h-3.5" /> Latest Score
+        </div>
+        <div className="flex items-baseline justify-end gap-1.5">
+          <span className="text-lg font-bold tabular-nums text-[var(--ink)]">
+            {trend.latestPct}%
+          </span>
+          {trend.delta !== null && trend.delta !== 0 && (
+            <span
+              className="text-[10px] font-mono font-semibold"
+              style={{ color: trend.delta > 0 ? 'var(--ok)' : 'var(--danger)' }}
+            >
+              {trend.delta > 0 ? `+${trend.delta}` : trend.delta}%
+            </span>
+          )}
+        </div>
+        <div className="text-[10px] font-mono text-[var(--muted)]">
+          {quiz.attempts.length} attempt{quiz.attempts.length === 1 ? '' : 's'}
+        </div>
+      </div>
+
+      {recentScores.length > 1 && (
+        <svg
+          width="64"
+          height="28"
+          viewBox="0 0 64 28"
+          className="shrink-0"
+          aria-label="Mastery score trend"
+        >
+          {recentScores.map((score, i) => {
+            const barW = Math.max(4, Math.floor(56 / recentScores.length) - 2);
+            const x = i * (barW + 2) + 2;
+            const h = Math.max(3, Math.round((score / 100) * 24));
+            const y = 26 - h;
+            return (
+              <rect
+                key={i}
+                x={x}
+                y={y}
+                width={barW}
+                height={h}
+                rx={1.5}
+                fill={i === recentScores.length - 1 ? '#6366f1' : '#71717a'}
+              />
+            );
+          })}
+        </svg>
+      )}
+    </div>
+  );
+}
+
+function isQuizVersionConflict(err: ApiError): boolean {
+  if (err.status !== 409) return false;
+  if (err.data?.reason !== undefined) {
+    return err.data.reason === 'quiz_version_mismatch';
+  }
+  if (typeof err.data?.currentVersion === 'number') {
+    return true;
+  }
+  return (
+    (err.code === undefined || err.code === 'CONFLICT') &&
+    /\bquiz\b.*\bversion\b|\bquizVersion\b/i.test(err.message)
+  );
+}
+
 function QuizRunner({
   slug,
   quiz,
   decisions,
   media,
+  staleNotice,
+  activeJob,
   onSubmitted,
   onInspectDecision,
   onJumpToMedia,
@@ -98,6 +186,8 @@ function QuizRunner({
   quiz: Quiz;
   decisions: Decision[];
   media: MediaArtifact[];
+  staleNotice?: StaleArtifactNotice;
+  activeJob?: RefreshJob | null;
   onSubmitted: () => void;
   onInspectDecision: (id: string) => void;
   onJumpToMedia: (mediaId: string) => void;
@@ -112,15 +202,43 @@ function QuizRunner({
   } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [coaching, setCoaching] = useState(false);
+  const [versionNotice, setVersionNotice] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const latestAttempt = quiz.attempts[quiz.attempts.length - 1];
+  const quizVersion = quiz.version ?? 1;
+  const prevVersionRef = useRef<{ id: string; version: number }>({
+    id: quiz.id,
+    version: quizVersion,
+  });
+
+  // R2-5: Clear selected answers and results whenever the quiz ID or version changes
+  useEffect(() => {
+    const prev = prevVersionRef.current;
+    if (prev.id !== quiz.id || prev.version !== quizVersion) {
+      prevVersionRef.current = { id: quiz.id, version: quizVersion };
+      setAnswers({});
+      setSubmittedResult(null);
+      setSubmitError(null);
+      if (prev.id !== quiz.id) {
+        setVersionNotice(null);
+      }
+    }
+  }, [quiz.id, quizVersion]);
+
+  const questionStaleness = useMemo(
+    () => getQuizQuestionStaleness(quiz, decisions),
+    [quiz, decisions],
+  );
+
   const cheatSheet = media.find((m) => m.kind === 'doc');
   const explainerVideo = media.find((m) => m.kind === 'video');
 
   const handleSubmit = async () => {
     setSubmitting(true);
+    setSubmitError(null);
+    setVersionNotice(null);
     try {
-      const res = await api.submitQuizAttempt(slug, quiz.id, answers);
+      const res = await api.submitQuizAttempt(slug, quiz.id, answers, 3, quizVersion);
       const missedIds = quiz.questions
         .filter((q) => !isQuestionCorrect(q, answers[q.id]))
         .map((q) => q.id);
@@ -131,6 +249,18 @@ function QuizRunner({
         missedIds,
       });
       onSubmitted();
+    } catch (err) {
+      if (err instanceof ApiError && isQuizVersionConflict(err)) {
+        setAnswers({});
+        setSubmittedResult(null);
+        setSubmitError(null);
+        setVersionNotice(
+          'This quiz was updated to a newer version. Answers were cleared so you can answer the latest questions.',
+        );
+        onSubmitted();
+      } else {
+        setSubmitError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -139,6 +269,8 @@ function QuizRunner({
   const handleRetakeAll = () => {
     setAnswers({});
     setSubmittedResult(null);
+    setSubmitError(null);
+    setVersionNotice(null);
   };
 
   const handleCoachMisses = async () => {
@@ -156,7 +288,7 @@ function QuizRunner({
             q.type === 'multiple_choice' && q.options && typeof q.correctIndex === 'number'
               ? q.options[q.correctIndex]
               : String(q.correctAnswer ?? '');
-          return `${i + 1}) "${q.prompt}" — I picked "${picked}", correct is "${right}".`;
+          return `${i + 1}) "${q.prompt}" - I picked "${picked}", correct is "${right}".`;
         })
         .join('\n');
 
@@ -177,11 +309,11 @@ function QuizRunner({
   };
 
   return (
-    <div className="space-y-5" data-cd-region="media-quiz-runner">
+    <div className="space-y-5 min-w-0" data-cd-region="media-quiz-runner">
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border)] pb-4">
-        <div>
+        <div className="min-w-0">
           <div className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-[var(--accent-ink)] font-semibold">
-            <HelpCircle className="w-3.5 h-3.5" /> Mastery Check
+            <HelpCircle className="w-3.5 h-3.5" /> Mastery Check · v{quizVersion}
           </div>
           <h3 className="text-base font-semibold text-[var(--ink)] mt-1">{quiz.title}</h3>
           {quiz.description && (
@@ -189,33 +321,76 @@ function QuizRunner({
           )}
         </div>
 
-        {latestAttempt && (
-          <div className="rounded-lg border border-[var(--ok-border)] bg-[var(--ok-soft)] px-3.5 py-2 text-right">
-            <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--ok)] flex items-center gap-1 justify-end">
-              <Award className="w-3.5 h-3.5" /> Latest Score
-            </div>
-            <div className="text-lg font-bold tabular-nums text-[var(--ink)]">
-              {latestAttempt.percentage}%
-            </div>
-            <div className="text-[10px] font-mono text-[var(--muted)]">
-              {quiz.attempts.length} attempt(s)
-            </div>
-          </div>
-        )}
+        <MasteryTrendBadge quiz={quiz} />
       </div>
+
+      {staleNotice && (
+        <div className="cd-well rounded-xl p-3.5 border-[var(--warn-border)] space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusBadge
+              status={activeJob ? 'refreshing' : 'stale'}
+              label={activeJob ? 'Refreshing' : 'Stale'}
+            />
+            <span className="text-xs text-[var(--ink-2)]">
+              {staleNotice.reasons.join(' · ')}
+            </span>
+          </div>
+          <StaleArtifactActions
+            boardSlug={slug}
+            artifactType="quiz"
+            artifactId={quiz.id}
+            artifactVersion={staleNotice.artifactVersion ?? quizVersion}
+            expectedAgainst={staleNotice.expectedAgainst ?? {}}
+            activeJob={activeJob ?? null}
+            onUpdated={onSubmitted}
+          />
+        </div>
+      )}
+
+      <ConfirmationBadges confirmations={quiz.confirmations} />
+
+      {versionNotice && (
+        <div
+          role="status"
+          className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-soft)] px-3.5 py-2.5 text-xs text-[var(--warn)]"
+        >
+          {versionNotice}
+        </div>
+      )}
+
+      {submitError && (
+        <div className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5 text-xs text-[var(--danger)]">
+          {submitError}
+        </div>
+      )}
 
       <div className="space-y-4">
         {quiz.questions.map((q, idx) => {
           const chosen = answers[q.id];
           const showReveal = submittedResult !== null;
           const isCorrect = isQuestionCorrect(q, chosen);
+          const qStale = questionStaleness[q.id];
 
           return (
-            <div key={q.id} className="cd-well rounded-xl p-4 space-y-3">
+            <div
+              key={q.id}
+              data-question-id={q.id}
+              className="cd-well rounded-xl p-4 space-y-3"
+            >
               <div className="flex items-start justify-between gap-3">
-                <div className="text-sm font-medium text-[var(--ink)]">
-                  <span className="text-[var(--accent-ink)] font-mono mr-2">Q{idx + 1}.</span>
-                  {q.prompt}
+                <div className="text-sm font-medium text-[var(--ink)] space-y-1">
+                  <div>
+                    <span className="text-[var(--accent-ink)] font-mono mr-2">Q{idx + 1}.</span>
+                    {q.prompt}
+                  </div>
+                  {qStale && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <StatusBadge status="stale" label="Stale" />
+                      <span className="text-[11px] font-normal text-[var(--muted)]">
+                        {qStale.reasons[0]}
+                      </span>
+                    </div>
+                  )}
                 </div>
                 {showReveal &&
                   (isCorrect ? (
@@ -229,27 +404,27 @@ function QuizRunner({
                 <div className="space-y-2">
                   {q.options.map((opt, optIdx) => {
                     const selected = chosen === optIdx;
+                    let cls = 'border-[var(--border)]';
                     let style: React.CSSProperties = {
                       background: 'var(--surface)',
-                      borderColor: 'var(--border)',
                       color: 'var(--ink)',
                     };
                     if (showReveal && optIdx === q.correctIndex) {
+                      cls = 'border-emerald-500';
                       style = {
                         background: 'var(--ok-soft)',
-                        borderColor: 'var(--ok-border)',
                         color: 'var(--ink)',
                       };
                     } else if (showReveal && selected && optIdx !== q.correctIndex) {
+                      cls = 'border-rose-500';
                       style = {
                         background: 'var(--danger-soft)',
-                        borderColor: 'var(--danger-border)',
                         color: 'var(--ink)',
                       };
                     } else if (selected) {
+                      cls = 'border-indigo-500';
                       style = {
                         background: 'var(--accent-soft)',
-                        borderColor: 'var(--accent)',
                         color: 'var(--ink)',
                       };
                     }
@@ -258,11 +433,13 @@ function QuizRunner({
                         key={optIdx}
                         type="button"
                         onClick={() => {
+                          setVersionNotice(null);
+                          setSubmitError(null);
                           setSubmittedResult(null);
                           setAnswers((prev) => ({ ...prev, [q.id]: optIdx }));
                         }}
                         style={style}
-                        className="w-full text-left rounded-lg border px-3.5 py-2.5 text-xs transition"
+                        className={`w-full text-left rounded-lg border px-3.5 py-2.5 text-xs transition ${cls}`}
                       >
                         <span className="font-mono text-[var(--muted)] mr-2.5">
                           {String.fromCharCode(65 + optIdx)}.
@@ -274,10 +451,41 @@ function QuizRunner({
                 </div>
               )}
 
+              {q.type === 'true_false' && (
+                <div className="flex gap-2">
+                  {[true, false].map((val) => {
+                    const selected = chosen === val;
+                    return (
+                      <button
+                        key={String(val)}
+                        type="button"
+                        onClick={() => {
+                          setVersionNotice(null);
+                          setSubmitError(null);
+                          setSubmittedResult(null);
+                          setAnswers((prev) => ({ ...prev, [q.id]: val }));
+                        }}
+                        style={{
+                          background: selected ? 'var(--accent-soft)' : 'var(--surface)',
+                          color: 'var(--ink)',
+                        }}
+                        className={`px-3 py-1.5 rounded-lg border text-xs transition ${
+                          selected ? 'border-indigo-500' : 'border-[var(--border)]'
+                        }`}
+                      >
+                        {val ? 'True' : 'False'}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
               {q.type === 'short_answer' && (
                 <input
                   value={String(chosen ?? '')}
                   onChange={(e) => {
+                    setVersionNotice(null);
+                    setSubmitError(null);
                     setSubmittedResult(null);
                     setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }));
                   }}
@@ -313,11 +521,12 @@ function QuizRunner({
 
       <div className="flex justify-end pt-3 border-t border-[var(--border)]">
         <button
+          type="button"
           disabled={submitting}
           onClick={() => void handleSubmit()}
           className="cd-btn-primary px-4 py-2 rounded-lg text-xs"
         >
-          {submitting ? 'Checking...' : 'Check Answers'}
+          {submitting ? 'Submitting...' : 'Submit answers'}
         </button>
       </div>
 
@@ -388,7 +597,7 @@ export function MediaMasteryLens({
   initialSelection,
   inSheet = false,
   onRefresh,
-  onInspectDecision,
+  onInspectDecision = () => {},
 }: MediaMasteryLensProps) {
   const [selected, setSelected] = useState<SelectedItem>(() => {
     if (initialSelection) return initialSelection;
@@ -410,6 +619,17 @@ export function MediaMasteryLens({
   const [showAddDoc, setShowAddDoc] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
+  const [failedVideoKey, setFailedVideoKey] = useState<string | null>(null);
+
+  const openJobsByArtifact = useMemo(() => {
+    const map = new Map<string, RefreshJob>();
+    for (const job of snapshot.jobs ?? []) {
+      if (job.status === 'queued' || job.status === 'claimed') {
+        map.set(`${job.artifactType}:${job.artifactId}`, job);
+      }
+    }
+    return map;
+  }, [snapshot.jobs]);
 
   const [upTitle, setUpTitle] = useState('');
   const [upKind, setUpKind] = useState<'video' | 'audio'>('video');
@@ -531,7 +751,7 @@ export function MediaMasteryLens({
     <div className="space-y-4">
       {!inSheet && (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h1 className="text-lg font-bold tracking-tight text-[var(--ink)]">Reference Material</h1>
+          <h1 className="text-lg font-bold tracking-tight text-[var(--ink)]">Media &amp; Mastery</h1>
           <div className="flex items-center gap-2">
             <button
               onClick={() => setShowAddDoc(true)}
@@ -788,6 +1008,8 @@ export function MediaMasteryLens({
               quiz={activeQuiz}
               decisions={snapshot.decisions}
               media={snapshot.media}
+              staleNotice={staleQuizMap.get(activeQuiz.id)}
+              activeJob={openJobsByArtifact.get(`quiz:${activeQuiz.id}`) ?? null}
               onSubmitted={onRefresh}
               onInspectDecision={onInspectDecision}
               onJumpToMedia={(mediaId) => setSelected({ kind: 'media', id: mediaId })}
@@ -847,27 +1069,35 @@ export function MediaMasteryLens({
               </div>
 
               {staleMediaMap.has(activeMedia.id) && (
-                <div className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-soft)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <div className="text-xs font-semibold text-[var(--warn)] flex items-center gap-1.5">
-                      <AlertTriangle className="w-3.5 h-3.5" />
-                      Reference artifact predates a newer decision
-                    </div>
-                    <div className="text-[11px] text-[var(--ink-2)]">
+                <div className="cd-well rounded-xl p-3.5 border-[var(--warn-border)] space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusBadge
+                      status={
+                        openJobsByArtifact.get(`media:${activeMedia.id}`) ? 'refreshing' : 'stale'
+                      }
+                      label={
+                        openJobsByArtifact.get(`media:${activeMedia.id}`) ? 'Refreshing' : 'Stale'
+                      }
+                    />
+                    <span className="text-xs text-[var(--ink-2)]">
                       {staleMediaMap.get(activeMedia.id)!.reasons.join(' · ')}
-                    </div>
+                    </span>
                   </div>
-                  <button
-                    onClick={async () => {
-                      await api.refreshArtifact(snapshot.config.slug, 'media', activeMedia.id);
-                      onRefresh();
-                    }}
-                    className="cd-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs text-[var(--ok)]"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" /> Mark Aligned
-                  </button>
+                  <StaleArtifactActions
+                    boardSlug={snapshot.config.slug}
+                    artifactType="media"
+                    artifactId={activeMedia.id}
+                    artifactVersion={
+                      staleMediaMap.get(activeMedia.id)!.artifactVersion ?? activeMedia.version ?? 1
+                    }
+                    expectedAgainst={staleMediaMap.get(activeMedia.id)!.expectedAgainst ?? {}}
+                    activeJob={openJobsByArtifact.get(`media:${activeMedia.id}`) ?? null}
+                    onUpdated={onRefresh}
+                  />
                 </div>
               )}
+
+              <ConfirmationBadges confirmations={activeMedia.confirmations} />
 
               {activeMedia.kind === 'video' && (
                 <div className="space-y-4">
@@ -878,21 +1108,47 @@ export function MediaMasteryLens({
                     }`}
                   >
                     <div
-                      className={activeMedia.chapters.length > 0 ? 'lg:col-span-8' : ''}
+                      className={activeMedia.chapters.length > 0 ? 'lg:col-span-8 min-w-0' : 'min-w-0'}
                       data-cd-region="media-video-player"
                     >
-                      {activeMedia.filePath || activeMedia.externalUrl ? (
+                      {activeMedia.filePath ? (
                         <video
+                          key={activeMedia.filePath}
                           ref={videoRef}
                           controls
                           onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                           className="w-full rounded-xl border border-[var(--border)] bg-black max-h-[420px]"
-                          src={
-                            activeMedia.filePath
-                              ? `/api/boards/${encodeURIComponent(snapshot.config.slug)}/media/${encodeURIComponent(activeMedia.id)}/file`
-                              : activeMedia.externalUrl
-                          }
+                          src={`/api/boards/${encodeURIComponent(snapshot.config.slug)}/media/${encodeURIComponent(activeMedia.id)}/file?v=${activeMedia.version ?? 1}`}
                         />
+                      ) : isSafeHttpsUrl(activeMedia.externalUrl) &&
+                        failedVideoKey !==
+                          `${activeMedia.id}:${activeMedia.version ?? 1}:${activeMedia.externalUrl}` ? (
+                        <video
+                          key={`${activeMedia.id}:${activeMedia.version ?? 1}:${activeMedia.externalUrl}`}
+                          ref={videoRef}
+                          controls
+                          preload="none"
+                          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                          onError={() =>
+                            setFailedVideoKey(
+                              `${activeMedia.id}:${activeMedia.version ?? 1}:${activeMedia.externalUrl}`,
+                            )
+                          }
+                          className="w-full rounded-xl border border-[var(--border)] bg-black max-h-[420px]"
+                          src={activeMedia.externalUrl}
+                        />
+                      ) : isSafeHttpUrl(activeMedia.externalUrl) ? (
+                        <div className="cd-well rounded-xl p-6 flex items-center justify-center">
+                          <a
+                            href={activeMedia.externalUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="cd-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs text-[var(--accent-ink)]"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            Open video in a new tab
+                          </a>
+                        </div>
                       ) : (
                         <div className="cd-well rounded-xl border-dashed p-8 text-center space-y-2">
                           <Film className="w-8 h-8 text-[var(--muted)] mx-auto" />
@@ -997,7 +1253,7 @@ export function MediaMasteryLens({
                 <audio
                   controls
                   className="w-full"
-                  src={`/api/boards/${encodeURIComponent(snapshot.config.slug)}/media/${encodeURIComponent(activeMedia.id)}/file`}
+                  src={`/api/boards/${encodeURIComponent(snapshot.config.slug)}/media/${encodeURIComponent(activeMedia.id)}/file?v=${activeMedia.version ?? 1}`}
                 />
               )}
 
@@ -1017,18 +1273,19 @@ export function MediaMasteryLens({
                 <iframe
                   sandbox="allow-scripts"
                   title={activeMedia.title}
-                  srcDoc={activeMedia.content}
+                  srcDoc={wrapHtmlArtifactSrcDoc(activeMedia.content)}
                   className="w-full h-[420px] rounded-xl border border-[var(--border)] bg-white"
                 />
               )}
 
-              {activeMedia.kind === 'link' && activeMedia.externalUrl && (
+              {activeMedia.kind === 'link' && isSafeHttpUrl(activeMedia.externalUrl) && (
                 <a
                   href={activeMedia.externalUrl}
                   target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex text-sm text-[var(--accent-ink)] underline"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-sm text-[var(--accent-ink)] underline break-all"
                 >
+                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                   {activeMedia.externalUrl}
                 </a>
               )}

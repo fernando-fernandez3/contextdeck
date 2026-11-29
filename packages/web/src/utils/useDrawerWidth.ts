@@ -20,12 +20,14 @@ export function useDrawerWidth(
   });
   const [resizing, setResizing] = useState(false);
   const startRef = useRef<{ x: number; startWidth: number } | null>(null);
+  const hasDraggedRef = useRef(false);
 
   const onResizeStart = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
       startRef.current = { x: e.clientX, startWidth: width };
+      hasDraggedRef.current = true;
       setResizing(true);
     },
     [width],
@@ -60,6 +62,7 @@ export function useDrawerWidth(
   }, [resizing, minWidth, maxViewportRatio]);
 
   useEffect(() => {
+    if (!hasDraggedRef.current) return;
     try {
       window.localStorage.setItem(storageKey, String(width));
     } catch {

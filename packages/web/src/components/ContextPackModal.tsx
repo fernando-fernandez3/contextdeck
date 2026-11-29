@@ -57,14 +57,15 @@ export function ContextPackModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
       <div
         className="cd-card w-full max-w-3xl rounded-xl overflow-hidden flex flex-col max-h-[85vh]"
         style={{ boxShadow: 'var(--shadow-modal)' }}
       >
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border)] bg-[var(--surface-2)]">
+        <div className="flex items-center justify-between gap-2 px-5 py-3.5 border-b border-[var(--border)] bg-[var(--surface-2)]">
           <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5">
             <button
+              type="button"
               onClick={() => setMode('export')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition ${
                 mode === 'export'
@@ -73,9 +74,10 @@ export function ContextPackModal({
               }`}
             >
               <Download className="w-3.5 h-3.5" />
-              Copy Context Pack
+              Copy pack
             </button>
             <button
+              type="button"
               onClick={() => setMode('import')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition ${
                 mode === 'import'
@@ -84,15 +86,20 @@ export function ContextPackModal({
               }`}
             >
               <Upload className="w-3.5 h-3.5" />
-              Paste Web-Chat Update
+              Paste update
             </button>
           </div>
-          <button onClick={onClose} className="cd-btn-ghost p-1.5 rounded-md">
+          <button
+            type="button"
+            onClick={onClose}
+            className="cd-btn-ghost p-1.5 rounded-md"
+            aria-label="Close"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-5 overflow-y-auto flex-1 space-y-3">
+        <div className="p-4 overflow-y-auto flex-1 space-y-3">
           {mode === 'export' ? (
             <>
               <div className="flex flex-wrap items-center justify-between gap-4">
@@ -112,15 +119,20 @@ export function ContextPackModal({
               <textarea
                 readOnly
                 value={packText}
-                className="cd-well w-full h-96 rounded-lg p-3.5 font-mono text-xs text-[var(--ink)] focus:outline-none"
+                className="cd-well w-full h-80 rounded-lg p-3.5 font-mono text-xs text-[var(--ink)] focus:outline-none"
               />
               <div className="flex justify-end">
                 <button
+                  type="button"
                   onClick={handleCopy}
                   className="cd-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs"
                 >
-                  {copied ? <Check className="w-3.5 h-3.5" /> : <ClipboardCopy className="w-3.5 h-3.5" />}
-                  {copied ? 'Copied!' : 'Copy to Clipboard'}
+                  {copied ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <ClipboardCopy className="w-3.5 h-3.5" />
+                  )}
+                  {copied ? 'Copied' : 'Copy'}
                 </button>
               </div>
             </>
@@ -132,8 +144,8 @@ export function ContextPackModal({
               <textarea
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
-                placeholder={'{\n  "sessionTitle": "Grok Architecture Chat",\n  "harness": "grok",\n  "sessionSummary": "Agreed to cache parsed diagrams in memory",\n  "decisions": [{ "title": "...", "summary": "..." }]\n}'}
-                className="cd-input w-full h-80 rounded-lg p-3.5 font-mono text-xs"
+                placeholder={'{\n  "baseRevision": 1,\n  "sessionTitle": "Architecture Chat",\n  "harness": "grok",\n  "decisions": [{ "title": "...", "summary": "..." }]\n}'}
+                className="cd-input w-full h-72 rounded-lg p-3.5 font-mono text-xs"
               />
               {errorMsg && (
                 <div className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]">
@@ -147,12 +159,13 @@ export function ContextPackModal({
               )}
               <div className="flex justify-end">
                 <button
+                  type="button"
                   disabled={busy || !importText.trim()}
                   onClick={handleImport}
                   className="cd-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs disabled:opacity-50"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  {busy ? 'Applying...' : 'Apply Updates to Board'}
+                  {busy ? 'Applying...' : 'Apply update'}
                 </button>
               </div>
             </>

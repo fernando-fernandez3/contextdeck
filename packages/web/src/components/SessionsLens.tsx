@@ -14,6 +14,7 @@ import {
   type NodeProps,
   type ReactFlowInstance,
 } from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
 import {
   Check,
   CheckCircle2,
@@ -51,20 +52,21 @@ interface SessionsLensProps {
 
 interface SessionNodeData extends Record<string, unknown> {
   session: Session;
+  behindBy: number;
   currentRevision: number;
   selected: boolean;
 }
 
 function SessionNodeCard({ data }: NodeProps<Node<SessionNodeData>>) {
-  const { session, currentRevision, selected } = data;
+  const { session, behindBy, currentRevision, selected } = data;
   const lag =
-    session.status === 'archived' || session.status === 'completed'
+    session.status === 'archived' || session.status === 'completed' || session.status === 'idle'
       ? 0
-      : Math.max(0, currentRevision - session.lastSyncedRevision);
+      : behindBy;
 
   return (
     <div
-      className="w-72 rounded-xl border p-3.5 transition cursor-pointer"
+      className="w-64 sm:w-72 rounded-xl border p-3.5 transition cursor-pointer"
       style={{
         background: 'var(--surface)',
         borderColor: selected ? 'var(--accent)' : 'var(--border-strong)',
@@ -129,9 +131,10 @@ const nodeTypes = { sessionNode: SessionNodeCard };
 
 function computeHierarchyLayout(
   sessions: Session[],
+  driftBySessionId: Map<string, number>,
   currentRevision: number,
   selectedId: string | null,
-  theme: ThemeMode,
+  _theme: ThemeMode,
 ) {
   const byId = new Map(sessions.map((s) => [s.id, s]));
   const depthMap = new Map<string, number>();
@@ -169,6 +172,7 @@ function computeHierarchyLayout(
         position: { x: idx * spacingX - totalWidth / 2 + 320, y: level * 205 + 36 },
         data: {
           session: s,
+          behindBy: driftBySessionId.get(s.id) ?? 0,
           currentRevision,
           selected: s.id === selectedId,
         },
@@ -247,11 +251,23 @@ export function SessionsLens({
     return snapshot.sessions;
   }, [snapshot.sessions, filter]);
 
+  const driftBySessionId = useMemo(
+    () => new Map(snapshot.drift.driftedSessions.map((d) => [d.sessionId, d.behindBy])),
+    [snapshot.drift.driftedSessions],
+  );
+
   const selectedSession = snapshot.sessions.find((s) => s.id === selectedId) ?? null;
 
   const computed = useMemo(
-    () => computeHierarchyLayout(filteredSessions, snapshot.config.revision, selectedId, theme),
-    [filteredSessions, snapshot.config.revision, selectedId, theme],
+    () =>
+      computeHierarchyLayout(
+        filteredSessions,
+        driftBySessionId,
+        snapshot.config.revision,
+        selectedId,
+        theme,
+      ),
+    [filteredSessions, driftBySessionId, snapshot.config.revision, selectedId, theme],
   );
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<SessionNodeData>>(computed.nodes);
@@ -493,7 +509,7 @@ export function SessionsLens({
               onClick={() => void handleToggleAutoBackfill()}
               className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-medium transition"
               style={
-                (snapshot.config.autoBackfill ?? true)
+                (snapshot.config.autoBackfill ?? false)
                   ? {
                       background: 'var(--ok-soft)',
                       borderColor: 'var(--ok-border)',
@@ -507,7 +523,7 @@ export function SessionsLens({
               }
             >
               <Zap className="w-3.5 h-3.5" />
-              Auto-Backfill: {(snapshot.config.autoBackfill ?? true) ? 'ON' : 'OFF'}
+              Auto-Backfill: {(snapshot.config.autoBackfill ?? false) ? 'ON' : 'OFF'}
             </button>
           </Tooltip>
 
@@ -590,7 +606,7 @@ export function SessionsLens({
             proOptions={{ hideAttribution: true }}
           >
             <Background color="var(--dot-grid)" gap={22} />
-            <Controls />
+            <Controls className="cd-flow-controls" />
           </ReactFlow>
         </div>
 
@@ -704,6 +720,7 @@ export function SessionsLens({
                     className="cd-input w-full rounded-lg px-2 py-1.5 text-xs"
                   >
                     <option value="active">active</option>
+                    <option value="idle">idle</option>
                     <option value="paused">paused</option>
                     <option value="completed">completed</option>
                     <option value="archived">archived</option>
@@ -863,7 +880,7 @@ export function SessionsLens({
                   <Radar className="w-4 h-4 text-[var(--accent-ink)]" /> Discovered Local Sessions
                 </h3>
                 <p className="text-[11px] text-[var(--muted)]">
-                  Scanned live from Antigravity, Claude Code, and Codex transcripts on this Mac.
+                  Scanned live from Antigravity, Claude Code, and Codex transcripts on this machine.
                 </p>
               </div>
               <button onClick={() => setShowDiscover(false)} className="cd-btn-ghost p-1 rounded">
@@ -951,7 +968,7 @@ export function SessionsLens({
                   className="cd-input w-full rounded-lg px-3 py-2 text-xs"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-[var(--ink-2)] mb-1">Harness</label>
                   <select
@@ -1020,3 +1037,5 @@ export function SessionsLens({
     </div>
   );
 }
+
+export default SessionsLens;
