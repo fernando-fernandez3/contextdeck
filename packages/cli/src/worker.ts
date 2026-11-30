@@ -1,7 +1,6 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import {
   ConflictError,
   ContextDeckStore,
@@ -9,7 +8,9 @@ import {
   NotFoundError,
   SecurityError,
   assertWorkerConfigTrusted,
+  executeSupervisedCommand,
   loadWorkerConfig,
+  resolveAbsoluteExecutable,
   type ClaimedRefreshJob,
   type PublicRefreshJob,
   type RefreshJob,
@@ -60,204 +61,20 @@ function isJobClaimableNow(job: Pick<PublicRefreshJob, 'status' | 'leaseExpiresA
   return false;
 }
 
-function killProcessTree(pid: number | undefined, signal: 'SIGTERM' | 'SIGKILL', child: ReturnType<typeof spawn>): void {
-  if (process.platform === 'win32') {
-    if (pid) {
-      try {
-        const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
-          stdio: 'ignore',
-          shell: false,
-        });
-        killer.on('error', () => {});
-        killer.unref();
-      } catch {
-        // ignore
-      }
-    }
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      // ignore
-    }
-    return;
-  }
-
-  if (pid) {
-    try {
-      process.kill(-pid, signal);
-      return;
-    } catch {
-      // Fall back to direct child kill if process group no longer exists
-    }
-  }
-  try {
-    child.kill(signal);
-  } catch {
-    // ignore
-  }
-}
-
 function executeHandlerSpawn(params: {
   argv: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
   timeoutSec: number;
   signal?: AbortSignal;
-}): Promise<{
-  code: number | null;
-  signal: NodeJS.Signals | null;
-  timedOut: boolean;
-  aborted: boolean;
-  stdout: string;
-  stderr: string;
-}> {
-  return new Promise((resolve, reject) => {
-    const [cmd, ...args] = params.argv;
-    const isPosix = process.platform !== 'win32';
-    // D18 + H6: Always spawn with shell: false; on POSIX use detached: true so the
-    // handler owns its own process group and timeout/abort kills all descendants via -pid.
-    const child = spawn(cmd, args, {
-      cwd: params.cwd,
-      env: params.env,
-      shell: false,
-      detached: isPosix,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    const MAX_CAPTURE = 16 * 1024;
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let aborted = false;
-    let terminating = false;
-    // R2-1: On POSIX, once timeout/abort fires, keep the SIGTERM -> SIGKILL process-group
-    // escalation running to completion even if the direct child closes early (e.g., grandchild
-    // ignoring SIGTERM with stdio: 'ignore'), and resolve only after escalation finishes.
-    let escalationDone = !isPosix;
-    let childClosed = false;
-    let closeCode: number | null = null;
-    let closeSignal: NodeJS.Signals | null = null;
-    let settled = false;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    let pipeCloseTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const cleanupTimers = () => {
-      clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
-      if (pipeCloseTimer) clearTimeout(pipeCloseTimer);
-      if (params.signal) {
-        params.signal.removeEventListener('abort', onAbort);
-      }
-    };
-
-    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (settled) return;
-      settled = true;
-      cleanupTimers();
-      resolve({ code, signal, timedOut, aborted, stdout, stderr });
-    };
-
-    const forceClosePipes = (code: number | null, signal: NodeJS.Signals | null) => {
-      try {
-        child.stdout?.destroy();
-      } catch {
-        // ignore
-      }
-      try {
-        child.stderr?.destroy();
-      } catch {
-        // ignore
-      }
-      finish(code, signal);
-    };
-
-    const schedulePipeDeadline = (ms: number, code: number | null, signal: NodeJS.Signals | null) => {
-      if (pipeCloseTimer) return;
-      pipeCloseTimer = setTimeout(() => {
-        forceClosePipes(code, signal);
-      }, ms);
-      pipeCloseTimer.unref();
-    };
-
-    const terminateTree = (reason: 'timeout' | 'abort') => {
-      if (reason === 'timeout') timedOut = true;
-      if (reason === 'abort') aborted = true;
-      if (terminating) return;
-      terminating = true;
-
-      killProcessTree(child.pid, 'SIGTERM', child);
-      if (!isPosix) {
-        // Windows: killProcessTree already issued taskkill /T /F
-        escalationDone = true;
-        schedulePipeDeadline(1_000, null, 'SIGKILL');
-        return;
-      }
-
-      escalationDone = false;
-      killTimer = setTimeout(() => {
-        killProcessTree(child.pid, 'SIGKILL', child);
-        escalationDone = true;
-        if (childClosed) {
-          finish(closeCode, closeSignal);
-        } else {
-          // H6: Bound waiting for pipe closure even if a detached descendant held an fd open
-          schedulePipeDeadline(1_000, null, 'SIGKILL');
-        }
-      }, 1_000);
-    };
-
-    const onAbort = () => {
-      terminateTree('abort');
-    };
-
-    if (params.signal) {
-      if (params.signal.aborted) {
-        onAbort();
-      } else {
-        params.signal.addEventListener('abort', onAbort, { once: true });
-      }
-    }
-
-    child.stdout?.on('data', (chunk) => {
-      if (terminating) return;
-      if (stdout.length < MAX_CAPTURE) {
-        stdout += String(chunk).slice(0, MAX_CAPTURE - stdout.length);
-      }
-    });
-    child.stderr?.on('data', (chunk) => {
-      if (terminating) return;
-      if (stderr.length < MAX_CAPTURE) {
-        stderr += String(chunk).slice(0, MAX_CAPTURE - stderr.length);
-      }
-    });
-
-    const timeoutTimer = setTimeout(() => {
-      terminateTree('timeout');
-    }, params.timeoutSec * 1000);
-    timeoutTimer.unref();
-
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      cleanupTimers();
-      reject(err);
-    });
-
-    child.on('exit', (code, signal) => {
-      if (terminating && escalationDone) {
-        // Ensure pipes close promptly if direct child exited after SIGKILL
-        schedulePipeDeadline(1_000, code, signal);
-      }
-    });
-
-    child.on('close', (code, signal) => {
-      childClosed = true;
-      closeCode = code;
-      closeSignal = signal;
-      if (!terminating || escalationDone) {
-        finish(code, signal);
-      }
-    });
+}) {
+  return executeSupervisedCommand({
+    argv: params.argv,
+    cwd: params.cwd,
+    env: params.env,
+    timeoutMs: params.timeoutSec * 1000,
+    maxCaptureBytes: 16 * 1024,
+    signal: params.signal,
   });
 }
 
@@ -438,14 +255,49 @@ export async function runWorkerOnce(
       CONTEXTDECK_ARTIFACT_TYPE: claimed.artifactType,
       CONTEXTDECK_ARTIFACT_ID: claimed.artifactId,
       CONTEXTDECK_BASE_VERSION: String(claimed.baseVersion),
+      CONTEXTDECK_CLAIMED_VERSION: String(claimed.claimedBaseVersion ?? claimed.baseVersion),
+      ...(claimed.claimedContentHash ?? claimed.inputContentHash
+        ? { CONTEXTDECK_CLAIMED_CONTENT_HASH: (claimed.claimedContentHash ?? claimed.inputContentHash)! }
+        : {}),
       CONTEXTDECK_DECK_DIR: store.deckDir,
       CONTEXTDECK_PROJECT_ROOT: store.projectRoot ?? '',
     };
 
+    const rawPath = childEnv.PATH ?? '';
+    const sanitizedPath = rawPath
+      .split(path.delimiter)
+      .map((dir) => dir.trim())
+      .filter((dir) => dir.length > 0 && path.isAbsolute(dir))
+      .join(path.delimiter);
+    // Round 8 P2: Never pass `PATH=""` on POSIX (empty PATH searches `.` / cwd).
+    if (sanitizedPath) {
+      childEnv.PATH = sanitizedPath;
+    } else if (process.platform !== 'win32') {
+      childEnv.PATH = '/usr/bin:/bin';
+    } else {
+      delete childEnv.PATH;
+    }
+
+    const [rawCmd, ...handlerArgs] = chosen.handler.argv;
+    const resolvedCmd = rawCmd
+      ? resolveAbsoluteExecutable(rawCmd, { env: childEnv })
+      : null;
+    if (!resolvedCmd) {
+      const msg = `Handler "${chosen.handlerKey}" executable "${rawCmd ?? ''}" could not be resolved to an absolute regular executable (relative PATH entries are ignored).`;
+      await safeFailJob(msg);
+      return {
+        processed: true,
+        boardSlug: chosen.slug,
+        jobId: claimed.id,
+        status: 'failed',
+        message: msg,
+      };
+    }
+
     let execRes: Awaited<ReturnType<typeof executeHandlerSpawn>>;
     try {
       execRes = await executeHandlerSpawn({
-        argv: chosen.handler.argv,
+        argv: [resolvedCmd, ...handlerArgs],
         cwd: chosen.handler.cwd ?? store.projectRoot ?? process.cwd(),
         env: childEnv,
         timeoutSec: chosen.handler.timeoutSec,

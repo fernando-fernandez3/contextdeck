@@ -640,6 +640,7 @@ export async function runHookCli(
     if (eventAction === 'end') {
       await store.markHookSessionIdle({
         externalRef,
+        harness: rawHarness,
         maxWaitMs: remainingForLock,
         onCorruptSession,
       });

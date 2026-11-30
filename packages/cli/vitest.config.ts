@@ -5,6 +5,7 @@ import { defineConfig } from 'vitest/config';
 // so give spawn-based tests a realistic budget instead of per-test overrides.
 export default defineConfig({
   test: {
+    maxWorkers: 2,
     include: ['test/**/*.test.ts'],
     testTimeout: 30_000,
     hookTimeout: 30_000,

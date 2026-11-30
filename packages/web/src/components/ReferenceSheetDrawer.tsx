@@ -36,7 +36,7 @@ export function ReferenceSheetDrawer({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         // Only close if Annotator overlay isn't currently mounted above us
-        if (document.querySelector('[data-cd-annotator="true"]')) return;
+        if (document.querySelector('[data-cd-annotator="true"], [data-cd-palette="true"]')) return;
         onClose();
       }
     };

@@ -133,7 +133,10 @@ export const api = {
       method: 'POST',
     }),
 
-  getBoard: (slug: string) => req<BoardSnapshot>(`/api/boards/${encodeURIComponent(slug)}`),
+  getBoard: (slug: string, options?: { allEvents?: boolean }) =>
+    req<BoardSnapshot>(
+      `/api/boards/${encodeURIComponent(slug)}${options?.allEvents ? '?events=all' : ''}`,
+    ),
 
   getCatchUp: (slug: string) =>
     req<CatchUpReport>(`/api/boards/${encodeURIComponent(slug)}/catchup`),
@@ -244,7 +247,10 @@ export const api = {
       { method: 'DELETE' },
     ),
 
-  upsertDiagram: (slug: string, input: Partial<Diagram> & { title: string; content: string }) => {
+  upsertDiagram: (
+    slug: string,
+    input: Partial<Diagram> & { title: string; content: string; expectedVersion?: number },
+  ) => {
     const { id, ...rest } = input;
     return req<Diagram>(
       id
@@ -384,15 +390,33 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
-  dispatchAnnotation: (slug: string, id: string, runnerHarness?: string) =>
-    req<{ dispatched: boolean; id: string }>(
-      `/api/boards/${encodeURIComponent(slug)}/annotations/${encodeURIComponent(id)}/dispatch`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ runnerHarness }),
-      },
-    ),
+  dispatchAnnotation: (
+    slug: string,
+    id: string,
+    runnerHarness?: string,
+    options?: { attemptKey?: string; force?: boolean },
+  ) => {
+    const storageKey = `cdeck-dispatch:${slug}:${id}`;
+    const attemptKey = options?.attemptKey ?? sessionStorage.getItem(storageKey) ?? crypto.randomUUID();
+    sessionStorage.setItem(storageKey, attemptKey);
+    return req<{
+      dispatched: boolean;
+      alreadyRunning?: boolean;
+      alreadyCompleted?: boolean;
+      id: string;
+    }>(`/api/boards/${encodeURIComponent(slug)}/annotations/${encodeURIComponent(id)}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(runnerHarness ? { runnerHarness } : {}),
+        attemptKey,
+        ...(options?.force !== undefined ? { force: options.force } : {}),
+      }),
+    }).then((result) => {
+      sessionStorage.removeItem(storageKey);
+      return result;
+    });
+  },
 
   deleteAnnotation: (slug: string, id: string) =>
     req<{ deleted: boolean }>(

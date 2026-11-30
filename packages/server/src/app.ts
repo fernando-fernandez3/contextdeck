@@ -34,6 +34,7 @@ import {
   RestAddMediaInputSchema,
   RestConfirmArtifactInputSchema,
   RestUpdateDiagramInputSchema,
+  SecurityError,
   SubmitQuizAttemptInputSchema,
   SyncSessionInputSchema,
   UpdateAnnotationPatchSchema,
@@ -47,11 +48,15 @@ import {
   UpsertDiagramInputSchema,
   UpsertTaskInputSchema,
   ValidationError,
+  assertExactContainedPath,
+  checkEventRevisionCoverage,
   generateContextPack,
   parseContextUpdatePayload,
   redactJobLease,
   redactJobsLeases,
   resolveDefaultReaderLabel,
+  resolveTrustedProjectRoot,
+  resolveTrustedRunnerConfig,
   seedDemoBoard,
   validateBoardSlug,
   validateEntityId,
@@ -158,7 +163,7 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 const DiscoverLinkInputSchema = z
   .object({
-    externalRefs: z.array(z.string().min(1).max(256)).max(100).optional(),
+    externalRefs: z.array(z.string().min(1).max(256)).min(1).max(100),
     parentSessionId: EntityIdSchema.nullable().optional(),
     branchReason: z.string().max(300).optional(),
   })
@@ -174,8 +179,16 @@ const RunBackfillInputSchema = z
 const DispatchAnnotationInputSchema = z
   .object({
     runnerHarness: z.string().min(1).max(100).optional(),
+    attemptKey: z.string().min(1).max(128).optional(),
+    force: z.boolean().optional(),
   })
   .strict();
+
+function isJsonMediaType(rawContentType: string | undefined): boolean {
+  if (!rawContentType) return false;
+  const essence = rawContentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  return essence === 'application/json' || (essence.startsWith('application/') && essence.endsWith('+json'));
+}
 
 async function readByteCountedRawBody(
   rawBody: ReadableStream<Uint8Array>,
@@ -200,8 +213,8 @@ async function readByteCountedRawBody(
 }
 
 async function readByteCountedJson(c: Context, maxBytes = JSON_BODY_LIMIT_BYTES): Promise<unknown> {
-  const ct = (c.req.header('content-type') ?? '').toLowerCase();
-  if (!ct.includes('application/json')) {
+  const ct = c.req.header('content-type');
+  if (!isJsonMediaType(ct)) {
     throw new ContextDeckError(
       'Unsupported Content-Type: expected application/json.',
       'UNSUPPORTED_MEDIA_TYPE',
@@ -232,8 +245,8 @@ async function readOptionalJson(
   c: Context,
   maxBytes = JSON_BODY_LIMIT_BYTES,
 ): Promise<Record<string, unknown>> {
-  const ct = (c.req.header('content-type') ?? '').toLowerCase().trim();
-  if (ct && !ct.includes('application/json')) {
+  const ct = (c.req.header('content-type') ?? '').trim();
+  if (ct && !isJsonMediaType(ct)) {
     throw new ContextDeckError(
       'Unsupported Content-Type: expected application/json.',
       'UNSUPPORTED_MEDIA_TYPE',
@@ -251,7 +264,7 @@ async function readOptionalJson(
     return {};
   }
 
-  if (!ct.includes('application/json')) {
+  if (!isJsonMediaType(ct)) {
     throw new ContextDeckError(
       'Unsupported Content-Type: expected application/json.',
       'UNSUPPORTED_MEDIA_TYPE',
@@ -260,10 +273,6 @@ async function readOptionalJson(
   }
 
   const text = combined.toString('utf8');
-  if (!text.trim()) {
-    return {};
-  }
-
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -310,9 +319,15 @@ export function createApp(options: AppOptions): {
   } = options;
   const maxMediaBytes = options.maxMediaBytes ?? store.maxMediaBytes;
 
+  // Round 3 P1: Bind server's isolated env/homeDir onto the store BEFORE any runtime lookup
+  // so token provenance, local dispatch records, backfill cursors, and mirrors use the same profile.
+  if (env !== undefined || homeDir !== undefined) {
+    store.setRuntimeContext({ env, homeDir });
+  }
+
   // Validate Host/Origin policy immediately (fails fast if non-loopback without --allow-remote)
   const hostPolicy = buildHostPolicy({ host, port, allowRemote, allowedHosts });
-  const token = ensureWorkspaceTokenSync(store.runtimeDir);
+  const token = ensureWorkspaceTokenSync(store.runtimeDir, { env, homeDir });
   const cookieName = `cdeck_sess_${port ?? 4310}`;
 
   const bootstrapCodes = new Map<string, { expiresAt: number }>();
@@ -344,11 +359,267 @@ export function createApp(options: AppOptions): {
     }
   };
 
-  const watcher = store.isInitialized()
-    ? store.watch((slug) => {
-        broadcast('board.changed', slug);
-      })
-    : null;
+  // P1 #13 & P2 #17: Reconcile abandoned running backfill jobs and annotation dispatches from dead processes on startup.
+  const startupReconcile = store.isInitialized()
+    ? Promise.allSettled([
+        store.reconcileStaleBackfillJobs(),
+        store.reconcileStaleAnnotationDispatches(),
+      ])
+    : Promise.resolve([]);
+
+  // P2 #15 / P2 #8: Persist last processed auto-backfill revision per board in user-private storage
+  // so offline CLI/MCP supersessions made while the server was down are detected and scheduled on startup.
+  const scheduledBackfillRevisions = store.readBackfillCursorsSync();
+  const inFlightBackfillRevisions = new Map<string, number>();
+
+  const setScheduledBackfillRevision = (boardSlug: string, revision: number) => {
+    scheduledBackfillRevisions.set(boardSlug, revision);
+    trackBackground(store.writeBackfillCursor(boardSlug, revision).catch(() => {}));
+  };
+
+  let watcher: ReturnType<ContextDeckStore['watch']> | null = null;
+  let initPollTimer: ReturnType<typeof setInterval> | null = null;
+  let closed = false;
+  const shutdownController = new AbortController();
+  const pendingBackgroundTasks = new Set<Promise<unknown>>();
+  const activeDispatches = new Map<string, { controller: AbortController; promise: Promise<void> }>();
+  const activeBoardSyncs = new Map<string, Promise<void>>();
+  const queuedBoardSyncs = new Set<string>();
+
+  const trackBackground = (promise: Promise<unknown>) => {
+    pendingBackgroundTasks.add(promise);
+    const settled = () => { pendingBackgroundTasks.delete(promise); };
+    // finally() would create a second rejected promise even when the HTTP caller handles
+    // the original rejection (for example a missing session's expected 404).
+    void promise.then(settled, settled);
+  };
+
+  const launchTrackedDispatch = (params: {
+    boardSlug: string;
+    annotationId: string;
+    dispatchId: string;
+    preferredHarness?: string;
+  }) => {
+    const controller = new AbortController();
+    const onShutdown = () => controller.abort();
+    if (shutdownController.signal.aborted) {
+      controller.abort();
+    } else {
+      shutdownController.signal.addEventListener('abort', onShutdown, { once: true });
+    }
+    const promise = dispatchAnnotationToLocalRunner({
+      store,
+      boardSlug: params.boardSlug,
+      annotationId: params.annotationId,
+      dispatchId: params.dispatchId,
+      preferredHarness: params.preferredHarness,
+      signal: controller.signal,
+      broadcast,
+      env,
+      homeDir,
+    })
+      .catch(() => {})
+      .finally(() => {
+        shutdownController.signal.removeEventListener('abort', onShutdown);
+        activeDispatches.delete(params.dispatchId);
+      });
+    activeDispatches.set(params.dispatchId, { controller, promise });
+    return promise;
+  };
+
+  const scheduleTrustedAutoBackfill = (boardSlug: string, revision: number, reason: string) => {
+    if (closed) return;
+    const prev = scheduledBackfillRevisions.get(boardSlug) ?? 0;
+    const inFlight = inFlightBackfillRevisions.get(boardSlug) ?? 0;
+    if (revision <= prev || revision <= inFlight) return;
+    inFlightBackfillRevisions.set(boardSlug, revision);
+    const task = (async () => {
+      try {
+        // Round 7 P2: Never advance `scheduledBackfillRevisions` until board config is read
+        // cleanly so a transient config-read error never permanently skips a supersession.
+        const cfg = await store.readBoardConfig(boardSlug);
+        if (!cfg.autoBackfill) {
+          const cur = scheduledBackfillRevisions.get(boardSlug) ?? 0;
+          if (revision > cur) setScheduledBackfillRevision(boardSlug, revision);
+          return;
+        }
+        const trust = await resolveTrustedRunnerConfig({ env, homeDir });
+        if (!trust.trusted || !trust.enabled) {
+          const cur = scheduledBackfillRevisions.get(boardSlug) ?? 0;
+          if (revision > cur) setScheduledBackfillRevision(boardSlug, revision);
+          return;
+        }
+        // Round 8 P2: Advance cursor ONLY after `runSeamlessBackfill` successfully queues/completes
+        // so a pre-queue I/O error never strands the cursor past an unqueued supersession.
+        await runSeamlessBackfill({
+          store,
+          boardSlug,
+          triggerReason: reason,
+          broadcast,
+          pushToCliSessions: false,
+          signal: shutdownController.signal,
+          onTrackTask: trackBackground,
+          env,
+          homeDir,
+        });
+        const cur = scheduledBackfillRevisions.get(boardSlug) ?? 0;
+        if (revision > cur) setScheduledBackfillRevision(boardSlug, revision);
+      } finally {
+        if (inFlightBackfillRevisions.get(boardSlug) === revision) {
+          inFlightBackfillRevisions.delete(boardSlug);
+        }
+      }
+    })().catch(() => {});
+    trackBackground(task);
+  };
+
+  const runBoardYamlSyncOnce = async (slug: string, onlyIfChanged = false) => {
+    if (closed) return;
+    const cfg = await store.readBoardConfig(slug).catch(() => null);
+    if (closed) return;
+    const hasPrev = scheduledBackfillRevisions.has(slug);
+    const prev = scheduledBackfillRevisions.get(slug) ?? 0;
+    if (onlyIfChanged && cfg) {
+      if (hasPrev && cfg.revision === prev) {
+        return;
+      }
+      // On first-ever server boot for a board without autoBackfill, seed its cursor lazily
+      // without eagerly rewriting LIVE_CONTEXT.md before any change or explicit backfill trigger.
+      if (!hasPrev && !cfg.autoBackfill) {
+        setScheduledBackfillRevision(slug, cfg.revision);
+        return;
+      }
+    }
+    await store.writeLiveContextMirror(slug, { env, homeDir }).catch(() => {});
+    if (closed) return;
+    if (!cfg?.autoBackfill) {
+      if (cfg) {
+        if (cfg.revision !== prev) {
+          setScheduledBackfillRevision(slug, cfg.revision);
+        }
+      }
+      return;
+    }
+    // Round 8 P2: If git checkout rolled the board back to a lower revision (e.g. r20 -> r10),
+    // reset the cursor to the rolled-back revision so future r11+ supersessions are not skipped.
+    if (cfg.revision < prev) {
+      setScheduledBackfillRevision(slug, cfg.revision);
+      return;
+    }
+    if (cfg.revision === prev) return;
+    let recentEvents: Awaited<ReturnType<typeof store.readEventsSince>>;
+    try {
+      // Round 8 P2: Require `events.jsonl` to exist at open time (no lstat->open TOCTOU).
+      recentEvents = await store.readEventsSince(slug, prev, cfg.revision, { requireFile: true });
+      if (!checkEventRevisionCoverage(recentEvents, prev, cfg.revision).complete) return;
+    } catch {
+      // Never advance cursor past revisions whose events could not be read.
+      return;
+    }
+    const latestPrev = scheduledBackfillRevisions.get(slug) ?? 0;
+    if (cfg.revision <= latestPrev) return;
+    // Strictly match structured `decision.superseded` events AFTER `latestPrev` so overlapping
+    // scans/commits can never schedule the same supersession twice.
+    const supEvent = [...recentEvents]
+      .reverse()
+      .find((ev) => ev.kind === 'decision.superseded' && ev.revision > latestPrev);
+    if (supEvent) {
+      scheduleTrustedAutoBackfill(slug, cfg.revision, supEvent.summary);
+    } else {
+      // Advance cursor monotonically past checked non-supersession revisions.
+      setScheduledBackfillRevision(slug, Math.max(latestPrev, cfg.revision));
+    }
+  };
+
+  // Serialize watcher/commit-gap scans per board slug (coalescing overlapping triggers) so at most
+  // one scan inspects events for a given board at a time.
+  const processBoardYamlSync = (slug: string, onlyIfChanged = false): Promise<void> => {
+    if (closed) return Promise.resolve();
+    const existing = activeBoardSyncs.get(slug);
+    if (existing) {
+      queuedBoardSyncs.add(slug);
+      return existing;
+    }
+    const runLoop = (async () => {
+      try {
+        let first = true;
+        while (!closed) {
+          queuedBoardSyncs.delete(slug);
+          await runBoardYamlSyncOnce(slug, first ? onlyIfChanged : false);
+          first = false;
+          if (!queuedBoardSyncs.has(slug)) break;
+        }
+      } finally {
+        activeBoardSyncs.delete(slug);
+      }
+    })();
+    activeBoardSyncs.set(slug, runLoop);
+    return runLoop;
+  };
+
+  const runCatchUpScan = (onlyIfChanged: boolean) => {
+    trackBackground(
+      (async () => {
+        const initialRevs = store.readInitialBoardRevisionsSync();
+        for (const [slug, rev] of initialRevs.entries()) {
+          if (closed) break;
+          const prev = scheduledBackfillRevisions.get(slug);
+          if (!onlyIfChanged || prev === undefined || prev !== rev) {
+            await processBoardYamlSync(slug, onlyIfChanged).catch(() => {});
+          }
+        }
+      })().catch(() => {}),
+    );
+  };
+
+  const ensureWatcherStarted = () => {
+    if (closed || watcher || !store.isInitialized()) return;
+    if (initPollTimer) {
+      clearInterval(initPollTimer);
+      initPollTimer = null;
+    }
+    watcher = store.watch((slug, changedPath) => {
+      broadcast('board.changed', slug);
+      // P1 #15 / Round 2 P2 #5 / Round 8 P2: Trigger mirror refresh & trusted auto-backfill on
+      // committed board.yaml (and restored events.jsonl) changes.
+      const changedName = path.basename(changedPath);
+      if (slug && (changedName === 'board.yaml' || changedName === 'events.jsonl')) {
+        trackBackground(processBoardYamlSync(slug).catch(() => {}));
+      }
+    });
+    // P2 #8: Immediately scan boards whose revision advanced past their persisted cursor while
+    // the server was stopped, and scan again once Chokidar becomes ready.
+    runCatchUpScan(true);
+    watcher.once('ready', () => runCatchUpScan(true));
+  };
+
+  const unsubscribeCommit = store.onCommit((info) => {
+    ensureWatcherStarted();
+    // Round 3 P2: Strictly check event kind `decision.superseded` (never regex on human-readable title/summary).
+    const supEvent = info.events.find((ev) => ev.kind === 'decision.superseded');
+    if (supEvent) {
+      scheduleTrustedAutoBackfill(info.boardSlug, info.revision, supEvent.summary);
+    } else {
+      const prev = scheduledBackfillRevisions.get(info.boardSlug);
+      // Round 5 P2: Only advance cursor directly when contiguous (`prev + 1`). If there is a revision gap
+      // (an external CLI commit landed before this local edit), trigger watcher sync to inspect the gap!
+      if (prev !== undefined && info.revision === prev + 1) {
+        setScheduledBackfillRevision(info.boardSlug, info.revision);
+      } else {
+        trackBackground(processBoardYamlSync(info.boardSlug).catch(() => {}));
+      }
+    }
+  });
+
+  ensureWatcherStarted();
+  if (!watcher) {
+    // Round 2 P2 #5 / Round 3 P2 / Round 4 P2: If server started before `.contextdeck/boards` existed,
+    // attach watcher as soon as the workspace is initialized and catch up on any external supersessions.
+    initPollTimer = setInterval(() => {
+      ensureWatcherStarted();
+    }, 1_000);
+    initPollTimer.unref();
+  }
 
   app.onError((err, c) => {
     if (err instanceof HTTPException) {
@@ -553,23 +824,34 @@ export function createApp(options: AppOptions): {
     });
   });
 
-  // Auto-detect installed local agent CLIs (agy, claude, codex)
+  // Report configured & trusted user-local agent CLIs (fails closed without trusted ~/.contextdeck/runners.yaml)
   app.get('/api/runners', async (c) => {
     const slug = c.req.query('board');
-    const available = detectLocalRunners();
-    let autoDetected: string | null = available[0]?.harness ?? null;
-    let reason = available[0] ? `Default available CLI (${available[0].label})` : 'No local CLI detected';
-    if (store.isInitialized()) {
+    const detected = await detectLocalRunners({ env, homeDir });
+    let autoDetected: string | null = detected.available[0]?.harness ?? null;
+    let reason = detected.reason;
+    if (detected.trusted && detected.enabled && store.isInitialized()) {
       try {
         const snapshot = await store.getSnapshot(slug || undefined);
-        const resolved = resolveAutoRunner(snapshot, 'auto');
+        const resolved = await resolveAutoRunner(snapshot, {
+          preferredHarness: 'auto',
+          mode: 'question',
+          env,
+          homeDir,
+        });
         autoDetected = resolved.runner?.harness ?? null;
         reason = resolved.reason;
       } catch {
         // ignore if workspace not initialized
       }
     }
-    return c.json({ available, autoDetected, reason });
+    return c.json({
+      trusted: detected.trusted,
+      enabled: detected.enabled,
+      available: detected.available,
+      autoDetected,
+      reason,
+    });
   });
 
   // Live SSE stream for real-time UI updates
@@ -592,17 +874,25 @@ export function createApp(options: AppOptions): {
       }, 20000);
 
       await new Promise<void>((resolve) => {
-        stream.onAbort(() => {
+        const cleanup = () => {
           clearInterval(keepAlive);
           listeners.delete(listener);
+          shutdownController.signal.removeEventListener('abort', cleanup);
           resolve();
-        });
+        };
+        if (shutdownController.signal.aborted) {
+          cleanup();
+          return;
+        }
+        shutdownController.signal.addEventListener('abort', cleanup, { once: true });
+        stream.onAbort(cleanup);
       });
     });
   });
 
   // Boards — GET is strictly read-only (no ensureDefaultBoard side effects!)
   app.get('/api/boards', async (c) => {
+    ensureWatcherStarted();
     const boards = await store.listBoards();
     const defaultBoard = boards.length > 0 ? await store.getDefaultBoardSlug() : null;
     return c.json({ defaultBoard, boards });
@@ -611,12 +901,14 @@ export function createApp(options: AppOptions): {
   app.post('/api/boards', async (c) => {
     const body = parseBodyStrict(CreateBoardInputSchema, await readByteCountedJson(c));
     const board = await store.createBoard(body, { type: 'human', label: 'web-ui' });
+    ensureWatcherStarted();
     broadcast('board.created', board.slug);
     return c.json(board, 201);
   });
 
   app.post('/api/boards/demo', async (c) => {
     const slug = await seedDemoBoard(store);
+    ensureWatcherStarted();
     broadcast('board.created', slug);
     const snapshot = await store.getSnapshot(slug);
     return c.json(snapshot, 201);
@@ -642,7 +934,7 @@ export function createApp(options: AppOptions): {
       await readByteCountedJson(c),
     );
     const updated = await store.updateBoard(slug, patch, actor ?? { type: 'human', label: 'web-ui' });
-    await store.writeLiveContextMirror(slug).catch(() => {});
+    await store.writeLiveContextMirror(slug, { env, homeDir }).catch(() => {});
     broadcast('board.changed', slug);
     return c.json(updated);
   });
@@ -654,7 +946,7 @@ export function createApp(options: AppOptions): {
       await readByteCountedJson(c),
     );
     const updated = await store.updateBoard(slug, patch, actor ?? { type: 'human', label: 'web-ui' });
-    await store.writeLiveContextMirror(slug).catch(() => {});
+    await store.writeLiveContextMirror(slug, { env, homeDir }).catch(() => {});
     broadcast('board.changed', slug);
     return c.json(updated);
   });
@@ -667,18 +959,49 @@ export function createApp(options: AppOptions): {
       body.sections,
       body.actor ?? { type: 'human', label: 'web-ui' },
     );
-    await store.writeLiveContextMirror(slug).catch(() => {});
+    await store.writeLiveContextMirror(slug, { env, homeDir }).catch(() => {});
     broadcast('board.changed', slug);
     return c.json({ sections });
   });
 
-  // Real local session discovery (Antigravity, Claude Code, Codex)
+  // Real local session discovery scoped to the board's verified project root (P1 #4, P2 #19)
   app.get('/api/sessions/discover', async (c) => {
     const rawSlug = c.req.query('board');
     const slug = rawSlug ? validateBoardSlug(rawSlug) : undefined;
     const includeInternal = c.req.query('includeInternal') === 'true';
-    const existingSessions = slug ? await store.listSessions(slug).catch(() => []) : [];
-    const discovered = await discoverAllLocalSessions({ includeInternal, existingSessions });
+
+    let targetSlug = slug;
+    if (!targetSlug && store.isInitialized()) {
+      targetSlug = (await store.getDefaultBoardSlug().catch(() => undefined)) ?? undefined;
+    }
+
+    let verifiedProjectRoot: string | undefined;
+    let existingSessions: Awaited<ReturnType<typeof store.listSessions>> = [];
+    if (targetSlug) {
+      const cfg = await store.readBoardConfig(targetSlug);
+      const trusted = await resolveTrustedProjectRoot({
+        deckDir: store.deckDir,
+        workspaceProjectRoot: store.projectRoot,
+        boardSlug: targetSlug,
+        boardProjectPath: cfg.projectPath,
+        env,
+        homeDir,
+      });
+      verifiedProjectRoot = trusted.projectRoot;
+      existingSessions = await store.listSessions(targetSlug).catch(() => []);
+    } else if (store.projectRoot) {
+      verifiedProjectRoot = store.projectRoot;
+    } else {
+      return c.json({ discovered: [] });
+    }
+
+    const discovered = await discoverAllLocalSessions({
+      includeInternal,
+      existingSessions,
+      projectRoot: verifiedProjectRoot,
+      env,
+      homeDir,
+    });
     return c.json({ discovered });
   });
 
@@ -691,22 +1014,31 @@ export function createApp(options: AppOptions): {
       externalRefs: body.externalRefs,
       parentSessionId: body.parentSessionId,
       branchReason: body.branchReason,
+      env,
+      homeDir,
     });
-    await store.writeLiveContextMirror(slug).catch(() => {});
     broadcast('board.changed', slug);
     return c.json(res);
   });
 
   app.post('/api/boards/:slug/sessions/:id/cli-sync', async (c) => {
+    if (closed) {
+      return c.json({ error: 'Server is shutting down.' }, 503);
+    }
     const slug = validateBoardSlug(c.req.param('slug'));
     const id = validateEntityId(c.req.param('id'), 'sessionId');
-    const job = await syncSingleSessionViaCli({
+    const syncPromise = syncSingleSessionViaCli({
       store,
       boardSlug: slug,
       sessionId: id,
       triggerReason: 'Direct CLI session sync',
+      signal: shutdownController.signal,
       broadcast,
+      env,
+      homeDir,
     });
+    trackBackground(syncPromise);
+    const job = await syncPromise;
     return c.json({ job });
   });
 
@@ -720,6 +1052,10 @@ export function createApp(options: AppOptions): {
       triggerReason: body.reason ?? 'Manual backfill trigger',
       broadcast,
       pushToCliSessions: body.pushToCliSessions ?? false,
+      signal: shutdownController.signal,
+      onTrackTask: trackBackground,
+      env,
+      homeDir,
     });
     return c.json(res);
   });
@@ -727,21 +1063,69 @@ export function createApp(options: AppOptions): {
   app.post('/api/boards/:slug/hooks/install', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
     const snap = await store.getSnapshot(slug);
-    let candidateDir = store.projectRoot || store.rootDir;
-    if (snap.config.projectPath) {
-      try {
-        const projStat = fs.lstatSync(snap.config.projectPath);
-        const deckStat = fs.lstatSync(path.join(snap.config.projectPath, '.contextdeck'));
-        if (projStat.isDirectory() && !projStat.isSymbolicLink() && deckStat.isDirectory() && !deckStat.isSymbolicLink()) {
-          candidateDir = snap.config.projectPath;
-        }
-      } catch {
-        // Fall back to workspace root if external projectPath does not exist or has no real .contextdeck
-      }
+    // P1 #1 / P1 #2: Require an explicit workspace-scoped local binding before modifying host instruction files.
+    const trusted = await resolveTrustedProjectRoot({
+      deckDir: store.deckDir,
+      workspaceProjectRoot: store.projectRoot,
+      boardSlug: slug,
+      boardProjectPath: snap.config.projectPath,
+      requireBinding: true,
+      env,
+      homeDir,
+    });
+    await store.writeLiveContextMirror(slug, { env, homeDir, strictExternal: true });
+    const canonicalDeck = await fsp.realpath(store.deckDir);
+    const projDeckPath = path.join(trusted.projectRoot, '.contextdeck');
+    const projDeckLstat = await fsp.lstat(projDeckPath).catch(() => null);
+    const projDeckIsRealDir = Boolean(
+      projDeckLstat && projDeckLstat.isDirectory() && !projDeckLstat.isSymbolicLink(),
+    );
+    const candidateProjDeck = projDeckIsRealDir
+      ? await fsp.realpath(projDeckPath).catch(() => null)
+      : null;
+
+    // Round 3 P2 (R2 P2 #4) / Round 5 P2: Require the publisher to actually own and refresh the target
+    // mirror path inside trusted.projectRoot (reject symlinked .contextdeck dirs, unwritable dirs,
+    // unbound global-pointer layouts, and stale mirrors from another workspace).
+    const isInWorkspaceDeck = candidateProjDeck === canonicalDeck;
+    const isPublishedBoundExternal =
+      trusted.source === 'binding' && projDeckIsRealDir && candidateProjDeck !== canonicalDeck;
+    if (!isInWorkspaceDeck && !isPublishedBoundExternal) {
+      throw new ValidationError(
+        `Live context mirror is not published inside "${trusted.projectRoot}". Ensure "${projDeckPath}" is a regular (non-symlink) directory and bind the board locally if using an external/global deck.`,
+      );
     }
-    await store.writeLiveContextMirror(slug);
-    const res = await installAutoSyncHooks(candidateDir, slug);
-    return c.json({ projectPath: candidateDir, ...res });
+    const mirrorRelPath = isInWorkspaceDeck
+      ? `.contextdeck/boards/${slug}/LIVE_CONTEXT.md`
+      : `.contextdeck/${await store.getExternalMirrorFilename(slug)}`;
+    const expectedMirrorFull = await assertExactContainedPath(
+      trusted.projectRoot,
+      path.join(trusted.projectRoot, mirrorRelPath),
+      { label: mirrorRelPath },
+    );
+    const mirrorStat = await fsp.lstat(expectedMirrorFull).catch(() => null);
+    if (!mirrorStat || mirrorStat.isSymbolicLink() || !mirrorStat.isFile()) {
+      throw new ValidationError(
+        `Live context mirror "${mirrorRelPath}" was not published inside "${trusted.projectRoot}".`,
+      );
+    }
+    const mirrorText = await fsp.readFile(expectedMirrorFull, 'utf8').catch(() => '');
+    const expectedWorkspaceTag = await store.getWorkspaceFingerprint();
+    const revMatch = mirrorText.match(
+      /Board:\s*`([^`]+)`\s*\|\s*Workspace:\s*`([^`]+)`\s*\|\s*Revision:\s*\*\*r(\d+)\*\*\s*\|\s*Updated:\s*(\S+)/,
+    );
+    if (
+      !revMatch ||
+      revMatch[1] !== slug ||
+      revMatch[2] !== expectedWorkspaceTag ||
+      Number(revMatch[3]) < snap.config.revision
+    ) {
+      throw new ValidationError(
+        `Live context mirror "${mirrorRelPath}" inside "${trusted.projectRoot}" does not match this workspace's latest revision (expected "${slug}" / workspace "${expectedWorkspaceTag}" >= r${snap.config.revision}).`,
+      );
+    }
+    const res = await installAutoSyncHooks(trusted.projectRoot, slug, mirrorRelPath);
+    return c.json({ projectPath: trusted.projectRoot, ...res });
   });
 
   app.get('/api/boards/:slug/context-pack', async (c) => {
@@ -828,20 +1212,7 @@ export function createApp(options: AppOptions): {
       await readByteCountedJson(c),
     );
     const decision = await store.recordDecision(slug, input, actor ?? { type: 'human', label: 'web-ui' });
-    await store.writeLiveContextMirror(slug).catch(() => {});
     broadcast('board.changed', slug);
-
-    // Seamless auto-backfill whenever a decision supersedes an older one
-    const snap = await store.getSnapshot(slug);
-    if (snap.config.autoBackfill && decision.supersedes) {
-      void runSeamlessBackfill({
-        store,
-        boardSlug: slug,
-        triggerReason: `${decision.id} superseded ${decision.supersedes}`,
-        broadcast,
-        pushToCliSessions: false,
-      }).catch(() => {});
-    }
     return c.json(decision, 201);
   });
 
@@ -852,22 +1223,11 @@ export function createApp(options: AppOptions): {
       UpdateDecisionPatchSchema,
       await readByteCountedJson(c),
     );
+    // Round 2 P1 #8: Trusted auto-backfill on supersession is already scheduled by store.onCommit
+    // with the server's configured `env` and `homeDir`; do not spawn a duplicate unconfigured backfill here.
     const decision = await store.updateDecision(slug, id, patch, actor ?? { type: 'human', label: 'web-ui' });
-    await store.writeLiveContextMirror(slug).catch(() => {});
+    await store.writeLiveContextMirror(slug, { env, homeDir }).catch(() => {});
     broadcast('board.changed', slug);
-
-    if (patch.supersedes) {
-      const snap = await store.getSnapshot(slug);
-      if (snap.config.autoBackfill) {
-        void runSeamlessBackfill({
-          store,
-          boardSlug: slug,
-          triggerReason: `${decision.id} superseded ${patch.supersedes}`,
-          broadcast,
-          pushToCliSessions: false,
-        }).catch(() => {});
-      }
-    }
     return c.json(decision);
   });
 
@@ -1250,35 +1610,74 @@ export function createApp(options: AppOptions): {
     return c.json({ cursor, catchUp });
   });
 
-  // 2-Way Annotations (Notes, Inline Q&A, Agent Change Requests)
+  // 2-Way Annotations (Board Notes, Inline Q&A, Agent Change Requests)
   app.post('/api/boards/:slug/annotations', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
     const { actor, dispatch, ...input } = parseBodyStrict(
       CreateAnnotationInputSchema,
       await readByteCountedJson(c),
     );
-    const shouldDispatch =
+    const wantsDispatch =
       dispatch !== false && (input.kind === 'question' || input.kind === 'change_request');
+    const trustState = wantsDispatch ? await resolveTrustedRunnerConfig({ env, homeDir }) : null;
+    let bindingSkipReason: string | null = null;
+    if (wantsDispatch && trustState?.trusted && trustState?.enabled) {
+      try {
+        const cfg = await store.readBoardConfig(slug);
+        await resolveTrustedProjectRoot({
+          deckDir: store.deckDir,
+          workspaceProjectRoot: store.projectRoot,
+          boardSlug: slug,
+          boardProjectPath: cfg.projectPath,
+          requireBinding: true,
+          env,
+          homeDir,
+        });
+      } catch (err) {
+        bindingSkipReason = err instanceof Error ? err.message : String(err);
+      }
+    }
+    const canDispatch = Boolean(
+      !closed && wantsDispatch && trustState?.trusted && trustState?.enabled && !bindingSkipReason,
+    );
+
     const ann = await store.createAnnotation(
       slug,
       {
         ...input,
-        status: shouldDispatch ? 'running' : input.kind === 'note' ? 'resolved' : 'open',
+        status: input.kind === 'note' ? 'resolved' : 'open',
       },
       actor ?? { type: 'human', label: 'web-ui' },
     );
     broadcast('board.changed', slug);
 
-    if (shouldDispatch) {
-      void dispatchAnnotationToLocalRunner({
-        store,
-        boardSlug: slug,
-        annotationId: ann.id,
-        preferredHarness: input.runnerHarness,
-        broadcast,
-      }).catch(() => {});
+    if (canDispatch) {
+      const claim = await store.claimAnnotationDispatch(
+        slug,
+        ann.id,
+        { runnerHarness: input.runnerHarness },
+        actor ?? { type: 'human', label: 'web-ui' },
+      );
+      broadcast('board.changed', slug);
+      if (claim.claimed) {
+        launchTrackedDispatch({
+          boardSlug: slug,
+          annotationId: ann.id,
+          dispatchId: claim.dispatchId,
+          preferredHarness: input.runnerHarness,
+        });
+      }
+      return c.json(claim.annotation, 201);
     }
-    return c.json(ann, 201);
+
+    const skipReason =
+      wantsDispatch && trustState && !trustState.trusted
+        ? trustState.reason
+        : bindingSkipReason;
+    return c.json(
+      skipReason ? { ...ann, dispatchSkippedReason: skipReason } : ann,
+      201,
+    );
   });
 
   app.patch('/api/boards/:slug/annotations/:id', async (c) => {
@@ -1294,24 +1693,61 @@ export function createApp(options: AppOptions): {
   });
 
   app.post('/api/boards/:slug/annotations/:id/dispatch', async (c) => {
+    if (closed) {
+      return c.json({ error: 'Server is shutting down.' }, 503);
+    }
     const slug = validateBoardSlug(c.req.param('slug'));
     const id = validateEntityId(c.req.param('id'), 'annotationId');
     const body = parseBodyStrict(DispatchAnnotationInputSchema, await readOptionalJson(c));
+    const headerAttemptKey = c.req.header('idempotency-key')?.trim();
+    const attemptKey = body.attemptKey ?? (headerAttemptKey ? headerAttemptKey.slice(0, 128) : undefined);
     const existing = (await store.listAnnotations(slug)).find((a) => a.id === id);
     if (!existing) {
       throw new NotFoundError(`Annotation "${id}" not found.`);
     }
     if (existing.kind === 'note') {
-      throw new ValidationError('Personal notes cannot be dispatched to a local runner.');
+      throw new ValidationError('Board notes cannot be dispatched to a local runner.');
     }
-    void dispatchAnnotationToLocalRunner({
-      store,
+    // P1 #1: Fail closed unless user-local runners.yaml is explicitly enabled and SHA-256 trusted
+    // AND the board has an explicit workspace-scoped local binding in ~/.contextdeck/bindings.yaml.
+    const trustState = await resolveTrustedRunnerConfig({ env, homeDir });
+    if (!trustState.trusted || !trustState.enabled) {
+      throw new SecurityError(trustState.reason);
+    }
+    const cfg = await store.readBoardConfig(slug);
+    await resolveTrustedProjectRoot({
+      deckDir: store.deckDir,
+      workspaceProjectRoot: store.projectRoot,
+      boardSlug: slug,
+      boardProjectPath: cfg.projectPath,
+      requireBinding: true,
+      env,
+      homeDir,
+    });
+    // P2 #13: Atomically claim dispatch attempt under lock; duplicate retries return active or completed state.
+    const claim = await store.claimAnnotationDispatch(slug, id, {
+      runnerHarness: body.runnerHarness,
+      attemptKey,
+      force: body.force,
+    });
+    if (!claim.claimed) {
+      return c.json({
+        dispatched: false,
+        alreadyRunning: !claim.alreadyCompleted,
+        alreadyCompleted: Boolean(claim.alreadyCompleted),
+        status: claim.annotation.status,
+        id,
+        ...(claim.dispatchId ? { dispatchId: claim.dispatchId } : {}),
+      });
+    }
+    broadcast('board.changed', slug);
+    launchTrackedDispatch({
       boardSlug: slug,
       annotationId: id,
+      dispatchId: claim.dispatchId,
       preferredHarness: body.runnerHarness,
-      broadcast,
-    }).catch(() => {});
-    return c.json({ dispatched: true, id });
+    });
+    return c.json({ dispatched: true, id, dispatchId: claim.dispatchId });
   });
 
   app.delete('/api/boards/:slug/annotations/:id', async (c) => {
@@ -1468,18 +1904,62 @@ export function createApp(options: AppOptions): {
   // Static built Web UI (when served in production / CLI mode)
   if (webDistDir && fs.existsSync(webDistDir)) {
     const resolvedDist = fs.realpathSync(webDistDir);
+    const resolveSafeStaticFile = async (
+      candidatePath: string,
+    ): Promise<{ ok: true; realPath: string } | { ok: false; escaped: boolean }> => {
+      const lexicalInside =
+        candidatePath === resolvedDist || candidatePath.startsWith(`${resolvedDist}${path.sep}`);
+      if (!lexicalInside) {
+        return { ok: false, escaped: true };
+      }
+      let lstatInfo: fs.Stats | null = null;
+      try {
+        lstatInfo = await fsp.lstat(candidatePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          return { ok: false, escaped: false };
+        }
+        return { ok: false, escaped: true };
+      }
+      try {
+        const realTarget = await fsp.realpath(candidatePath);
+        const canonicalInside = realTarget.startsWith(`${resolvedDist}${path.sep}`);
+        if (!canonicalInside) {
+          return { ok: false, escaped: true };
+        }
+        const st = await fsp.stat(realTarget);
+        if (!st.isFile()) {
+          return { ok: false, escaped: lstatInfo.isSymbolicLink() };
+        }
+        return { ok: true, realPath: realTarget };
+      } catch {
+        return { ok: false, escaped: lstatInfo.isSymbolicLink() };
+      }
+    };
+
     app.get('*', async (c) => {
       const reqPath = c.req.path === '/' ? '/index.html' : c.req.path;
       const safePath = path.normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, '');
-      const candidate = path.resolve(resolvedDist, `.${safePath.startsWith('/') ? safePath : `/${safePath}`}`);
-      const insideDist =
-        candidate === resolvedDist || candidate.startsWith(`${resolvedDist}${path.sep}`);
-      const target =
-        insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
-          ? candidate
-          : path.join(resolvedDist, 'index.html');
-      const data = await fsp.readFile(target);
-      const contentType = guessStaticMime(target);
+      const candidate = path.resolve(
+        resolvedDist,
+        `.${safePath.startsWith('/') ? safePath : `/${safePath}`}`,
+      );
+      const candidateRes = await resolveSafeStaticFile(candidate);
+      if (!candidateRes.ok && (candidateRes.escaped || safePath.startsWith('/assets/'))) {
+        return c.json({ error: 'Asset not found.' }, 404);
+      }
+      let targetPath: string;
+      if (candidateRes.ok) {
+        targetPath = candidateRes.realPath;
+      } else {
+        const fallbackRes = await resolveSafeStaticFile(path.join(resolvedDist, 'index.html'));
+        if (!fallbackRes.ok) {
+          return c.json({ error: 'Web UI index not found.' }, 404);
+        }
+        targetPath = fallbackRes.realPath;
+      }
+      const data = await fsp.readFile(targetPath);
+      const contentType = guessStaticMime(targetPath);
       const headers: Record<string, string> = {
         'Content-Type': contentType,
         'Referrer-Policy': 'no-referrer',
@@ -1502,7 +1982,31 @@ export function createApp(options: AppOptions): {
     mintBootstrapCode,
     broadcast,
     close: async () => {
+      closed = true;
+      shutdownController.abort();
+      for (const entry of activeDispatches.values()) {
+        entry.controller.abort();
+      }
+      if (initPollTimer) {
+        clearInterval(initPollTimer);
+        initPollTimer = null;
+      }
+      unsubscribeCommit();
       if (watcher) await watcher.close();
+      await Promise.allSettled([startupReconcile]);
+      // Drain all active dispatches and tracked background tasks (including any launched just before closed=true).
+      while (true) {
+        for (const entry of activeDispatches.values()) {
+          entry.controller.abort();
+        }
+        const pending = [
+          ...Array.from(pendingBackgroundTasks),
+          ...Array.from(activeBoardSyncs.values()),
+          ...Array.from(activeDispatches.values()).map((entry) => entry.promise),
+        ];
+        if (pending.length === 0) break;
+        await Promise.allSettled(pending);
+      }
     },
   };
 }

@@ -1,132 +1,555 @@
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import {
+  ConflictError,
   ContextDeckStore,
+  SecurityError,
+  defaultExtraBinaryPaths,
+  executeSupervisedCommand,
   generateContextPack,
+  isValidNativeSessionId,
+  normalizeHarnessName,
+  parseSessionExternalRef,
+  resolveAbsoluteExecutable,
+  resolveTrustedProjectRoot,
+  resolveTrustedRunnerConfig,
   type Annotation,
   type BoardSnapshot,
+  type RunnerHarnessId,
+  type RunnerMode,
 } from '@contextdeck/core';
+import { verifyLocalSessionBelongsToProject } from './session-discovery.js';
 
-export type RunnerHarnessId = 'antigravity' | 'claude-code' | 'codex';
+export type { RunnerHarnessId, RunnerMode };
 
 export interface LocalRunnerInfo {
   harness: RunnerHarnessId;
   cli: string;
   binaryPath: string;
   label: string;
+  allowQuestion: boolean;
+  allowBackfill: boolean;
+  allowSessionSync: boolean;
+  allowChangeRequest: boolean;
+  allowReadOnlyInPlanMode?: boolean;
+  allowDangerousPermissions: boolean;
+  timeoutSec?: number;
 }
 
-const RUNNER_SPECS: Array<{
-  harness: RunnerHarnessId;
-  cli: string;
-  label: string;
-  extraPaths: string[];
-}> = [
-  {
-    harness: 'antigravity',
-    cli: 'agy',
-    label: 'Antigravity (agy)',
-    extraPaths: [path.join(os.homedir(), '.local/bin/agy'), '/opt/homebrew/bin/agy'],
-  },
-  {
-    harness: 'claude-code',
-    cli: 'claude',
-    label: 'Claude Code (claude)',
-    extraPaths: [path.join(os.homedir(), '.local/bin/claude'), '/opt/homebrew/bin/claude'],
-  },
-  {
-    harness: 'codex',
-    cli: 'codex',
-    label: 'Codex CLI (codex)',
-    extraPaths: ['/opt/homebrew/bin/codex', path.join(os.homedir(), '.local/bin/codex')],
-  },
-];
-
-function findExecutable(cli: string, extraPaths: string[]): string | null {
-  for (const p of extraPaths) {
-    try {
-      fs.accessSync(p, fs.constants.X_OK);
-      return p;
-    } catch {
-      // try next
-    }
-  }
-  const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    const candidate = path.join(dir, cli);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {
-      // continue
-    }
-  }
-  return null;
+export interface DetectedRunnersResult {
+  trusted: boolean;
+  enabled: boolean;
+  available: LocalRunnerInfo[];
+  defaultHarness?: RunnerHarnessId;
+  reason: string;
 }
 
-export function detectLocalRunners(): LocalRunnerInfo[] {
+const RUNNER_METADATA: Record<RunnerHarnessId, { cli: string; label: string }> = {
+  antigravity: { cli: 'agy', label: 'Antigravity (agy)' },
+  'claude-code': { cli: 'claude', label: 'Claude Code (claude)' },
+  codex: { cli: 'codex', label: 'Codex CLI (codex)' },
+};
+
+const HARNESS_ORDER: RunnerHarnessId[] = ['antigravity', 'claude-code', 'codex'];
+
+/**
+ * Build a sanitized PATH containing only absolute directories (P2 #12).
+ */
+export function buildSafeAbsolutePathEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir?: string,
+): string {
+  const effectiveHome = homeDir ?? env.HOME ?? os.homedir();
+  const candidates = [
+    path.join(effectiveHome, '.local', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    ...(env.PATH ?? '').split(path.delimiter),
+  ];
+  const seen = new Set<string>();
+  const safe: string[] = [];
+  for (const dir of candidates) {
+    const trimmed = dir.trim();
+    if (!trimmed || !path.isAbsolute(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    safe.push(trimmed);
+  }
+  return safe.join(path.delimiter);
+}
+
+/**
+ * Resolve ONLY explicitly configured & SHA-256-trusted user-local runners (P1 #1, P2 #12).
+ * Fails closed when `~/.contextdeck/runners.yaml` is missing, disabled, or untrusted.
+ */
+export async function detectLocalRunners(options: {
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+} = {}): Promise<DetectedRunnersResult> {
+  const trustState = await resolveTrustedRunnerConfig(options);
+  if (!trustState.trusted || !trustState.enabled) {
+    return {
+      trusted: false,
+      enabled: false,
+      available: [],
+      reason: trustState.reason,
+    };
+  }
+
+  const cfg = trustState.loaded.config;
+  const effectiveHome = options.homeDir ?? options.env?.HOME ?? os.homedir();
   const found: LocalRunnerInfo[] = [];
-  for (const spec of RUNNER_SPECS) {
-    const binaryPath = findExecutable(spec.cli, spec.extraPaths);
-    if (binaryPath) {
-      found.push({
-        harness: spec.harness,
-        cli: spec.cli,
-        binaryPath,
-        label: spec.label,
-      });
-    }
+
+  for (const harness of HARNESS_ORDER) {
+    const entry = cfg.runners[harness];
+    if (!entry || !entry.enabled) continue;
+    const meta = RUNNER_METADATA[harness];
+    const binaryPath = entry.binary
+      ? resolveAbsoluteExecutable(entry.binary, { env: options.env })
+      : resolveAbsoluteExecutable(meta.cli, {
+          extraPaths: defaultExtraBinaryPaths(harness, effectiveHome),
+          env: options.env,
+        });
+    if (!binaryPath) continue;
+    found.push({
+      harness,
+      cli: meta.cli,
+      binaryPath,
+      label: meta.label,
+      allowQuestion: entry.allowQuestion,
+      allowBackfill: entry.allowBackfill,
+      allowSessionSync: entry.allowSessionSync,
+      allowChangeRequest: entry.allowChangeRequest,
+      allowReadOnlyInPlanMode: entry.allowReadOnlyInPlanMode,
+      allowDangerousPermissions: entry.allowDangerousPermissions,
+      timeoutSec: entry.timeoutSec,
+    });
   }
-  return found;
+
+  if (found.length === 0) {
+    return {
+      trusted: true,
+      enabled: true,
+      available: [],
+      defaultHarness: cfg.defaultHarness,
+      reason: 'Trusted runner config has no enabled executable CLIs.',
+    };
+  }
+
+  return {
+    trusted: true,
+    enabled: true,
+    available: found,
+    defaultHarness: cfg.defaultHarness,
+    reason: `Trusted local runner ready (${found[0].label})`,
+  };
 }
 
-export function resolveAutoRunner(
+function isReadOnlyRunnerMode(mode: RunnerMode): boolean {
+  return mode === 'question' || mode === 'backfill' || mode === 'session_sync';
+}
+
+function isModeAllowed(runner: LocalRunnerInfo, mode: RunnerMode): boolean {
+  // P1 #2: Antigravity (`agy --mode plan --sandbox`) cannot guarantee tool-disabled/read-only
+  // isolation (MCP tools and RW sandbox mounts may remain accessible). Disabled for read-only
+  // server operations regardless of legacy configuration opt-ins.
+  if (
+    runner.harness === 'antigravity' &&
+    isReadOnlyRunnerMode(mode)
+  ) {
+    return false;
+  }
+  switch (mode) {
+    case 'question':
+      return runner.allowQuestion;
+    case 'backfill':
+      return runner.allowBackfill;
+    case 'session_sync':
+      return runner.allowSessionSync;
+    case 'change_request':
+      return runner.allowChangeRequest;
+  }
+}
+
+export async function resolveAutoRunner(
   snapshot: BoardSnapshot,
-  preferredHarness?: string | null,
-  targetSessionId?: string | null,
-): { runner: LocalRunnerInfo | null; reason: string; sessionExternalRef?: string } {
-  const available = detectLocalRunners();
-  if (available.length === 0) {
-    return { runner: null, reason: 'No local agent CLI (agy, claude, codex) found on PATH' };
+  options: {
+    preferredHarness?: string | null;
+    targetSessionId?: string | null;
+    mode?: RunnerMode;
+    requireExactHarness?: boolean;
+    env?: NodeJS.ProcessEnv;
+    homeDir?: string;
+  } = {},
+): Promise<{
+  trusted: boolean;
+  enabled: boolean;
+  runner: LocalRunnerInfo | null;
+  reason: string;
+  sessionNativeId?: string;
+}> {
+  const mode = options.mode ?? 'question';
+  const detected = await detectLocalRunners({ env: options.env, homeDir: options.homeDir });
+  if (!detected.trusted || !detected.enabled) {
+    return {
+      trusted: false,
+      enabled: false,
+      runner: null,
+      reason: detected.reason,
+    };
   }
 
-  const byHarness = new Map(available.map((r) => [r.harness, r]));
+  const eligible = detected.available.filter((r) => isModeAllowed(r, mode));
+  const byHarness = new Map(eligible.map((r) => [r.harness, r]));
+  const availableByHarness = new Map(detected.available.map((r) => [r.harness, r]));
+
+  const unavailableReasonForHarness = (requested: string, norm?: RunnerHarnessId): string => {
+    const avail = norm ? availableByHarness.get(norm) : undefined;
+    if (
+      norm === 'antigravity' &&
+      avail &&
+      isReadOnlyRunnerMode(mode)
+    ) {
+      return `Antigravity (agy) is disabled for read-only mode "${mode}" because plan mode cannot enforce read-only isolation, including MCP tools.`;
+    }
+    return `Requested runner "${requested}" is not enabled/available for mode "${mode}" in ~/.contextdeck/runners.yaml.`;
+  };
+
+  // P2 #2: When targetSessionId is explicitly requested, fail closed if it does not exist.
+  const explicitTargetSessionId = options.targetSessionId?.trim() || null;
+  const explicitTargetSession = explicitTargetSessionId
+    ? snapshot.sessions.find((s) => s.id === explicitTargetSessionId) ?? null
+    : null;
+  if (explicitTargetSessionId && !explicitTargetSession) {
+    return {
+      trusted: true,
+      enabled: true,
+      runner: null,
+      reason: `Requested target session "${explicitTargetSessionId}" was not found on board "${snapshot.config.slug}".`,
+    };
+  }
+
   const targetSession =
-    (targetSessionId ? snapshot.sessions.find((s) => s.id === targetSessionId) : null) ??
+    explicitTargetSession ??
     snapshot.sessions.find((s) => s.status === 'active') ??
     snapshot.sessions[0] ??
     null;
 
-  if (preferredHarness && preferredHarness !== 'auto') {
-    const exact = byHarness.get(preferredHarness as RunnerHarnessId);
-    if (exact) {
+  const extractMatchedNativeId = (harness: RunnerHarnessId): string | undefined => {
+    if (!targetSession?.externalRef) return undefined;
+    const normSessionHarness = normalizeHarnessName(targetSession.harness);
+    if (normSessionHarness && normSessionHarness !== harness) return undefined;
+    const parsed = parseSessionExternalRef(targetSession.externalRef, targetSession.harness);
+    if (!parsed || parsed.harness !== harness) return undefined;
+    if (!isValidNativeSessionId(harness, parsed.nativeId)) return undefined;
+    return parsed.nativeId;
+  };
+
+  // P2 #2: Explicit non-`auto` runner selection NEVER silently falls back to another provider.
+  if (options.preferredHarness && options.preferredHarness !== 'auto') {
+    const normPreferred = normalizeHarnessName(options.preferredHarness) as
+      | RunnerHarnessId
+      | undefined;
+    if (explicitTargetSession) {
+      const explicitSessHarness = normalizeHarnessName(explicitTargetSession.harness);
+      if (explicitSessHarness && normPreferred && explicitSessHarness !== normPreferred) {
+        return {
+          trusted: true,
+          enabled: true,
+          runner: null,
+          reason: `Target session "${explicitTargetSession.id}" belongs to harness "${explicitSessHarness}", which disagrees with requested runner "${options.preferredHarness}".`,
+        };
+      }
+    }
+    const exact = normPreferred ? byHarness.get(normPreferred) : undefined;
+    if (!exact) {
       return {
-        runner: exact,
-        reason: `Explicitly selected ${exact.label}`,
-        sessionExternalRef:
-          targetSession?.harness === exact.harness ? targetSession.externalRef : undefined,
+        trusted: true,
+        enabled: true,
+        runner: null,
+        reason: unavailableReasonForHarness(options.preferredHarness, normPreferred),
       };
     }
+    return {
+      trusted: true,
+      enabled: true,
+      runner: exact,
+      reason: `Explicitly selected ${exact.label}`,
+      sessionNativeId: extractMatchedNativeId(exact.harness),
+    };
   }
 
+  // P2 #2: Explicit target session under `auto` MUST resolve to that session's harness (never silently switch providers).
+  if (explicitTargetSession) {
+    const sessHarness = normalizeHarnessName(explicitTargetSession.harness) as
+      | RunnerHarnessId
+      | undefined;
+    const matched = sessHarness ? byHarness.get(sessHarness) : undefined;
+    if (!matched) {
+      return {
+        trusted: true,
+        enabled: true,
+        runner: null,
+        reason: unavailableReasonForHarness(explicitTargetSession.harness || 'unknown', sessHarness),
+      };
+    }
+    return {
+      trusted: true,
+      enabled: true,
+      runner: matched,
+      reason: `Matched requested session "${explicitTargetSession.title}" (${matched.harness})`,
+      sessionNativeId: extractMatchedNativeId(matched.harness),
+    };
+  }
+
+  if (eligible.length === 0) {
+    const agyBlocked =
+      isReadOnlyRunnerMode(mode) &&
+      availableByHarness.has('antigravity');
+    return {
+      trusted: true,
+      enabled: true,
+      runner: null,
+      reason: agyBlocked
+        ? unavailableReasonForHarness('antigravity', 'antigravity')
+        : `No trusted local runner permits mode "${mode}" in ~/.contextdeck/runners.yaml.`,
+    };
+  }
+
+  // Fallback selection is reserved strictly for `auto` without an explicit targetSessionId.
   if (targetSession) {
-    const matched = byHarness.get(targetSession.harness as RunnerHarnessId);
+    const sessHarness = normalizeHarnessName(targetSession.harness) as RunnerHarnessId | undefined;
+    const matched = sessHarness ? byHarness.get(sessHarness) : undefined;
     if (matched) {
       return {
+        trusted: true,
+        enabled: true,
         runner: matched,
-        reason: `Matched active session "${targetSession.title}" (${targetSession.harness})`,
-        sessionExternalRef: targetSession.externalRef,
+        reason: `Matched session "${targetSession.title}" (${matched.harness})`,
+        sessionNativeId: extractMatchedNativeId(matched.harness),
       };
     }
   }
 
-  const fallback = available[0];
+  if (detected.defaultHarness) {
+    const preferredDefault = byHarness.get(detected.defaultHarness);
+    if (preferredDefault) {
+      return {
+        trusted: true,
+        enabled: true,
+        runner: preferredDefault,
+        reason: `Default trusted CLI (${preferredDefault.label})`,
+      };
+    }
+  }
+
+  const fallback = eligible[0];
   return {
+    trusted: true,
+    enabled: true,
     runner: fallback,
-    reason: `Default available CLI (${fallback.label})`,
+    reason: `Trusted CLI (${fallback.label})`,
   };
+}
+
+/**
+ * Construct safe mode-specific CLI arguments (P1 #1, P1 #2, P2 #4, P2 #11):
+ * - Prompts are delivered over stdin (never embedded in CLI argv) to avoid OS ARG_MAX limits
+ *   and prevent sensitive board text from appearing in process listings.
+ * - Read-only modes (`question`, `backfill`, `session_sync`) enforce strict native read-only /
+ *   tool-disabled flags for Claude Code (`--tools ""`) and Codex (`-s read-only`), and reject
+ *   Antigravity unconditionally until an enforceable no-write policy exists.
+ * - `change_request` defaults to safe non-permission-skipping flags; `--dangerously-skip-permissions` /
+ *   `--dangerously-bypass-approvals-and-sandbox` is included ONLY when `allowDangerousPermissions: true`
+ *   is set in SHA-256-trusted `runners.yaml`.
+ */
+export function buildRunnerArgs(
+  runner: LocalRunnerInfo,
+  mode: RunnerMode,
+  _prompt?: string,
+  nativeSessionId?: string,
+): string[] {
+  const safeResumeId =
+    nativeSessionId && isValidNativeSessionId(runner.harness, nativeSessionId)
+      ? nativeSessionId
+      : undefined;
+
+  if (isReadOnlyRunnerMode(mode)) {
+    if (runner.harness === 'antigravity') {
+      throw new SecurityError(`Antigravity (agy) is disabled for read-only mode "${mode}" because plan mode cannot enforce read-only isolation, including MCP tools.`);
+    }
+    if (runner.harness === 'claude-code') {
+      // P1 #1 / Round 2 P1 #1: Disable built-in tools, code-running tools, MCP servers, user/project/local settings,
+      // slash commands, hooks, plugins, and skills in read-only modes; prompt arrives via stdin.
+      const base = [
+        '--safe-mode',
+        '--restricted',
+        '--strict-mcp-config',
+        '--setting-sources',
+        '',
+        '--disable-slash-commands',
+        '--tools',
+        '',
+        '-p',
+      ];
+      return mode === 'session_sync' && safeResumeId
+        ? ['--resume', safeResumeId, ...base]
+        : base;
+    }
+    // codex: Ignore user config/rules, disable hooks, clear MCP servers, and read prompt from stdin (`-`).
+    if (mode === 'session_sync' && safeResumeId) {
+      return [
+        'exec',
+        'resume',
+        '--ignore-user-config',
+        '--ignore-rules',
+        '--disable',
+        'hooks',
+        '-c',
+        'sandbox_mode="read-only"',
+        '-c',
+        'mcp_servers={}',
+        safeResumeId,
+        '-',
+      ];
+    }
+    return [
+      'exec',
+      '-s',
+      'read-only',
+      '--ephemeral',
+      '--ignore-user-config',
+      '--ignore-rules',
+      '--disable',
+      'hooks',
+      '-c',
+      'mcp_servers={}',
+      '-',
+    ];
+  }
+
+  // change_request (prompt delivered via stdin)
+  if (runner.harness === 'antigravity') {
+    const base = runner.allowDangerousPermissions
+      ? ['-p', '--dangerously-skip-permissions']
+      : ['--mode', 'plan', '--sandbox', '-p'];
+    return safeResumeId ? ['--resume', safeResumeId, ...base] : base;
+  }
+  if (runner.harness === 'claude-code') {
+    const base = runner.allowDangerousPermissions
+      ? ['-p', '--dangerously-skip-permissions']
+      : ['-p'];
+    return safeResumeId ? ['--resume', safeResumeId, ...base] : base;
+  }
+  // codex (compatible with codex-cli 0.172+: uses --dangerously-bypass-approvals-and-sandbox, reads prompt from stdin `-`)
+  if (safeResumeId) {
+    return runner.allowDangerousPermissions
+      ? ['exec', 'resume', '--dangerously-bypass-approvals-and-sandbox', safeResumeId, '-']
+      : ['exec', 'resume', safeResumeId, '-'];
+  }
+  return runner.allowDangerousPermissions
+    ? ['exec', '--dangerously-bypass-approvals-and-sandbox', '-']
+    : ['exec', '-s', 'workspace-write', '-'];
+}
+
+/**
+ * Only retry without `--resume` when failure occurred strictly BEFORE work began due to a
+ * positively identified unknown/invalid session error (P1 #7).
+ */
+export function isPreWorkResumeFailure(stderr: string): boolean {
+  return /\b(session|conversation|thread)\b.{0,40}\b(not found|does not exist|unknown|invalid|expired)\b|\bno such (session|conversation|thread)\b|\binvalid resume\b/i.test(
+    stderr,
+  );
+}
+
+export function cleanCliOutput(raw: string): string {
+  return raw.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '').trim();
+}
+
+export async function runTrustedRunnerCommand(params: {
+  runner: LocalRunnerInfo;
+  mode: RunnerMode;
+  prompt: string;
+  cwd: string;
+  timeoutMs: number;
+  nativeSessionId?: string;
+  signal?: AbortSignal;
+  onSpawn?: (pid: number) => void;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+}): Promise<{
+  ok: boolean;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  aborted: boolean;
+  terminated: boolean;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+}> {
+  const isReadOnlyMode = isReadOnlyRunnerMode(params.mode);
+  const args = buildRunnerArgs(params.runner, params.mode, params.prompt, params.nativeSessionId);
+  const effectiveEnv: NodeJS.ProcessEnv = {
+    ...(params.env ?? process.env),
+    // Round 4 P1: Match session-discovery.ts precedence exactly (`homeDir` > `env.HOME` > `os.homedir()`)
+    // so resume verification and CLI execution always resolve the identical profile directory.
+    ...(params.homeDir ? { HOME: params.homeDir } : {}),
+    PATH: buildSafeAbsolutePathEnv(params.env ?? process.env, params.homeDir),
+    ...(isReadOnlyMode
+      ? {
+          CONTEXTDECK_READONLY_RUNNER: '1',
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        }
+      : {}),
+  };
+
+  // Round 3 P1 (R2 P1 #1): For Claude Code non-resume read-only runs (`question`, `backfill`),
+  // tools are disabled (`--tools ""`) and full board context is passed in the prompt, so run
+  // inside an empty scratch directory rather than `projectRoot` so even org-managed hooks
+  // cannot mutate files relative to the repository cwd.
+  let runCwd = params.cwd;
+  let scratchCwd: string | null = null;
+  if (
+    params.runner.harness === 'claude-code' &&
+    (params.mode === 'question' || params.mode === 'backfill')
+  ) {
+    scratchCwd = await fs.mkdtemp(path.join(os.tmpdir(), 'contextdeck-ro-'));
+    runCwd = scratchCwd;
+  }
+
+  try {
+    // P1 #7 & P1 #13: Never auto-retry a failed resumed run (prevents double execution of side-effecting turns).
+    // P2 #4: Deliver prompt over stdin instead of giant CLI argv.
+    const res = await executeSupervisedCommand({
+      argv: [params.runner.binaryPath, ...args],
+      cwd: runCwd,
+      env: effectiveEnv,
+      timeoutMs: params.timeoutMs,
+      maxCaptureBytes: 256 * 1024,
+      signal: params.signal,
+      stdin: params.prompt,
+      onSpawn: params.onSpawn,
+    });
+
+    return {
+      ok: res.ok,
+      code: res.code,
+      signal: res.signal,
+      timedOut: res.timedOut,
+      aborted: res.aborted,
+      terminated: res.terminated,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      stdoutTruncated: res.stdoutTruncated,
+      stderrTruncated: res.stderrTruncated,
+    };
+  } finally {
+    if (scratchCwd) {
+      await fs.rm(scratchCwd, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 }
 
 function buildPrompt(snapshot: BoardSnapshot, rootDir: string, ann: Annotation): string {
@@ -144,7 +567,7 @@ function buildPrompt(snapshot: BoardSnapshot, rootDir: string, ann: Annotation):
       '## Highlighted Target',
       ...selectionLines,
       '',
-      `## User Question`,
+      '## User Question',
       ann.prompt,
       '',
       '## Board Context',
@@ -169,190 +592,199 @@ function buildPrompt(snapshot: BoardSnapshot, rootDir: string, ann: Annotation):
   ].join('\n');
 }
 
-function runCliOnce(
-  binaryPath: string,
-  args: string[],
-  cwd: string,
-  timeoutMs: number,
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const env = {
-      ...process.env,
-      PATH: [
-        path.join(os.homedir(), '.local/bin'),
-        '/opt/homebrew/bin',
-        process.env.PATH ?? '',
-      ].join(path.delimiter),
-    };
-    const child = spawn(binaryPath, args, {
-      cwd,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        child.kill('SIGTERM');
-        resolve({ code: 124, stdout, stderr: `${stderr}\nTimed out after ${Math.round(timeoutMs / 1000)}s`.trim() });
-      }
-    }, timeoutMs);
-
-    child.stdout.on('data', (chunk) => {
-      stdout += String(chunk);
-    });
-    child.stderr.on('data', (chunk) => {
-      stderr += String(chunk);
-    });
-    child.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        resolve({ code: 1, stdout, stderr: err.message });
-      }
-    });
-    child.on('close', (code) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        resolve({ code: code ?? 0, stdout, stderr });
-      }
-    });
-  });
-}
-
-function cleanCliOutput(raw: string): string {
-  return raw
-    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '')
-    .trim();
-}
-
-function resolveRunnerCwd(projectPath: string | undefined, fallback: string): string {
-  if (projectPath) {
-    try {
-      if (fs.statSync(projectPath).isDirectory()) return projectPath;
-    } catch {
-      // fall back
-    }
-  }
-  return fallback;
-}
-
 export async function dispatchAnnotationToLocalRunner(options: {
   store: ContextDeckStore;
   boardSlug: string;
   annotationId: string;
+  dispatchId?: string;
   preferredHarness?: string;
+  signal?: AbortSignal;
   broadcast: (type: string, slug?: string | null) => void;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
 }): Promise<void> {
-  const { store, boardSlug, annotationId, preferredHarness, broadcast } = options;
+  const { store, boardSlug, annotationId, preferredHarness, signal, broadcast, env, homeDir } = options;
+  let activeDispatchId = options.dispatchId;
+
+  const completeSafe = async (payload: {
+    status: 'answered' | 'resolved' | 'error';
+    response?: string;
+    error?: string | null;
+    runnerHarness?: string;
+    savedToMastery?: boolean;
+    processConfirmedStopped?: boolean;
+  }, actor?: { type: 'agent' | 'system'; harness?: string; label?: string }) => {
+    if (!activeDispatchId) return;
+    try {
+      await store.completeAnnotationDispatch(
+        boardSlug,
+        annotationId,
+        { dispatchId: activeDispatchId, ...payload },
+        actor ?? { type: 'system', label: 'runner-dispatch' },
+      );
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        // Another claimant took ownership; ignore stale completion (P2 #13).
+        return;
+      }
+      throw err;
+    }
+  };
+
   try {
     const snapshot = await store.getSnapshot(boardSlug);
     const ann = snapshot.annotations.find((a) => a.id === annotationId);
     if (!ann || ann.kind === 'note') return;
 
-    const { runner, sessionExternalRef } = resolveAutoRunner(
-      snapshot,
-      preferredHarness ?? ann.runnerHarness,
-      ann.targetSessionId,
-    );
+    const mode: RunnerMode = ann.kind === 'question' ? 'question' : 'change_request';
+    const resolved = await resolveAutoRunner(snapshot, {
+      preferredHarness: preferredHarness ?? ann.runnerHarness,
+      targetSessionId: ann.targetSessionId,
+      mode,
+      env,
+      homeDir,
+    });
 
-    if (!runner) {
-      await store.updateAnnotation(boardSlug, annotationId, {
+    if (!activeDispatchId) {
+      const claim = await store.claimAnnotationDispatch(boardSlug, annotationId, {
+        runnerHarness: resolved.runner?.harness ?? preferredHarness ?? ann.runnerHarness,
+      });
+      if (!claim.claimed) {
+        // Duplicate dispatch while already running or already completed — do not spawn a second process (P2 #13).
+        return;
+      }
+      activeDispatchId = claim.dispatchId;
+      broadcast('board.changed', boardSlug);
+    }
+
+    if (!resolved.runner) {
+      await completeSafe({
         status: 'error',
-        error: 'No local agent CLI (agy, claude, codex) found on PATH.',
+        error: resolved.reason,
       });
       broadcast('board.changed', boardSlug);
       return;
     }
 
-    await store.updateAnnotation(boardSlug, annotationId, {
-      status: 'running',
-      runnerHarness: runner.harness,
-      error: null,
+    // P1 #1: Require an explicit workspace-scoped local binding before running host CLIs.
+    const trustedRoot = await resolveTrustedProjectRoot({
+      deckDir: store.deckDir,
+      workspaceProjectRoot: store.projectRoot,
+      boardSlug,
+      boardProjectPath: snapshot.config.projectPath,
+      requireBinding: true,
+      env,
+      homeDir,
     });
-    broadcast('board.changed', boardSlug);
 
-    const cwd = resolveRunnerCwd(snapshot.config.projectPath, store.projectRoot || store.rootDir);
+    const cwd = trustedRoot.projectRoot;
     const prompt = buildPrompt(snapshot, cwd, ann);
-    const timeoutMs = ann.kind === 'question' ? 120_000 : 300_000;
-    const canResume =
-      ann.kind === 'change_request' &&
-      typeof sessionExternalRef === 'string' &&
-      /^[a-zA-Z0-9_-]{8,}$/.test(sessionExternalRef);
-
-    let result: { code: number; stdout: string; stderr: string };
-
-    if (runner.harness === 'antigravity') {
-      const baseArgs = ['-p', prompt, '--dangerously-skip-permissions'];
-      if (canResume && sessionExternalRef) {
-        result = await runCliOnce(runner.binaryPath, ['--resume', sessionExternalRef, ...baseArgs], cwd, timeoutMs);
-        if (result.code !== 0) {
-          result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
-        }
-      } else {
-        result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
-      }
-    } else if (runner.harness === 'claude-code') {
-      const baseArgs =
-        ann.kind === 'question'
-          ? ['-p', prompt]
-          : ['-p', prompt, '--dangerously-skip-permissions'];
-      if (canResume && sessionExternalRef) {
-        result = await runCliOnce(runner.binaryPath, ['--resume', sessionExternalRef, ...baseArgs], cwd, timeoutMs);
-        if (result.code !== 0) {
-          result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
-        }
-      } else {
-        result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
-      }
-    } else {
-      const baseArgs = ann.kind === 'question' ? ['exec', prompt] : ['exec', '--full-auto', prompt];
-      if (canResume && sessionExternalRef) {
-        result = await runCliOnce(runner.binaryPath, ['exec', 'resume', sessionExternalRef, prompt], cwd, timeoutMs);
-        if (result.code !== 0) {
-          result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
-        }
-      } else {
-        result = await runCliOnce(runner.binaryPath, baseArgs, cwd, timeoutMs);
+    const defaultTimeoutMs = ann.kind === 'question' ? 120_000 : 300_000;
+    const timeoutMs = resolved.runner.timeoutSec ? resolved.runner.timeoutSec * 1000 : defaultTimeoutMs;
+    // Round 2 P1 #7 / Round 3 P1 / P2 #2: Only resume a native thread on change_request if positively
+    // verified under the bound project root using the same env/homeDir profile as CLI execution.
+    // If `targetSessionId` was explicitly selected by the user and has a native thread that cannot
+    // be verified under the bound project root, fail closed instead of silently starting a new thread.
+    let nativeResumeId: string | undefined;
+    if (ann.kind === 'change_request' && resolved.sessionNativeId) {
+      const belongs = await verifyLocalSessionBelongsToProject({
+        harness: resolved.runner.harness,
+        nativeId: resolved.sessionNativeId,
+        projectRoot: cwd,
+        env,
+        homeDir,
+      }).catch(() => false);
+      if (belongs) {
+        nativeResumeId = resolved.sessionNativeId;
+      } else if (ann.targetSessionId) {
+        await completeSafe({
+          status: 'error',
+          runnerHarness: resolved.runner.harness,
+          error: `Explicitly selected target session "${ann.targetSessionId}" (${resolved.runner.harness}:${resolved.sessionNativeId}) could not be verified under bound project "${cwd}"; refusing to fall back to a new thread.`,
+        });
+        broadcast('board.changed', boardSlug);
+        return;
       }
     }
 
-    const output = cleanCliOutput(result.stdout);
-    const errOut = cleanCliOutput(result.stderr);
-
-    if (result.code === 0 && output) {
-      await store.updateAnnotation(
+    // Round 3 P0 + R2 P1 #4: Record user-private spawning state BEFORE spawn(), then synchronously
+    // persist the spawned runner PID + OS start timestamp inside `onSpawn` in the exact spawn tick.
+    if (activeDispatchId) {
+      store.recordLocalDispatchSpawningSync(activeDispatchId, {
         boardSlug,
         annotationId,
+        timeoutMs,
+      });
+    }
+
+    const result = await runTrustedRunnerCommand({
+      runner: resolved.runner,
+      mode,
+      prompt,
+      cwd,
+      timeoutMs,
+      nativeSessionId: nativeResumeId,
+      signal,
+      onSpawn: (pid) => {
+        if (!activeDispatchId) return;
+        store.recordLocalDispatchRunnerSync(activeDispatchId, pid);
+      },
+      env,
+      homeDir,
+    });
+
+    const MAX_ANNOTATION_RESPONSE_CHARS = 190_000;
+    const MAX_ANNOTATION_ERROR_CHARS = 3_900;
+    const rawOutput = cleanCliOutput(result.stdout);
+    const output =
+      rawOutput.length > MAX_ANNOTATION_RESPONSE_CHARS
+        ? `${rawOutput.slice(0, MAX_ANNOTATION_RESPONSE_CHARS)}\n\n[output truncated]`
+        : rawOutput;
+    const errOut = cleanCliOutput(result.stderr);
+
+    if (result.ok && output) {
+      await completeSafe(
         {
           status: ann.kind === 'question' ? 'answered' : 'resolved',
           response: output,
+          runnerHarness: resolved.runner.harness,
           savedToMastery: ann.kind === 'question' ? true : ann.savedToMastery,
           error: null,
+          processConfirmedStopped: true,
         },
-        { type: 'agent', harness: runner.harness, label: runner.cli },
+        { type: 'agent', harness: resolved.runner.harness, label: resolved.runner.cli },
       );
-      await store.writeLiveContextMirror(boardSlug).catch(() => {});
     } else {
-      await store.updateAnnotation(boardSlug, annotationId, {
+      const rawFailReason = result.aborted
+        ? result.terminated
+          ? 'Runner interrupted by server shutdown'
+          : 'Runner interrupted by server shutdown; process group termination was not confirmed'
+        : result.timedOut
+          ? result.terminated
+            ? `Runner timed out after ${Math.round(timeoutMs / 1000)}s`
+            : `Runner timed out after ${Math.round(timeoutMs / 1000)}s and process group termination was not confirmed`
+          : result.signal
+            ? `Runner terminated by signal ${result.signal}`
+            : errOut || `Runner exited with code ${result.code ?? 'unknown'}`;
+      const failReason =
+        rawFailReason.length > MAX_ANNOTATION_ERROR_CHARS
+          ? `${rawFailReason.slice(0, MAX_ANNOTATION_ERROR_CHARS)}...`
+          : rawFailReason;
+      await completeSafe({
         status: 'error',
         response: output,
-        error: errOut || `Runner exited with code ${result.code}`,
+        runnerHarness: resolved.runner.harness,
+        error: failReason,
+        processConfirmedStopped: result.terminated,
       });
     }
 
     broadcast('board.changed', boardSlug);
   } catch (err) {
-    await store
-      .updateAnnotation(boardSlug, annotationId, {
-        status: 'error',
-        error: err instanceof Error ? err.message : String(err),
-      })
-      .catch(() => {});
+    await completeSafe({
+      status: 'error',
+      error: err instanceof Error ? err.message : String(err),
+    }).catch(() => {});
     broadcast('board.changed', boardSlug);
   }
 }

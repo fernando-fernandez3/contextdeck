@@ -10,6 +10,7 @@ import {
   LockCompromisedError,
   LockTimeoutError,
   PayloadTooLargeError,
+  SecurityError,
 } from './errors.js';
 import { BOARD_SLUG_REGEX, ENTITY_ID_REGEX } from './ids.js';
 import { assertContainedPath, canonicalizePath, canonicalizePathSync } from './paths.js';
@@ -313,11 +314,28 @@ const MEDIA_BLOB_FILENAME_REGEX =
   /^([A-Za-z0-9][A-Za-z0-9_-]{0,80})(?:\.v([1-9]\d*))?(?:\.[a-z0-9]{1,12})?$/;
 
 export function toDeckRelativePath(deckDir: string, targetPath: string): string {
-  const canonicalDeck = canonicalizePathSync(path.resolve(deckDir));
-  const canonicalTarget = canonicalizePathSync(path.resolve(targetPath));
+  const resolvedDeck = path.resolve(deckDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const canonicalDeck = canonicalizePathSync(resolvedDeck);
+  const canonicalTarget = canonicalizePathSync(resolvedTarget);
   const rel = path.relative(canonicalDeck, canonicalTarget);
   if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new CorruptDataError(`Transaction path "${targetPath}" is outside deckDir "${deckDir}".`);
+  }
+  // P1 #3: Reject in-deck symlink aliases where the requested lexical path under deckDir
+  // resolves to a different canonical path.
+  const lexicalRelFromResolved = path.relative(resolvedDeck, resolvedTarget);
+  const lexicalRelFromCanonical = path.relative(canonicalDeck, resolvedTarget);
+  const expectedLexical =
+    !lexicalRelFromCanonical.startsWith('..') && !path.isAbsolute(lexicalRelFromCanonical)
+      ? lexicalRelFromCanonical
+      : !lexicalRelFromResolved.startsWith('..') && !path.isAbsolute(lexicalRelFromResolved)
+        ? lexicalRelFromResolved
+        : null;
+  if (expectedLexical !== null && path.join(canonicalDeck, expectedLexical) !== canonicalTarget) {
+    throw new SecurityError(
+      `Access denied: transaction path "${targetPath}" resolves through a symbolic link alias inside deckDir.`,
+    );
   }
   return rel.split(path.sep).join('/');
 }

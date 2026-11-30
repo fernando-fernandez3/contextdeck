@@ -178,3 +178,68 @@ export function assertContainedPathSync(
 
   return realTarget;
 }
+
+/**
+ * Assert that `targetPath` is lexically AND canonically contained inside `baseDir`
+ * AND has exact canonical identity (no symlink alias redirecting to another file/dir
+ * even inside `baseDir` — P1 #3).
+ */
+export async function assertExactContainedPath(
+  baseDir: string,
+  targetPath: string,
+  options: { allowEqual?: boolean; label?: string } = {},
+): Promise<string> {
+  const { allowEqual = false, label = 'path' } = options;
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+
+  if (!isPathInside(resolvedBase, resolvedTarget, allowEqual)) {
+    throw new SecurityError(`Access denied: ${label} escapes allowed directory.`);
+  }
+
+  const [realBase, realTarget] = await Promise.all([
+    canonicalizePath(resolvedBase),
+    canonicalizePath(resolvedTarget),
+  ]);
+
+  if (!isPathInside(realBase, realTarget, allowEqual)) {
+    throw new SecurityError(`Access denied: ${label} resolves outside allowed directory (symlink escape).`);
+  }
+
+  const relLexical = path.relative(resolvedBase, resolvedTarget);
+  const expectedCanonical = relLexical ? path.join(realBase, relLexical) : realBase;
+  if (realTarget !== expectedCanonical) {
+    throw new SecurityError(`Access denied: ${label} resolves through a symbolic link alias.`);
+  }
+
+  return realTarget;
+}
+
+export function assertExactContainedPathSync(
+  baseDir: string,
+  targetPath: string,
+  options: { allowEqual?: boolean; label?: string } = {},
+): string {
+  const { allowEqual = false, label = 'path' } = options;
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+
+  if (!isPathInside(resolvedBase, resolvedTarget, allowEqual)) {
+    throw new SecurityError(`Access denied: ${label} escapes allowed directory.`);
+  }
+
+  const realBase = canonicalizePathSync(resolvedBase);
+  const realTarget = canonicalizePathSync(resolvedTarget);
+
+  if (!isPathInside(realBase, realTarget, allowEqual)) {
+    throw new SecurityError(`Access denied: ${label} resolves outside allowed directory (symlink escape).`);
+  }
+
+  const relLexical = path.relative(resolvedBase, resolvedTarget);
+  const expectedCanonical = relLexical ? path.join(realBase, relLexical) : realBase;
+  if (realTarget !== expectedCanonical) {
+    throw new SecurityError(`Access denied: ${label} resolves through a symbolic link alias.`);
+  }
+
+  return realTarget;
+}

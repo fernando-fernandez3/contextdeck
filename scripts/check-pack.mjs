@@ -2,12 +2,13 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PACK_CHECK_PORT = 4465;
+
 
 function run(cmd, args, cwd, extraEnv = {}) {
   return execFileSync(cmd, args, {
@@ -24,6 +25,18 @@ async function main() {
   const installDir = path.join(tmpBase, 'installed');
   const workspaceDir = path.join(tmpBase, 'workspace');
   let serverProc = null;
+  const fixtureHome = path.join(tmpBase, 'profile');
+  const appEnv = { ...process.env, HOME: fixtureHome, CONTEXTDECK_HOME: path.join(fixtureHome, '.contextdeck'),
+    CODEX_HOME: path.join(fixtureHome, '.codex'), CLAUDE_CONFIG_DIR: path.join(fixtureHome, '.claude') };
+  delete appEnv.CONTEXTDECK_DIR;
+  const PACK_CHECK_PORT = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const port = probe.address().port;
+      probe.close((err) => err ? reject(err) : resolve(port));
+    });
+  });
 
   try {
     await fsp.mkdir(tarDir, { recursive: true });
@@ -62,6 +75,21 @@ async function main() {
     }
     console.log('[pack:check] Verified @contextdeck/server tarball contains package/web-dist/index.html');
 
+    // workspace:* must pack to the exact companion package version. Check before local overrides
+    // so overrides cannot conceal an incompatible published dependency declaration.
+    const manifests = [coreTgz, serverTgz, cliTgz].map((file) => JSON.parse(
+      run('tar', ['-xOzf', path.join(tarDir, file), 'package/package.json'], tmpBase),
+    ));
+    const versions = new Map(manifests.map((manifest) => [manifest.name, manifest.version]));
+    for (const manifest of manifests) {
+      for (const [name, range] of Object.entries(manifest.dependencies ?? {})) {
+        if (versions.has(name) && range !== versions.get(name)) {
+          throw new Error(`${manifest.name}: packed ${name} dependency ${range} must equal ${versions.get(name)}`);
+        }
+      }
+    }
+    console.log('[pack:check] Verified packed companion dependency versions before overrides');
+
     // Install the 3 packed tarballs into an isolated directory outside the monorepo
     await fsp.writeFile(
       path.join(installDir, 'package.json'),
@@ -69,16 +97,20 @@ async function main() {
         {
           name: 'contextdeck-pack-verify',
           private: true,
-          pnpm: {
-            overrides: {
-              '@contextdeck/core': `file:${path.join(tarDir, coreTgz)}`,
-              '@contextdeck/server': `file:${path.join(tarDir, serverTgz)}`,
-            },
-          },
         },
         null,
         2,
       ),
+      'utf8',
+    );
+    await fsp.writeFile(
+      path.join(installDir, 'pnpm-workspace.yaml'),
+      [
+        'overrides:',
+        `  "@contextdeck/core": "file:${path.join(tarDir, coreTgz)}"`,
+        `  "@contextdeck/server": "file:${path.join(tarDir, serverTgz)}"`,
+        '',
+      ].join('\n'),
       'utf8',
     );
 
@@ -99,17 +131,17 @@ async function main() {
       throw new Error(`Installed cdeck bin not found at ${cdeckBin}`);
     }
 
-    const versionOut = run(cdeckBin, ['--version'], workspaceDir).trim();
+    const versionOut = run(cdeckBin, ['--version'], workspaceDir, appEnv).trim();
     console.log(`[pack:check] Installed cdeck --version => ${versionOut}`);
 
-    run(cdeckBin, ['init', '--demo', '--dir', workspaceDir], workspaceDir);
+    run(cdeckBin, ['init', '--demo', '--dir', workspaceDir], workspaceDir, appEnv);
 
     // Start installed cdeck serve and verify it serves the bundled web UI from web-dist
     const started = await new Promise((resolve, reject) => {
       const proc = spawn(
         cdeckBin,
         ['serve', '--dir', workspaceDir, '--port', String(PACK_CHECK_PORT), '--host', '127.0.0.1'],
-        { cwd: workspaceDir, stdio: ['ignore', 'pipe', 'pipe'] },
+        { cwd: workspaceDir, stdio: ['ignore', 'pipe', 'pipe'], env: appEnv },
       );
       serverProc = proc;
       let out = '';
@@ -136,7 +168,7 @@ async function main() {
       });
     });
 
-    const baseUrl = `http://127.0.0.1:${PACK_CHECK_PORT}`;
+    const baseUrl = new URL(started.launchUrl).origin;
     const htmlRes = await fetch(`${baseUrl}/`);
     if (htmlRes.status !== 200) {
       throw new Error(`Expected 200 from installed web UI /, got ${htmlRes.status}`);
@@ -149,9 +181,21 @@ async function main() {
     if (!scriptMatch) {
       throw new Error('Installed web UI HTML did not reference a built JS asset');
     }
+    const expectedTarEntry = `package/web-dist${scriptMatch[1]}`;
+    if (!serverContents.includes(expectedTarEntry)) {
+      throw new Error(`@contextdeck/server tarball is missing referenced asset ${expectedTarEntry}`);
+    }
     const jsRes = await fetch(`${baseUrl}${scriptMatch[1]}`);
     if (jsRes.status !== 200) {
       throw new Error(`Expected 200 from ${scriptMatch[1]}, got ${jsRes.status}`);
+    }
+    const jsContentType = (jsRes.headers.get('content-type') ?? '').toLowerCase();
+    if (!jsContentType.includes('javascript')) {
+      throw new Error(`Expected JavaScript content-type for ${scriptMatch[1]}, got "${jsContentType}"`);
+    }
+    const missingAssetRes = await fetch(`${baseUrl}/assets/does-not-exist.js`);
+    if (missingAssetRes.status !== 404) {
+      throw new Error(`Expected 404 for missing /assets/ file, got ${missingAssetRes.status}`);
     }
 
     // Verify launch URL auth returns 302 with HttpOnly session cookie
