@@ -144,12 +144,15 @@ export function BoardLens({
   const [selectedDiagId, setSelectedDiagId] = useState<string | null>(
     snapshot.diagrams[0]?.id ?? null,
   );
+  const [mermaidDirty, setMermaidDirty] = useState(false);
+  // A dirty draft belongs to the selected ID even if a refresh deletes that artifact.
   const selectedDiagram =
-    snapshot.diagrams.find((d) => d.id === selectedDiagId) ?? snapshot.diagrams[0] ?? null;
+    snapshot.diagrams.find((d) => d.id === selectedDiagId) ??
+    (mermaidDirty ? null : snapshot.diagrams[0] ?? null);
+  const mermaidDeleted = mermaidDirty && !selectedDiagram;
   const [editingMermaid, setEditingMermaid] = useState(false);
   const [mermaidDraft, setMermaidDraft] = useState(selectedDiagram?.content ?? '');
   const [mermaidBaseVersion, setMermaidBaseVersion] = useState<number>(selectedDiagram?.version ?? 1);
-  const [mermaidDirty, setMermaidDirty] = useState(false);
   const [mermaidConflict, setMermaidConflict] = useState<{
     currentVersion: number;
     currentContent: string;
@@ -159,6 +162,7 @@ export function BoardLens({
 
   useEffect(() => {
     if (!selectedDiagram) return;
+    setSelectedDiagId(selectedDiagram.id);
     const switchedDiagram = prevDiagIdRef.current !== selectedDiagram.id;
     prevDiagIdRef.current = selectedDiagram.id;
     if (switchedDiagram || (!mermaidDirty && (selectedDiagram.version ?? 1) >= mermaidBaseVersion)) {
@@ -260,7 +264,27 @@ export function BoardLens({
   const briefDepth = depthOf('brief');
   const workDepth = depthOf('work');
 
-  const showMermaidSplit = editingMermaid || archDepth === 3;
+  const showMermaidSplit = mermaidDeleted || editingMermaid || archDepth === 3;
+
+  const handleCopyMermaidDraft = async () => {
+    try {
+      await navigator.clipboard.writeText(mermaidDraft);
+      setActionError(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDiscardMermaidDraft = () => {
+    setMermaidDraft('');
+    setMermaidBaseVersion(1);
+    setMermaidDirty(false);
+    setMermaidConflict(null);
+    setEditingMermaid(false);
+    setSelectedDiagId(null);
+    prevDiagIdRef.current = null;
+    setActionError(null);
+  };
 
   const handleSaveMermaid = async (overrideExpectedVersion?: number) => {
     if (!selectedDiagram) return;
@@ -480,7 +504,7 @@ export function BoardLens({
       <section className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <div className="flex items-center gap-2 flex-wrap min-w-0">
-            {snapshot.diagrams.length > 1 ? (
+            {snapshot.diagrams.length > 1 && !mermaidDeleted ? (
               <select
                 aria-label="Select Architecture Diagram"
                 value={selectedDiagram?.id ?? ''}
@@ -519,7 +543,7 @@ export function BoardLens({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {selectedDiagram?.kind === 'mermaid' && (archDepth >= 2 || editingMermaid) && (
+            {(selectedDiagram?.kind === 'mermaid' || mermaidDeleted) && (archDepth >= 2 || editingMermaid || mermaidDeleted) && (
               <>
                 <button
                   type="button"
@@ -546,7 +570,7 @@ export function BoardLens({
                 {showMermaidSplit && (
                   <button
                     type="button"
-                    disabled={savingDiag}
+                    disabled={savingDiag || mermaidDeleted}
                     onClick={() => void handleSaveMermaid()}
                     className="cd-btn-primary inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px]"
                   >
@@ -563,9 +587,27 @@ export function BoardLens({
           </div>
         </div>
 
-        {selectedDiagram && selectedDiagram.kind === 'mermaid' ? (
+        {selectedDiagram?.kind === 'mermaid' || mermaidDeleted ? (
           <div className="space-y-2">
-            {showMermaidSplit && mermaidConflict && (
+            {mermaidDeleted && (
+              <div
+                role="alert"
+                className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-soft)] p-3 space-y-2"
+              >
+                <p className="text-xs font-semibold text-[var(--warn)]">
+                  This diagram was deleted while you were editing. Your draft is preserved.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" onClick={() => void handleCopyMermaidDraft()} className="cd-btn-secondary px-2.5 py-1 rounded text-[11px]">
+                    Copy draft
+                  </button>
+                  <button type="button" onClick={handleDiscardMermaidDraft} className="cd-btn-secondary px-2.5 py-1 rounded text-[11px]">
+                    Discard draft
+                  </button>
+                </div>
+              </div>
+            )}
+            {showMermaidSplit && selectedDiagram && mermaidConflict && (
               <div
                 role="alert"
                 className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-soft)] p-3 space-y-2"
@@ -615,7 +657,7 @@ export function BoardLens({
                   aria-label="Mermaid Diagram Source"
                   value={mermaidDraft}
                   onChange={(e) => {
-                    if (!mermaidDirty && (selectedDiagram.version ?? 1) >= mermaidBaseVersion) {
+                    if (!mermaidDirty && selectedDiagram && (selectedDiagram.version ?? 1) >= mermaidBaseVersion) {
                       setMermaidBaseVersion(selectedDiagram.version ?? 1);
                     }
                     setMermaidDirty(true);

@@ -622,4 +622,87 @@ describe('Web UI P1 & P2 Audit Hardening', () => {
     });
     expect(diagTextarea.value).toBe('graph TD\n  A --> ServerV2From409');
   });
+
+  it.each([true, false])('IR-02: preserves a deleted dirty draft, copy failures and discard (remaining=%s)', async (remaining) => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const upsert = vi.spyOn(api, 'upsertDiagram').mockResolvedValue(undefined as never);
+    const clipboard = vi.fn().mockRejectedValueOnce(new Error('Clipboard permission denied'));
+    const oldClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
+    const a = { id: 'diag_a', title: 'A', kind: 'mermaid' as const, content: 'graph TD\n A-->B', description: '', basedOnDecisions: [], version: 1, createdAt: '', updatedAt: '' };
+    const b = { ...a, id: 'diag_b', title: 'B', content: 'graph TD\n C-->D', version: 7 };
+    const draft = 'graph TD\n A-->UNSAVED_WORK';
+    const render = async (diagrams: BoardSnapshot['diagrams']) => act(async () => {
+      root!.render(<BoardLens snapshot={makeSnapshot({ diagrams })} theme="dark" themeId="obsidian" globalDepth={3} onChangeGlobalDepth={() => {}} onRefresh={() => {}} onInspectDecision={() => {}} onOpenReference={() => {}} onOpenNote={() => {}} />);
+    });
+    const input = () => container!.querySelector('textarea[aria-label="Mermaid Diagram Source"]') as HTMLTextAreaElement | null;
+    const button = (text: string) => Array.from(container!.querySelectorAll('button')).find(b => b.textContent?.trim() === text)!;
+    try {
+      await render(remaining ? [a, b] : [a]);
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input(), draft);
+        input()!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await render(remaining ? [b] : []);
+      expect(input()?.value).toBe(draft);
+      expect(container.textContent).toContain('This diagram was deleted while you were editing. Your draft is preserved.');
+      expect(button('Save').disabled).toBe(true);
+      await act(async () => button('Save').click());
+      expect(upsert).not.toHaveBeenCalled();
+      await act(async () => button('Copy draft').click());
+      expect(clipboard).toHaveBeenLastCalledWith(draft);
+      expect(container.textContent).toContain('Clipboard permission denied');
+      expect(input()?.value).toBe(draft);
+      expect(container.textContent).not.toMatch(/copied/i);
+      let resolveCopy!: () => void;
+      clipboard.mockImplementationOnce(() => new Promise<void>(resolve => { resolveCopy = resolve; }));
+      await act(async () => button('Copy draft').click());
+      expect(input()?.value).toBe(draft);
+      expect(container.textContent).not.toMatch(/copied/i);
+      await act(async () => resolveCopy());
+      expect(input()?.value).toBe(draft);
+      expect(container.textContent).not.toContain('Clipboard permission denied');
+      // Reappearance proves the retained draft is still bound to A and its original version.
+      await render([{ ...a, version: 2, content: 'remote' }, b]);
+      expect(input()?.value).toBe(draft);
+      await act(async () => button('Save').click());
+      expect(upsert).toHaveBeenLastCalledWith('board-a', expect.objectContaining({ id: a.id, content: draft, expectedVersion: 1 }));
+      // Make it dirty again, delete, then explicitly discard.
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input(), draft + '2');
+        input()!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await render(remaining ? [b] : []);
+      await act(async () => button('Discard draft').click());
+      expect(container.textContent).not.toContain('This diagram was deleted');
+      expect(input()?.value ?? '').toBe(remaining ? b.content : '');
+      expect(upsert).toHaveBeenCalledTimes(1);
+    } finally {
+      if (oldClipboard) Object.defineProperty(navigator, 'clipboard', oldClipboard);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  });
+
+  it('IR-02: deliberate diagram selection still replaces the editor draft', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const a = { id: 'diag_a', title: 'A', kind: 'mermaid' as const, content: 'graph TD\n A-->B', description: '', basedOnDecisions: [], version: 1, createdAt: '', updatedAt: '' };
+    const b = { ...a, id: 'diag_b', title: 'B', content: 'graph TD\n C-->D' };
+    await act(async () => root!.render(<BoardLens snapshot={makeSnapshot({ diagrams: [a, b] })} theme="dark" themeId="obsidian" globalDepth={3} onChangeGlobalDepth={() => {}} onRefresh={() => {}} onInspectDecision={() => {}} onOpenReference={() => {}} onOpenNote={() => {}} />));
+    const input = container.querySelector('textarea[aria-label="Mermaid Diagram Source"]') as HTMLTextAreaElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'dirty');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      const select = container!.querySelector('select[aria-label="Select Architecture Diagram"]') as HTMLSelectElement;
+      select.value = b.id;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(input.value).toBe(b.content);
+  });
+
 });

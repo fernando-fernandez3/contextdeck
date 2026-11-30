@@ -245,6 +245,18 @@ export async function resolveAutoRunner(
     return parsed.nativeId;
   };
 
+  if (mode === 'change_request' && explicitTargetSession) {
+    const harness = normalizeHarnessName(explicitTargetSession.harness) as RunnerHarnessId | undefined;
+    if (!harness || !extractMatchedNativeId(harness)) {
+      return {
+        trusted: true,
+        enabled: true,
+        runner: null,
+        reason: `Explicitly selected target session "${explicitTargetSession.id}" has no valid harness-consistent native externalRef. Link a local native session from the bound project, or clear the target selection to start a new thread.`,
+      };
+    }
+  }
+
   // P2 #2: Explicit non-`auto` runner selection NEVER silently falls back to another provider.
   if (options.preferredHarness && options.preferredHarness !== 'auto') {
     const normPreferred = normalizeHarnessName(options.preferredHarness) as
@@ -683,8 +695,8 @@ export async function dispatchAnnotationToLocalRunner(options: {
     const timeoutMs = resolved.runner.timeoutSec ? resolved.runner.timeoutSec * 1000 : defaultTimeoutMs;
     // Round 2 P1 #7 / Round 3 P1 / P2 #2: Only resume a native thread on change_request if positively
     // verified under the bound project root using the same env/homeDir profile as CLI execution.
-    // If `targetSessionId` was explicitly selected by the user and has a native thread that cannot
-    // be verified under the bound project root, fail closed instead of silently starting a new thread.
+    // Explicit targets already require a valid native reference in resolveAutoRunner; they must
+    // also be verified on disk here before any provider call.
     let nativeResumeId: string | undefined;
     if (ann.kind === 'change_request' && resolved.sessionNativeId) {
       const belongs = await verifyLocalSessionBelongsToProject({
@@ -700,7 +712,7 @@ export async function dispatchAnnotationToLocalRunner(options: {
         await completeSafe({
           status: 'error',
           runnerHarness: resolved.runner.harness,
-          error: `Explicitly selected target session "${ann.targetSessionId}" (${resolved.runner.harness}:${resolved.sessionNativeId}) could not be verified under bound project "${cwd}"; refusing to fall back to a new thread.`,
+          error: `Explicitly selected target session "${ann.targetSessionId}" (${resolved.runner.harness}:${resolved.sessionNativeId}) could not be verified under bound project "${cwd}"; refusing to fall back to a new thread. Link a local session from this project, or clear the target selection to start a new thread.`,
         });
         broadcast('board.changed', boardSlug);
         return;
