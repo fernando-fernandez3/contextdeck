@@ -15,11 +15,20 @@ import { extractRegionTarget, formatRegionLabel } from '../utils/regions';
 import { Tooltip } from './Tooltip';
 
 interface SelectionTarget {
+  boardSlug: string;
   x: number;
   y: number;
   selectedText: string;
   regionLabel: string;
   regionRect?: { x: number; y: number; width: number; height: number } | null;
+}
+
+function getViewportSize(): { width: number; height: number } {
+  if (typeof window === 'undefined') return { width: 1280, height: 800 };
+  return {
+    width: Math.round(window.visualViewport?.width ?? window.innerWidth),
+    height: Math.round(window.visualViewport?.height ?? window.innerHeight),
+  };
 }
 
 interface AnnotatorLayerProps {
@@ -90,9 +99,27 @@ export function AnnotatorLayer({
 
   // Drag-region box state
   const [dragBox, setDragBox] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
-  const dragOrigin = useRef<{ x: number; y: number } | null>(null);
+  const dragOrigin = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const prevBoardSlugRef = useRef<string>(boardSlug);
+
+  // P2 #20: Never let a draft or selection survive across a board switch.
+  useEffect(() => {
+    if (prevBoardSlugRef.current !== boardSlug) {
+      prevBoardSlugRef.current = boardSlug;
+      stopListening();
+      dragOrigin.current = null;
+      setTarget(null);
+      setComposerKind(null);
+      setPrompt('');
+      setInterimSpeech('');
+      setDragBox(null);
+      setSubmitError(null);
+      setSpeechError(null);
+      if (regionMode) onExitRegionMode();
+    }
+  }, [boardSlug, regionMode, onExitRegionMode]);
 
   const stopListening = () => {
     try {
@@ -206,9 +233,12 @@ export function AnnotatorLayer({
       const rect = range.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) return;
 
+      const vp = getViewportSize();
+      const pillWidth = Math.min(310, Math.max(220, vp.width - 16));
       setTarget({
-        x: Math.min(window.innerWidth - 360, Math.max(16, rect.left + rect.width / 2 - 140)),
-        y: Math.max(16, rect.top - 52),
+        boardSlug,
+        x: Math.max(8, Math.min(vp.width - pillWidth - 8, rect.left + rect.width / 2 - pillWidth / 2)),
+        y: Math.max(8, rect.top - 52),
         selectedText: text.slice(0, 320),
         regionLabel: findRegionId(anchorEl, activeLens),
         regionRect: null,
@@ -226,24 +256,29 @@ export function AnnotatorLayer({
       }
     };
 
-    document.addEventListener('mouseup', onMouseUp);
+    document.addEventListener('pointerup', onMouseUp);
     window.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mouseup', onMouseUp);
+      document.removeEventListener('pointerup', onMouseUp);
       window.removeEventListener('keydown', onKey);
     };
-  }, [regionMode, activeLens, composerKind, onExitRegionMode]);
+  }, [boardSlug, regionMode, activeLens, composerKind, onExitRegionMode]);
 
   const combinedPrompt = [prompt.trim(), interimSpeech.trim()].filter(Boolean).join(' ').trim();
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!target || !composerKind || !combinedPrompt) return;
+    // P2 #20: Guard against submitting a draft bound to a different board.
+    if (target.boardSlug !== boardSlug) {
+      setSubmitError('Board changed while drafting; please reopen the annotator on this board.');
+      return;
+    }
     stopListening();
     setSubmitting(true);
     setSubmitError(null);
     try {
-      await api.createAnnotation(boardSlug, {
+      await api.createAnnotation(target.boardSlug, {
         kind: composerKind,
         lens: activeLens,
         selectedText: target.selectedText,
@@ -269,86 +304,124 @@ export function AnnotatorLayer({
   };
 
   const autoLabel = runners?.autoDetected ? `Auto (${runners.autoDetected})` : 'Auto';
+  const viewport = getViewportSize();
+  const composerWidth = Math.min(390, Math.max(260, viewport.width - 16));
+  const composerLeft = target
+    ? Math.max(8, Math.min(viewport.width - composerWidth - 8, target.x))
+    : 8;
+  const composerTop = target
+    ? Math.max(8, Math.min(Math.max(8, viewport.height - 340), target.y))
+    : 8;
+
+  const finishRegionDrag = (clientX: number, clientY: number) => {
+    if (!dragOrigin.current) return;
+    const x = Math.min(dragOrigin.current.x, clientX);
+    const y = Math.min(dragOrigin.current.y, clientY);
+    const width = Math.abs(clientX - dragOrigin.current.x);
+    const height = Math.abs(clientY - dragOrigin.current.y);
+    dragOrigin.current = null;
+    onExitRegionMode();
+
+    if (width < 12 || height < 12) {
+      setDragBox(null);
+      return;
+    }
+
+    // Inspect underlying DOM element at center of drawn rectangle (works on main AND slide-out drawers!)
+    const cx = x + width / 2;
+    const cy = y + height / 2;
+    const under = document
+      .elementsFromPoint(cx, cy)
+      .find(
+        (el) =>
+          !el.closest('[data-cd-annotator]') &&
+          !el.closest('[data-cd-ignore]') &&
+          Boolean(el.closest('main, [data-cd-annotatable]')),
+      );
+    const regionId = findRegionId(under ?? null, activeLens);
+    const regionEl = under?.closest('[data-cd-region]') ?? under ?? null;
+    const extracted = extractRegionTarget(
+      { x, y, width, height },
+      regionEl,
+      regionId,
+      activeLens,
+    );
+
+    const vp = getViewportSize();
+    const nextWidth = Math.min(390, Math.max(260, vp.width - 16));
+    const preferredX = x + width + 14 + nextWidth <= vp.width - 8 ? x + width + 14 : x;
+
+    setDragBox({ x, y, width, height });
+    setTarget({
+      boardSlug,
+      x: Math.max(8, Math.min(vp.width - nextWidth - 8, preferredX)),
+      y: Math.max(8, Math.min(Math.max(8, vp.height - 340), y)),
+      selectedText: extracted.selectedText,
+      regionLabel: extracted.regionLabel,
+      regionRect: {
+        x: Math.round(x),
+        y: Math.round(y),
+        width: Math.round(width),
+        height: Math.round(height),
+      },
+    });
+    setComposerKind('change_request');
+  };
 
   return (
     <>
-      {/* Full-screen Drag-Region Capture Overlay (activated by 'A' or Annotate button) */}
+      {/* Full-screen Drag-Region Capture Overlay (activated by 'A', Annotate button, or Mobile More menu) */}
       {regionMode && (
         <div
           data-cd-annotator="true"
-          className="fixed inset-0 z-[70] cursor-crosshair bg-black/15"
-          onMouseDown={(e) => {
-            dragOrigin.current = { x: e.clientX, y: e.clientY };
+          data-testid="region-annotator-overlay"
+          className="fixed inset-0 z-[70] cursor-crosshair bg-black/15 touch-none select-none"
+          onPointerDown={(e) => {
+            if (!e.isPrimary) return;
+            e.preventDefault();
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // ignore if synthetic pointer lacks capture support
+            }
+            dragOrigin.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
             setDragBox({ x: e.clientX, y: e.clientY, width: 0, height: 0 });
           }}
-          onMouseMove={(e) => {
-            if (!dragOrigin.current) return;
+          onPointerMove={(e) => {
+            if (!dragOrigin.current || dragOrigin.current.pointerId !== e.pointerId) return;
+            e.preventDefault();
             const x = Math.min(dragOrigin.current.x, e.clientX);
             const y = Math.min(dragOrigin.current.y, e.clientY);
             const width = Math.abs(e.clientX - dragOrigin.current.x);
             const height = Math.abs(e.clientY - dragOrigin.current.y);
             setDragBox({ x, y, width, height });
           }}
-          onMouseUp={(e) => {
-            if (!dragOrigin.current) return;
-            const x = Math.min(dragOrigin.current.x, e.clientX);
-            const y = Math.min(dragOrigin.current.y, e.clientY);
-            const width = Math.abs(e.clientX - dragOrigin.current.x);
-            const height = Math.abs(e.clientY - dragOrigin.current.y);
-            dragOrigin.current = null;
-            onExitRegionMode();
-
-            if (width < 12 || height < 12) {
-              setDragBox(null);
-              return;
+          onPointerUp={(e) => {
+            if (!dragOrigin.current || dragOrigin.current.pointerId !== e.pointerId) return;
+            e.preventDefault();
+            try {
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            } catch {
+              // ignore
             }
-
-            // Inspect underlying DOM element at center of drawn rectangle (works on main AND slide-out drawers!)
-            const cx = x + width / 2;
-            const cy = y + height / 2;
-            const under = document
-              .elementsFromPoint(cx, cy)
-              .find(
-                (el) =>
-                  !el.closest('[data-cd-annotator]') &&
-                  !el.closest('[data-cd-ignore]') &&
-                  Boolean(el.closest('main, [data-cd-annotatable]')),
-              );
-            const regionId = findRegionId(under ?? null, activeLens);
-            const regionEl = under?.closest('[data-cd-region]') ?? under ?? null;
-            const extracted = extractRegionTarget(
-              { x, y, width, height },
-              regionEl,
-              regionId,
-              activeLens,
-            );
-
-            setDragBox({ x, y, width, height });
-            setTarget({
-              x: Math.min(
-                window.innerWidth - 400,
-                Math.max(20, x + width + 14 > window.innerWidth - 380 ? x : x + width + 14),
-              ),
-              y: Math.min(window.innerHeight - 330, Math.max(20, y)),
-              selectedText: extracted.selectedText,
-              regionLabel: extracted.regionLabel,
-              regionRect: {
-                x: Math.round(x),
-                y: Math.round(y),
-                width: Math.round(width),
-                height: Math.round(height),
-              },
-            });
-            setComposerKind('change_request');
+            finishRegionDrag(e.clientX, e.clientY);
+          }}
+          onPointerCancel={(e) => {
+            if (!dragOrigin.current || dragOrigin.current.pointerId !== e.pointerId) return;
+            dragOrigin.current = null;
+            setDragBox(null);
+            onExitRegionMode();
           }}
         >
           <div
-            className="fixed top-4 left-1/2 -translate-x-1/2 z-[75] px-4 py-2 rounded-full border border-[var(--accent-border)] bg-[var(--surface)] text-xs font-medium text-[var(--ink)] flex items-center gap-3 pointer-events-none"
+            className="fixed top-4 left-1/2 -translate-x-1/2 z-[75] max-w-[calc(100vw-24px)] px-3.5 py-2 rounded-full border border-[var(--accent-border)] bg-[var(--surface)] text-xs font-medium text-[var(--ink)] flex items-center gap-2 pointer-events-none"
             style={{ boxShadow: 'var(--shadow-modal)' }}
           >
-            <MessageSquarePlus className="w-3.5 h-3.5 text-[var(--accent-ink)]" />
-            <span>Drag a box over any section or drawer to Note, Ask, or Request a Change</span>
-            <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-2)] text-[var(--muted)]">
+            <MessageSquarePlus className="w-3.5 h-3.5 text-[var(--accent-ink)] shrink-0" />
+            <span className="truncate">Drag a box over any section to Note, Ask, or Request a Change</span>
+            <kbd className="hidden sm:inline font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-2)] text-[var(--muted)] shrink-0">
               ESC
             </kbd>
           </div>
@@ -374,8 +447,12 @@ export function AnnotatorLayer({
         <div
           ref={composerRef}
           data-cd-annotator="true"
-          className="fixed z-[80] inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1"
-          style={{ left: target.x, top: target.y, boxShadow: 'var(--shadow-modal)' }}
+          className="fixed z-[80] inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 max-w-[calc(100vw-16px)]"
+          style={{
+            left: Math.max(8, Math.min(viewport.width - 280, target.x)),
+            top: Math.max(8, target.y),
+            boxShadow: 'var(--shadow-modal)',
+          }}
         >
           <button
             onClick={() => setComposerKind('note')}
@@ -403,10 +480,14 @@ export function AnnotatorLayer({
         <div
           ref={composerRef}
           data-cd-annotator="true"
-          className="fixed z-[80] w-[390px] cd-card rounded-xl p-4 space-y-3"
+          data-testid="annotator-composer"
+          className="fixed z-[80] cd-card rounded-xl p-4 space-y-3 overflow-y-auto"
           style={{
-            left: Math.min(window.innerWidth - 406, Math.max(16, target.x)),
-            top: Math.min(window.innerHeight - 340, Math.max(16, target.y)),
+            width: composerWidth,
+            maxWidth: 'calc(100vw - 16px)',
+            maxHeight: 'calc(100dvh - 16px)',
+            left: composerLeft,
+            top: composerTop,
             boxShadow: 'var(--shadow-modal)',
           }}
         >
@@ -483,7 +564,7 @@ export function AnnotatorLayer({
                   listening
                     ? 'Listening... speak naturally, then click mic or Send'
                     : composerKind === 'note'
-                      ? 'Add a personal note for yourself...'
+                      ? 'Add a board note (saved on board, visible to agents/MCP, not dispatched)...'
                       : composerKind === 'question'
                         ? 'Ask a quick question (auto-saved to Media & Mastery Q&A)...'
                         : 'Describe the change for your agent to make...'
@@ -569,7 +650,9 @@ export function AnnotatorLayer({
                   </select>
                 </Tooltip>
               ) : (
-                <span className="text-[11px] text-[var(--muted)]">Private note (no agent)</span>
+                <span className="text-[11px] text-[var(--muted)] leading-snug">
+                  Board note (no dispatch) · shared on board &amp; visible to agents/MCP
+                </span>
               )}
 
               <button

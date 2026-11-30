@@ -246,7 +246,7 @@ export function AnnotatedMarkdown({
       const mark = (e.target as HTMLElement | null)?.closest<HTMLElement>('span.cd-note-mark');
       if (mark) setHovered(null);
     };
-    const onClick = (e: MouseEvent) => {
+    const onClick = (e: MouseEvent | KeyboardEvent) => {
       const mark = (e.target as HTMLElement | null)?.closest<HTMLElement>('span.cd-note-mark');
       if (!mark) return;
       const id = mark.getAttribute('data-note-id');
@@ -257,10 +257,19 @@ export function AnnotatedMarkdown({
       }
     };
 
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.key === 'Enter' || e.key === ' ') &&
+          (e.target as HTMLElement | null)?.closest('span.cd-note-mark')) {
+        e.preventDefault();
+        onClick(e);
+      }
+    };
+    root.addEventListener('keydown', onKey);
     root.addEventListener('mouseover', onOver);
     root.addEventListener('mouseout', onOut);
     root.addEventListener('click', onClick);
     return () => {
+      root.removeEventListener('keydown', onKey);
       root.removeEventListener('mouseover', onOver);
       root.removeEventListener('mouseout', onOut);
       root.removeEventListener('click', onClick);

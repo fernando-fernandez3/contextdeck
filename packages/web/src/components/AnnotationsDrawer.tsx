@@ -87,7 +87,7 @@ export function AnnotationsDrawer({
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (document.querySelector('[data-cd-annotator="true"]')) return;
+        if (document.querySelector('[data-cd-annotator="true"], [data-cd-palette="true"]')) return;
         onClose();
       }
     };
@@ -217,7 +217,7 @@ export function AnnotationsDrawer({
             <div className="cd-card rounded-xl p-6 text-center space-y-2">
               <div className="text-xs font-semibold text-[var(--ink)]">No conversations or notes yet</div>
               <p className="text-xs text-[var(--muted)] leading-relaxed">
-                Highlight any text in the Brief or hit <kbd className="font-mono">A</kbd> to drag a box over any section to save a private note, ask a quick question, or send a change request straight to your agent.
+                Highlight any text in the Brief or hit <kbd className="font-mono">A</kbd> to drag a box over any section to save a board note, ask a quick question, or send a change request straight to your agent.
               </p>
             </div>
           ) : (
@@ -240,7 +240,7 @@ export function AnnotationsDrawer({
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0 flex-wrap">
                         <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2 py-0.5 rounded-md bg-[var(--warn-soft)] border border-[var(--warn-border)] text-[var(--warn)]">
-                          <StickyNote className="w-3 h-3" /> Personal Note
+                          <StickyNote className="w-3 h-3" /> Board Note
                         </span>
                         <Tooltip
                           title={`Jump to ${originLabel}`}

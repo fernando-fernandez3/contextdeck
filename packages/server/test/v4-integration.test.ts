@@ -458,6 +458,7 @@ describe('v4 visual studio + v0.2 backend integration', () => {
 
   it('handles real TCP HTTP empty-body POST without Content-Type while enforcing 415/413/400 on non-empty bodies', async () => {
     const dir = await makeTempDir();
+    const fixtureHome = await makeTempDir();
     const store = new ContextDeckStore(dir);
     await store.createBoard({ title: 'Clean HTTP Test', slug: 'clean-http' });
     const slug = 'clean-http';
@@ -465,6 +466,7 @@ describe('v4 visual studio + v0.2 backend integration', () => {
     const srv = await startServer({
       deckDir: store.deckDir,
       projectRoot: dir,
+      homeDir: fixtureHome,
       host: '127.0.0.1',
       port,
     });
@@ -648,11 +650,12 @@ describe('v4 visual studio + v0.2 backend integration', () => {
       // Passes readOptionalJson and hits business validation (400), not 415
       expect(emptyDispatchNote.status).toBe(400);
 
+      // P1 #4: Empty discover-link must reject with 400 (explicit externalRefs required) rather than auto-linking random sessions
       const emptyDiscoverLink = await rawPost(`${srv.url}/api/boards/${slug}/sessions/discover-link`, {
         Authorization: `Bearer ${srv.token}`,
         'Content-Length': '0',
       });
-      expect(emptyDiscoverLink.status).toBe(200);
+      expect(emptyDiscoverLink.status).toBe(400);
     } finally {
       await srv.close();
     }

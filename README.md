@@ -41,8 +41,8 @@ For how ContextDeck compares to existing tools, see [Prior art](./docs/prior-art
 ## Quickstart
 
 ### Prerequisites
-- Node.js `>= 20`
-- `pnpm >= 9`
+- Node.js `>= 20.19` (on the 20.x line) or Node.js `22+`
+- `pnpm@12.23.0` (pinned via `packageManager` in `package.json`; Corepack-compatible)
 
 ### Install & Build
 ```bash
@@ -157,7 +157,7 @@ See [docs/handlers.md](./docs/handlers.md) for the full worker configuration sch
 - **Loopback by default:** `cdeck serve` binds strictly to `127.0.0.1` and enforces strict `Host` and `Origin` validation (rejecting DNS rebinding and `Origin: null`). LAN/phone access requires explicit `--allow-remote` and `--allowed-hosts <csv>` and prints a plain-HTTP warning.
 - **Cookie + CSRF browser auth, bearer token for API/MCP:** A per-workspace 32-byte random bearer token lives in `<deck>/.runtime/token` (mode `0600`). Browser sessions authenticate via single-use launch URLs (`/auth?code=...`) that set an `HttpOnly; SameSite=Strict` cookie paired with an in-memory CSRF token (`X-CSRF-Token`) — zero auth or CSRF tokens are ever stored in `localStorage` (only the optional UI theme preference `contextdeck_theme` is persisted).
 - **Sandboxed content rendering:** Markdown and Mermaid SVGs are sanitized via DOMPurify; inline HTML artifacts render inside `<iframe sandbox="allow-scripts">` (no `allow-same-origin`) with a strict `default-src 'none'` CSP meta header; direct downloads of HTML/SVG media files are forced to `Content-Disposition: attachment` with `X-Content-Type-Options: nosniff`.
-- **Safe file storage & worker isolation:** Atomic temp-file-and-rename transactions with cross-process locking (`proper-lockfile`), strict slug/ID path containment, streaming byte-capped multipart uploads, and zero server-side command execution (`cdeck worker` runs only user-local, explicitly SHA-256-trusted `argv` handlers with `shell: false`).
+- **Safe file storage & explicit execution trust boundary:** Atomic temp-file-and-rename transactions with cross-process locking (`proper-lockfile`), strict slug/ID/canonical path containment (rejecting aliased `.contextdeck` directories and in-deck symlinks), streaming byte-capped multipart uploads, user-private runtime credentials & dispatch recovery records (`~/.contextdeck/runtime/<workspaceHash>/`, mode `0700`), and zero server-side command execution by default. Both `cdeck worker` (`~/.contextdeck/worker.yaml` + `cdeck worker trust`) and opt-in local CLI runners (`~/.contextdeck/runners.yaml` + `cdeck runner trust`) require explicit user-local SHA-256 trust, run with `shell: false` (delivering prompts via `stdin`), with server runners additionally requiring an explicit workspace-scoped per-board binding (`cdeck board bind <slug> <project-path>`) before dispatch or hook installation. For read-only server operations (`question`, `backfill`, `session_sync`), Claude Code enforces `--tools ""` / `--strict-mcp-config` / scratch cwd and Codex CLI enforces `-s read-only` / `mcp_servers={}`; because Antigravity (`agy --mode plan --sandbox`) cannot guarantee tool-disabled/read-only isolation (including MCP tools or read-write sandbox mounts), Antigravity is **disabled for all read-only server operations**, including configurations containing the legacy `allowReadOnlyInPlanMode` field. Permission-skipping flags are never enabled by default.
 
 ---
 

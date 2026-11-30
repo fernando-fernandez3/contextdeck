@@ -217,7 +217,7 @@ export function CommandPalette({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-black/45 p-4" onClick={onClose}>
+    <div data-cd-palette="true" className="fixed inset-0 z-[60] flex items-start justify-center pt-[12vh] bg-black/45 p-4" onClick={onClose}>
       <div
         className="cd-card w-full max-w-xl rounded-xl overflow-hidden"
         style={{ boxShadow: 'var(--shadow-modal)' }}

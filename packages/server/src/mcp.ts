@@ -285,7 +285,7 @@ export function createContextDeckMcpServer(
       if (targetBoard === undefined) {
         let existing: { board?: string } | null = null;
         if (input.externalRef) {
-          existing = await store.findSessionByExternalRef(input.externalRef);
+          existing = await store.findSessionByExternalRef(input.externalRef, input.harness);
         }
         if (!existing && input.id) {
           existing = await store.getSession(input.id);

@@ -28,7 +28,7 @@ import type {
   Quiz,
 } from '../types';
 import type { ThemeId, ThemeMode } from '../theme';
-import { api } from '../api';
+import { ApiError, api } from '../api';
 import { isSafeHttpsUrl } from '../security';
 import { DEPTH_META, deriveDepthSectionsFromMarkdown } from '../utils/depth';
 import { MermaidViewport } from './DecisionsCanvasLens';
@@ -140,31 +140,67 @@ export function BoardLens({
   const setDepthOf = (key: string, d: DepthLevel) =>
     setSectionDepths((prev) => ({ ...prev, [key]: d }));
 
-  // Diagram state
+  // Diagram state (P2 #6: capture version on edit entry, preserve dirty drafts across SSE refreshes)
   const [selectedDiagId, setSelectedDiagId] = useState<string | null>(
     snapshot.diagrams[0]?.id ?? null,
   );
+  const [mermaidDirty, setMermaidDirty] = useState(false);
+  // A dirty draft belongs to the selected ID even if a refresh deletes that artifact.
   const selectedDiagram =
-    snapshot.diagrams.find((d) => d.id === selectedDiagId) ?? snapshot.diagrams[0] ?? null;
+    snapshot.diagrams.find((d) => d.id === selectedDiagId) ??
+    (mermaidDirty ? null : snapshot.diagrams[0] ?? null);
+  const mermaidDeleted = mermaidDirty && !selectedDiagram;
   const [editingMermaid, setEditingMermaid] = useState(false);
   const [mermaidDraft, setMermaidDraft] = useState(selectedDiagram?.content ?? '');
+  const [mermaidBaseVersion, setMermaidBaseVersion] = useState<number>(selectedDiagram?.version ?? 1);
+  const [mermaidConflict, setMermaidConflict] = useState<{
+    currentVersion: number;
+    currentContent: string;
+  } | null>(null);
   const [savingDiag, setSavingDiag] = useState(false);
+  const prevDiagIdRef = useRef<string | null>(selectedDiagram?.id ?? null);
 
   useEffect(() => {
-    if (selectedDiagram) setMermaidDraft(selectedDiagram.content);
-  }, [selectedDiagram?.id, selectedDiagram?.updatedAt]);
+    if (!selectedDiagram) return;
+    setSelectedDiagId(selectedDiagram.id);
+    const switchedDiagram = prevDiagIdRef.current !== selectedDiagram.id;
+    prevDiagIdRef.current = selectedDiagram.id;
+    if (switchedDiagram || (!mermaidDirty && (selectedDiagram.version ?? 1) >= mermaidBaseVersion)) {
+      setMermaidDraft(selectedDiagram.content);
+      setMermaidBaseVersion(selectedDiagram.version ?? 1);
+      setMermaidDirty(false);
+      setMermaidConflict(null);
+    }
+  }, [
+    selectedDiagram?.id,
+    selectedDiagram?.version,
+    selectedDiagram?.updatedAt,
+    selectedDiagram?.content,
+    mermaidDirty,
+    mermaidBaseVersion,
+  ]);
 
   // Raw brief edit state (available at Depth 3)
+  // P1 #6: Capture baseRevision on entering edit mode so concurrent edits trigger 409 reconciliation.
   const [editingBrief, setEditingBrief] = useState(false);
   const [briefDraft, setBriefDraft] = useState(snapshot.brief);
+  const [briefBaseRevision, setBriefBaseRevision] = useState<number>(snapshot.config.revision);
+  const [briefConflict, setBriefConflict] = useState<{
+    currentRevision: number;
+    currentBrief: string;
+  } | null>(null);
   const [savingBrief, setSavingBrief] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     setEditingBrief(false);
     setEditingMermaid(false);
+    setMermaidDirty(false);
+    setMermaidConflict(null);
     setActionError(null);
+    setBriefConflict(null);
     setBriefDraft(snapshot.brief);
+    setBriefBaseRevision(snapshot.config.revision);
   }, [snapshot.config.slug]);
 
   // Zero-layout-shift floating hover preview (portal + pointer-events-none + gentle delay)
@@ -228,39 +264,100 @@ export function BoardLens({
   const briefDepth = depthOf('brief');
   const workDepth = depthOf('work');
 
-  const showMermaidSplit = editingMermaid || archDepth === 3;
+  const showMermaidSplit = mermaidDeleted || editingMermaid || archDepth === 3;
 
-  const handleSaveMermaid = async () => {
+  const handleCopyMermaidDraft = async () => {
+    try {
+      await navigator.clipboard.writeText(mermaidDraft);
+      setActionError(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDiscardMermaidDraft = () => {
+    setMermaidDraft('');
+    setMermaidBaseVersion(1);
+    setMermaidDirty(false);
+    setMermaidConflict(null);
+    setEditingMermaid(false);
+    setSelectedDiagId(null);
+    prevDiagIdRef.current = null;
+    setActionError(null);
+  };
+
+  const handleSaveMermaid = async (overrideExpectedVersion?: number) => {
     if (!selectedDiagram) return;
+    const versionToSubmit = overrideExpectedVersion ?? mermaidBaseVersion;
     setSavingDiag(true);
     setActionError(null);
     try {
-      await api.upsertDiagram(snapshot.config.slug, {
+      const saved = await api.upsertDiagram(snapshot.config.slug, {
         id: selectedDiagram.id,
         title: selectedDiagram.title,
         kind: 'mermaid',
         content: mermaidDraft,
         description: selectedDiagram.description,
         basedOnDecisions: selectedDiagram.basedOnDecisions,
+        expectedVersion: versionToSubmit,
       });
+      setMermaidBaseVersion(saved?.version ?? versionToSubmit + 1);
       setEditingMermaid(false);
+      setMermaidDirty(false);
+      setMermaidConflict(null);
       onRefresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      if (err instanceof ApiError && err.status === 409) {
+        const details = (err.data?.details ?? err.data) as Record<string, unknown> | undefined;
+        const currentVersion =
+          typeof details?.currentVersion === 'number'
+            ? details.currentVersion
+            : (selectedDiagram.version ?? 1);
+        const currentContent =
+          typeof details?.currentContent === 'string'
+            ? details.currentContent
+            : selectedDiagram.content;
+        setMermaidConflict({
+          currentVersion,
+          currentContent,
+        });
+        setActionError(
+          `Conflict: Diagram changed on the server (now v${currentVersion}) while you were editing from v${versionToSubmit}. Your Mermaid draft is preserved below.`,
+        );
+        onRefresh();
+      } else {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setSavingDiag(false);
     }
   };
 
-  const handleSaveBrief = async () => {
+  const handleSaveBrief = async (overrideBaseRevision?: number) => {
+    const revToSubmit = overrideBaseRevision ?? briefBaseRevision;
     setSavingBrief(true);
     setActionError(null);
     try {
-      await api.updateBrief(snapshot.config.slug, briefDraft, snapshot.config.revision);
+      await api.updateBrief(snapshot.config.slug, briefDraft, revToSubmit);
       setEditingBrief(false);
+      setBriefConflict(null);
       onRefresh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      if (err instanceof ApiError && err.status === 409) {
+        const details = (err.data?.details ?? err.data) as Record<string, unknown> | undefined;
+        const currentRevision =
+          typeof details?.currentRevision === 'number'
+            ? details.currentRevision
+            : snapshot.config.revision;
+        const currentBrief =
+          typeof details?.currentBrief === 'string' ? details.currentBrief : snapshot.brief;
+        setBriefConflict({ currentRevision, currentBrief });
+        setActionError(
+          `Conflict: Brief changed on the server (now r${currentRevision}) while you were editing from r${revToSubmit}. Your draft is preserved below.`,
+        );
+      } else {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setSavingBrief(false);
     }
@@ -407,7 +504,7 @@ export function BoardLens({
       <section className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <div className="flex items-center gap-2 flex-wrap min-w-0">
-            {snapshot.diagrams.length > 1 ? (
+            {snapshot.diagrams.length > 1 && !mermaidDeleted ? (
               <select
                 aria-label="Select Architecture Diagram"
                 value={selectedDiagram?.id ?? ''}
@@ -446,11 +543,18 @@ export function BoardLens({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {selectedDiagram?.kind === 'mermaid' && (archDepth >= 2 || editingMermaid) && (
+            {(selectedDiagram?.kind === 'mermaid' || mermaidDeleted) && (archDepth >= 2 || editingMermaid || mermaidDeleted) && (
               <>
                 <button
                   type="button"
-                  onClick={() => setEditingMermaid((v) => !v)}
+                  onClick={() => {
+                    if (!editingMermaid && !mermaidDirty && selectedDiagram && (selectedDiagram.version ?? 1) >= mermaidBaseVersion) {
+                      setMermaidDraft(selectedDiagram.content);
+                      setMermaidBaseVersion(selectedDiagram.version ?? 1);
+                      setMermaidConflict(null);
+                    }
+                    setEditingMermaid((v) => !v);
+                  }}
                   className="cd-btn-ghost inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px]"
                 >
                   {showMermaidSplit ? (
@@ -466,7 +570,7 @@ export function BoardLens({
                 {showMermaidSplit && (
                   <button
                     type="button"
-                    disabled={savingDiag}
+                    disabled={savingDiag || mermaidDeleted}
                     onClick={() => void handleSaveMermaid()}
                     className="cd-btn-primary inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px]"
                   >
@@ -483,22 +587,93 @@ export function BoardLens({
           </div>
         </div>
 
-        {selectedDiagram && selectedDiagram.kind === 'mermaid' ? (
-          <div className={`grid gap-3 ${showMermaidSplit ? 'grid-cols-1 xl:grid-cols-12' : 'grid-cols-1'}`}>
-            {showMermaidSplit && (
-              <textarea
-                value={mermaidDraft}
-                onChange={(e) => setMermaidDraft(e.target.value)}
-                className="cd-input xl:col-span-4 w-full h-[460px] rounded-xl p-3.5 font-mono text-xs leading-relaxed"
-              />
+        {selectedDiagram?.kind === 'mermaid' || mermaidDeleted ? (
+          <div className="space-y-2">
+            {mermaidDeleted && (
+              <div
+                role="alert"
+                className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-soft)] p-3 space-y-2"
+              >
+                <p className="text-xs font-semibold text-[var(--warn)]">
+                  This diagram was deleted while you were editing. Your draft is preserved.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" onClick={() => void handleCopyMermaidDraft()} className="cd-btn-secondary px-2.5 py-1 rounded text-[11px]">
+                    Copy draft
+                  </button>
+                  <button type="button" onClick={handleDiscardMermaidDraft} className="cd-btn-secondary px-2.5 py-1 rounded text-[11px]">
+                    Discard draft
+                  </button>
+                </div>
+              </div>
             )}
-            <div className={showMermaidSplit ? 'xl:col-span-8' : ''}>
-              <MermaidViewport
-                code={mermaidDraft}
-                theme={theme}
-                themeId={themeId}
-                heightClass={archDepth === 1 ? 'h-[450px]' : 'h-[530px]'}
-              />
+            {showMermaidSplit && selectedDiagram && mermaidConflict && (
+              <div
+                role="alert"
+                className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-soft)] p-3 space-y-2"
+              >
+                <div className="text-xs font-semibold text-[var(--warn)]">
+                  Concurrent Diagram Edit Detected (server is at v{mermaidConflict.currentVersion})
+                </div>
+                <p className="text-[11px] text-[var(--ink-2)] leading-snug">
+                  Your local Mermaid draft is preserved. Reload the server version or save your draft over v{mermaidConflict.currentVersion}.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextContent =
+                        (selectedDiagram.version ?? 0) >= mermaidConflict.currentVersion
+                          ? selectedDiagram.content
+                          : mermaidConflict.currentContent;
+                      const nextVersion = Math.max(
+                        selectedDiagram.version ?? 1,
+                        mermaidConflict.currentVersion,
+                      );
+                      setMermaidDraft(nextContent);
+                      setMermaidBaseVersion(nextVersion);
+                      setMermaidDirty(false);
+                      setMermaidConflict(null);
+                      setActionError(null);
+                    }}
+                    className="cd-btn-secondary px-2.5 py-1 rounded text-[11px]"
+                  >
+                    Reload v{Math.max(selectedDiagram.version ?? 1, mermaidConflict.currentVersion)}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingDiag}
+                    onClick={() => void handleSaveMermaid(mermaidConflict.currentVersion)}
+                    className="cd-btn-primary px-2.5 py-1 rounded text-[11px]"
+                  >
+                    Save Over v{mermaidConflict.currentVersion}
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className={`grid gap-3 ${showMermaidSplit ? 'grid-cols-1 xl:grid-cols-12' : 'grid-cols-1'}`}>
+              {showMermaidSplit && (
+                <textarea
+                  aria-label="Mermaid Diagram Source"
+                  value={mermaidDraft}
+                  onChange={(e) => {
+                    if (!mermaidDirty && selectedDiagram && (selectedDiagram.version ?? 1) >= mermaidBaseVersion) {
+                      setMermaidBaseVersion(selectedDiagram.version ?? 1);
+                    }
+                    setMermaidDirty(true);
+                    setMermaidDraft(e.target.value);
+                  }}
+                  className="cd-input xl:col-span-4 w-full h-[460px] rounded-xl p-3.5 font-mono text-xs leading-relaxed"
+                />
+              )}
+              <div className={showMermaidSplit ? 'xl:col-span-8' : ''}>
+                <MermaidViewport
+                  code={mermaidDraft}
+                  theme={theme}
+                  themeId={themeId}
+                  heightClass={archDepth === 1 ? 'h-[450px]' : 'h-[530px]'}
+                />
+              </div>
             </div>
           </div>
         ) : selectedDiagram && selectedDiagram.kind === 'excalidraw' ? (
@@ -555,6 +730,9 @@ export function BoardLens({
                   type="button"
                   onClick={() => {
                     setBriefDraft(snapshot.brief);
+                    setBriefBaseRevision(snapshot.config.revision);
+                    setBriefConflict(null);
+                    setActionError(null);
                     setEditingBrief(true);
                   }}
                   className="cd-btn-ghost inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px]"
@@ -572,6 +750,51 @@ export function BoardLens({
 
           {editingBrief ? (
             <div className="space-y-3">
+              <div className="text-[11px] font-mono text-[var(--muted)]">
+                Editing from base revision r{briefBaseRevision}
+              </div>
+              {briefConflict && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-soft)] p-3 space-y-2"
+                >
+                  <div className="text-xs font-semibold text-[var(--warn)]">
+                    Concurrent Brief Edit Detected (server is at r{briefConflict.currentRevision})
+                  </div>
+                  <p className="text-[11px] text-[var(--ink-2)] leading-snug">
+                    Compare the latest saved brief below with your draft, then reload latest or save your reconciled draft over r{briefConflict.currentRevision}.
+                  </p>
+                  <pre className="max-h-40 overflow-y-auto rounded border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[11px] text-[var(--ink-2)] whitespace-pre-wrap">
+                    {briefConflict.currentBrief}
+                  </pre>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBriefDraft(briefConflict.currentBrief);
+                        setBriefBaseRevision(briefConflict.currentRevision);
+                        setBriefConflict(null);
+                        setActionError(null);
+                      }}
+                      className="cd-btn-secondary px-2.5 py-1 rounded-md text-xs"
+                    >
+                      Reload Latest (r{briefConflict.currentRevision})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingBrief}
+                      onClick={() => {
+                        const targetRev = briefConflict.currentRevision;
+                        setBriefBaseRevision(targetRev);
+                        void handleSaveBrief(targetRev);
+                      }}
+                      className="cd-btn-primary px-2.5 py-1 rounded-md text-xs"
+                    >
+                      Save My Draft Over r{briefConflict.currentRevision}
+                    </button>
+                  </div>
+                </div>
+              )}
               <textarea
                 value={briefDraft}
                 onChange={(e) => setBriefDraft(e.target.value)}
@@ -580,7 +803,10 @@ export function BoardLens({
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setEditingBrief(false)}
+                  onClick={() => {
+                    setEditingBrief(false);
+                    setBriefConflict(null);
+                  }}
                   className="cd-btn-ghost px-2.5 py-1 rounded-md text-xs"
                 >
                   Cancel

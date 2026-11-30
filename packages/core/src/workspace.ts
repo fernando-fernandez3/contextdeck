@@ -521,7 +521,12 @@ export async function updateGlobalWorkspacePointerBoard(
   await atomicWriteFile(pointerPath, serialized);
 }
 
-const REQUIRED_GITIGNORE_ENTRIES = ['.contextdeck/.runtime/', '.contextdeck/.lock'];
+const REQUIRED_GITIGNORE_ENTRIES = [
+  '.contextdeck/.runtime/',
+  '.contextdeck/.lock',
+  '.contextdeck/LIVE_CONTEXT*.md',
+  '.contextdeck/boards/*/LIVE_CONTEXT.md',
+];
 
 /**
  * Idempotently add `.contextdeck/.runtime/` and `.contextdeck/.lock` to `<projectRoot>/.gitignore`.

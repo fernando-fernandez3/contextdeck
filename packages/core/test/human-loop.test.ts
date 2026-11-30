@@ -300,7 +300,30 @@ describe('B3 Core: Refresh Jobs, Leases, Dedupe, Completion Gate, and Neon 15 Di
       }),
     ).rejects.toThrow(/createdByJob|job/i);
 
-    // Updating diagram WITH jobId + leaseToken and new content satisfies D19 and allows completion
+    // P2 #7: Stale v1 claim MUST reject overwriting the concurrent human v2 edit!
+    await expect(
+      store.upsertDiagram('main', {
+        id: diag.id,
+        title: diag.title,
+        kind: 'mermaid',
+        content: 'flowchart LR\nA-->NewSpec',
+        basedOnDecisions: [d2.id],
+        jobId: r1.job.id,
+        leaseToken: c3!.leaseToken!,
+        now: new Date(t0.getTime() + 17 * 60 * 1000),
+      }),
+    ).rejects.toThrow(/claimed version|Conflict/i);
+
+    // Releasing and re-claiming captures v2 as claimedBaseVersion, allowing v3 publication & completion
+    await store.releaseJob('main', r1.job.id, { leaseToken: c3!.leaseToken!, reason: 'refresh from v2' });
+    const c4 = await store.claimJob('main', {
+      jobId: r1.job.id,
+      claimedBy: 'worker-2',
+      now: new Date(t0.getTime() + 17 * 60 * 1000),
+    });
+    expect(c4?.leaseToken).toBeTruthy();
+
+    // Updating diagram WITH fresh v2-claimed jobId + leaseToken and new content satisfies D19 and allows completion
     const updatedDiag = await store.upsertDiagram('main', {
       id: diag.id,
       title: diag.title,
@@ -308,13 +331,13 @@ describe('B3 Core: Refresh Jobs, Leases, Dedupe, Completion Gate, and Neon 15 Di
       content: 'flowchart LR\nA-->NewSpec',
       basedOnDecisions: [d2.id],
       jobId: r1.job.id,
-      leaseToken: c3!.leaseToken!,
+      leaseToken: c4!.leaseToken!,
       now: new Date(t0.getTime() + 17 * 60 * 1000),
     });
     expect(updatedDiag.version).toBe(3);
 
     const completed = await store.completeJob('main', r1.job.id, {
-      leaseToken: c3!.leaseToken!,
+      leaseToken: c4!.leaseToken!,
       artifactVersion: updatedDiag.version,
       summary: 'Regenerated diagram for New Spec',
       now: new Date(t0.getTime() + 17 * 60 * 1000),
@@ -756,23 +779,36 @@ describe('B3 Hardening G1: Claim-bound refresh jobs, substantive changes, and pr
       }),
     ).rejects.toThrow(/content/i);
 
-    // Change diagram outside job to temp content, then write back base content under jobId -> completeJob rejects!
+    // Change diagram outside job to temp content: stale v1 claim is rejected (P2 #7), and even after
+    // re-claiming at v2, writing back original baseVersion content under jobId -> completeJob rejects!
     await store.upsertDiagram('main', {
       id: diag.id,
       title: diag.title,
       kind: 'mermaid',
       content: 'flowchart LR\nA-->TEMP',
     });
+    await expect(
+      store.upsertDiagram('main', {
+        id: diag.id,
+        title: diag.title,
+        kind: 'mermaid',
+        content: 'flowchart LR\nA-->B',
+        jobId: dJob.id,
+        leaseToken: dClaim!.leaseToken!,
+      }),
+    ).rejects.toThrow(/claimed version|Conflict/i);
+    await store.releaseJob('main', dJob.id, { leaseToken: dClaim!.leaseToken! });
+    const dClaim2 = await store.claimJob('main', { jobId: dJob.id, claimedBy: 'w1' });
     await store.upsertDiagram('main', {
       id: diag.id,
       title: diag.title,
       kind: 'mermaid',
       content: 'flowchart LR\nA-->B',
       jobId: dJob.id,
-      leaseToken: dClaim!.leaseToken!,
+      leaseToken: dClaim2!.leaseToken!,
     });
     await expect(
-      store.completeJob('main', dJob.id, { leaseToken: dClaim!.leaseToken!, artifactVersion: 3 }),
+      store.completeJob('main', dJob.id, { leaseToken: dClaim2!.leaseToken!, artifactVersion: 3 }),
     ).rejects.toThrow(/unchanged|identical|content/i);
 
     // Quiz: unchanged questions rejected, AND reverting to base questions rejected on completeJob
@@ -789,13 +825,22 @@ describe('B3 Hardening G1: Claim-bound refresh jobs, substantive changes, and pr
     await store.updateQuiz('main', quiz.id, {
       questions: [{ ...quiz.questions[0], prompt: 'Temp prompt?' }],
     });
+    await expect(
+      store.updateQuiz('main', quiz.id, {
+        questions: quiz.questions,
+        jobId: qJob.id,
+        leaseToken: qClaim!.leaseToken!,
+      }),
+    ).rejects.toThrow(/claimed version|Conflict/i);
+    await store.releaseJob('main', qJob.id, { leaseToken: qClaim!.leaseToken! });
+    const qClaim2 = await store.claimJob('main', { jobId: qJob.id, claimedBy: 'w1' });
     await store.updateQuiz('main', quiz.id, {
       questions: quiz.questions,
       jobId: qJob.id,
-      leaseToken: qClaim!.leaseToken!,
+      leaseToken: qClaim2!.leaseToken!,
     });
     await expect(
-      store.completeJob('main', qJob.id, { leaseToken: qClaim!.leaseToken!, artifactVersion: 3 }),
+      store.completeJob('main', qJob.id, { leaseToken: qClaim2!.leaseToken!, artifactVersion: 3 }),
     ).rejects.toThrow(/unchanged|questions/i);
   });
 
@@ -1292,26 +1337,36 @@ describe('B3 Hardening Round 2 G2: Doc/HTML/JSON file updates and Quiz version b
     });
     await store.recordDecision('main', { title: 'Spec v2', supersedes: d1.id });
 
-    // Repro 1: A -> Temp (non-job) -> A (via job) MUST be rejected by completeJob
+    // Repro 1: A -> Temp (non-job) -> stale v1 claim rejected (P2 #7), and re-claiming at v2 then
+    // reverting to baseVersion content A (via job) MUST still be rejected by completeJob
     const { job: revertJob } = await store.createRefreshJob('main', {
       artifactType: 'media',
       artifactId: doc.id,
     });
     const revertClaim = await store.claimJob('main', { jobId: revertJob.id, claimedBy: 'w-r2-6' });
     await store.updateMedia('main', doc.id, { content: '# Temp Spec' });
+    await expect(
+      store.updateMedia('main', doc.id, {
+        content: '# Original Spec\nDetails v1.',
+        jobId: revertJob.id,
+        leaseToken: revertClaim!.leaseToken,
+      }),
+    ).rejects.toThrow(/claimed version|Conflict/i);
+    await store.releaseJob('main', revertJob.id, { leaseToken: revertClaim!.leaseToken });
+    const revertClaim2 = await store.claimJob('main', { jobId: revertJob.id, claimedBy: 'w-r2-6' });
     await store.updateMedia('main', doc.id, {
       content: '# Original Spec\nDetails v1.',
       jobId: revertJob.id,
-      leaseToken: revertClaim!.leaseToken,
+      leaseToken: revertClaim2!.leaseToken,
     });
     await expect(
       store.completeJob('main', revertJob.id, {
-        leaseToken: revertClaim!.leaseToken,
+        leaseToken: revertClaim2!.leaseToken,
         artifactVersion: 3,
       }),
     ).rejects.toThrow(/unchanged/i);
     await store.completeJob('main', revertJob.id, {
-      leaseToken: revertClaim!.leaseToken,
+      leaseToken: revertClaim2!.leaseToken,
       status: 'failed',
       error: 'aborted after unchanged test',
     });

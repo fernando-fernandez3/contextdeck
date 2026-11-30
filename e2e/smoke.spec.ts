@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { test, expect, type Page } from '@playwright/test';
 
-const PORT = 4460;
-const BASE_URL = `http://127.0.0.1:${PORT}`;
+let PORT = 0;
+let BASE_URL = '';
+let testEnv: NodeJS.ProcessEnv;
 const CLI_ENTRY = path.resolve(process.cwd(), 'packages/cli/dist/index.js');
 const LENS_IDS = ['catchup', 'brief', 'sessions', 'decisions', 'tasks', 'media'] as const;
 
@@ -18,7 +20,7 @@ let bearerToken = '';
 
 function runCli(args: string[]): string {
   return execFileSync(process.execPath, [CLI_ENTRY, ...args], {
-    encoding: 'utf8',
+    encoding: 'utf8', env: testEnv,
   });
 }
 
@@ -85,7 +87,7 @@ async function startCliServer(dir: string): Promise<{ proc: ChildProcess; launch
     const proc = spawn(
       process.execPath,
       [CLI_ENTRY, 'serve', '--dir', dir, '--port', String(PORT), '--host', '127.0.0.1'],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      { stdio: ['ignore', 'pipe', 'pipe'], env: testEnv },
     );
     let stdout = '';
     let stderr = '';
@@ -99,6 +101,8 @@ async function startCliServer(dir: string): Promise<{ proc: ChildProcess; launch
       const match = stdout.match(/Launch URL\s*:\s*(http:\/\/\S+\/auth\?code=\S+)/);
       if (match) {
         clearTimeout(timer);
+        PORT = Number(new URL(match[1]).port);
+        BASE_URL = `http://127.0.0.1:${PORT}`;
         resolve({ proc, launchUrl: match[1] });
       }
     });
@@ -115,6 +119,18 @@ async function startCliServer(dir: string): Promise<{ proc: ChildProcess; launch
 test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
   test.beforeAll(async () => {
     tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'contextdeck-e2e-'));
+    PORT = await new Promise<number>((resolve, reject) => {
+      const probe = net.createServer();
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', () => {
+        const port = (probe.address() as net.AddressInfo).port;
+        probe.close((err) => err ? reject(err) : resolve(port));
+      });
+    });
+    const fixtureHome = path.join(tmpRoot, 'profile');
+    testEnv = { ...process.env, HOME: fixtureHome, CONTEXTDECK_HOME: path.join(fixtureHome, '.contextdeck'),
+      CODEX_HOME: path.join(fixtureHome, '.codex'), CLAUDE_CONFIG_DIR: path.join(fixtureHome, '.claude') };
+    delete testEnv.CONTEXTDECK_DIR;
     runCli(['init', '--demo', '--dir', tmpRoot]);
     const started = await startCliServer(tmpRoot);
     serverProc = started.proc;
@@ -248,8 +264,12 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
     expect(await getCspViolations(desktopPage)).toEqual([]);
     await desktopContext.close();
 
-    // --- Phone 390x844 ---
-    const phoneContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    // --- Phone 390x844 (touch-enabled, P2 #21) ---
+    const phoneContext = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
     const phonePage = await phoneContext.newPage();
     const phoneErrors: string[] = [];
     phonePage.on('console', (msg) => {
@@ -280,6 +300,7 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
       () => window.getComputedStyle(document.body).backgroundColor,
     );
     await phonePage.locator('button[aria-label="More actions"]').click();
+    await expect(phonePage.getByRole('button', { name: 'Annotate Region' })).toBeVisible();
     await expect(phonePage.getByRole('button', { name: 'Copy Context Pack' })).toBeVisible();
     await expect(phonePage.getByRole('button', { name: 'Paste Update' })).toBeVisible();
     await expect(phonePage.getByRole('button', { name: 'Light theme' })).toBeVisible();
@@ -302,6 +323,36 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
         fullPage: false,
       });
     }
+
+    // P2 #21 + P1 #9: Exercise full touch region annotator flow on 390px phone
+    await waitForLensReady(phonePage, 'brief');
+    await phonePage.locator('button[aria-label="More actions"]').click();
+    await phonePage.getByRole('button', { name: 'Annotate Region' }).click();
+    const overlay = phonePage.getByTestId('region-annotator-overlay');
+    await expect(overlay).toBeVisible();
+
+    // Perform a real pointer/touch drag gesture across the viewport
+    const touch = await phoneContext.newCDPSession(phonePage);
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 30, y: 220 }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 340, y: 360 }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await touch.detach();
+
+    const composer = phonePage.getByTestId('annotator-composer');
+    await expect(composer).toBeVisible();
+    const composerRect = await composer.boundingBox();
+    expect(composerRect).not.toBeNull();
+    expect(composerRect!.x).toBeGreaterThanOrEqual(0);
+    expect(composerRect!.x + composerRect!.width).toBeLessThanOrEqual(390);
+    expect(await phonePage.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+
+    // Switch to Note, verify honest disclosure (P1 #9), and submit
+    await composer.getByRole('button', { name: 'Note', exact: true }).click();
+    await expect(composer).toContainText('Board note (no dispatch)');
+    await expect(composer).not.toContainText('Private note');
+    await composer.locator('textarea').fill('Phone 390px touch region note');
+    await composer.getByRole('button', { name: 'Save Note' }).click();
+    await expect(composer).toBeHidden();
 
     expect(phoneErrors).toEqual([]);
     expect(await getCspViolations(phonePage)).toEqual([]);

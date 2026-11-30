@@ -11,8 +11,12 @@ import {
   generateContextPack,
   initGlobalWorkspacePointer,
   neutralizeUntrustedDelimiters,
+  removeBoardBinding,
+  resolveTrustedRunnerConfig,
   resolveWorkspace,
+  saveBoardBinding,
   seedDemoBoard,
+  trustRunnerConfig,
   trustWorkerConfig,
   updateGlobalWorkspacePointerBoard,
   validateBoardSlug,
@@ -218,12 +222,24 @@ program
     console.log(`  Workspace    : ${store.deckDir}`);
     console.log(`  Tip          : Launch URL is single-use (120s). Run \`cdeck open\` anytime for a new one.`);
 
+    let shuttingDown = false;
     const shutdown = async () => {
-      await srv.close();
-      process.exit(0);
+      if (shuttingDown) return;
+      shuttingDown = true;
+      try {
+        await srv.close();
+        process.exit(0);
+      } catch (err) {
+        console.error('Error during ContextDeck shutdown:', err);
+        process.exit(1);
+      }
     };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
+    process.once('SIGINT', () => {
+      void shutdown();
+    });
+    process.once('SIGTERM', () => {
+      void shutdown();
+    });
   });
 
 program
@@ -412,6 +428,42 @@ boardCmd
     console.log(`Switched default board to "${validSlug}".`);
   });
 
+boardCmd
+  .command('bind <slug> <projectPath>')
+  .description('Bind a board slug to a trusted local project root in ~/.contextdeck/bindings.yaml')
+  .option('-d, --dir <path>', 'Workspace directory (required unless --global is passed)')
+  .option('--global', 'Bind globally by board slug instead of scoping to the current workspace', false)
+  .action(async (slug: string, projectPath: string, opts) => {
+    // P1 #2: Never silently fall back to a global binding on a failed workspace lookup.
+    const deckDir = opts.global ? undefined : resolveStore(opts.dir).store.deckDir;
+    const res = await saveBoardBinding({
+      boardSlug: slug,
+      projectPath,
+      deckDir,
+    });
+    console.log(`Bound board "${res.boardSlug}" -> ${res.projectRoot}`);
+    console.log(`  bindings: ${res.bindingsPath}`);
+    if (res.workspaceKey) {
+      console.log(`  scope   : ${res.workspaceKey}`);
+    }
+  });
+
+boardCmd
+  .command('unbind <slug>')
+  .description('Remove a user-local board-to-project binding from ~/.contextdeck/bindings.yaml')
+  .option('-d, --dir <path>', 'Workspace directory (required unless --global is passed)')
+  .option('--global', 'Remove a global slug binding instead of a workspace-scoped binding', false)
+  .action(async (slug: string, opts) => {
+    // Round 3 P2: Never silently convert a failed workspace lookup into a global unbind.
+    const deckDir = opts.global ? undefined : resolveStore(opts.dir).store.deckDir;
+    const res = await removeBoardBinding({ boardSlug: slug, deckDir });
+    console.log(
+      res.removed
+        ? `Removed ${opts.global ? 'global' : 'workspace'} binding for board "${slug}" from ${res.bindingsPath}`
+        : `No ${opts.global ? 'global' : 'workspace'} binding found for board "${slug}".`,
+    );
+  });
+
 // Session subcommands
 const sessionCmd = program.command('session').description('Register or sync agent sessions');
 sessionCmd
@@ -590,33 +642,40 @@ mediaCmd
       }
     }
     let chapters: Array<{ timeSec: number; title: string }> | undefined;
-    let durationSec = opts.duration ? Number.parseFloat(String(opts.duration)) : undefined;
+    const parseDuration = (value: unknown): number => {
+      const number = typeof value === 'number' ? value : Number(String(value));
+      if (!Number.isFinite(number) || number <= 0) throw new Error('Duration must be a positive finite number.');
+      return number;
+    };
+    let durationSec = opts.duration !== undefined ? parseDuration(opts.duration) : undefined;
 
     if (opts.chapters) {
-      const parsed = JSON.parse(await fs.readFile(path.resolve(opts.chapters), 'utf8'));
-      if (Array.isArray(parsed)) {
-        chapters = parsed.map((c: Record<string, unknown>) => ({
-          timeSec: Math.round(Number(c.timeSec ?? c.start ?? 0) * 10) / 10,
-          title: String(c.title ?? c.label ?? 'Chapter'),
-        }));
-      } else if (parsed && Array.isArray(parsed.scenes)) {
-        chapters = parsed.scenes.map((s: Record<string, unknown>) => ({
-          timeSec: Math.round(Number(s.start ?? s.timeSec ?? 0) * 10) / 10,
-          title: String(s.label ?? s.title ?? s.id ?? 'Scene'),
-        }));
-        if (!durationSec && typeof parsed.total_duration === 'number') {
-          durationSec = Math.round(parsed.total_duration);
-        }
-        if (!transcript) {
-          transcript = parsed.scenes
-            .map((s: Record<string, unknown>) => {
-              const start = Number(s.start ?? 0);
-              const m = Math.floor(start / 60);
-              const sec = String(Math.floor(start % 60)).padStart(2, '0');
-              return `[${m}:${sec}] ${String(s.label ?? s.id ?? '')}\n${String(s.narration ?? '')}`.trim();
-            })
-            .join('\n\n');
-        }
+      const parsed: unknown = JSON.parse(await fs.readFile(path.resolve(opts.chapters), 'utf8'));
+      const sceneDoc = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown> : null;
+      const input = Array.isArray(parsed) ? parsed : sceneDoc?.scenes;
+      if (!Array.isArray(input)) throw new Error('Chapter file must contain an array or a scenes array.');
+      const normalized = input.map((item: unknown) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid chapter entry.');
+        const entry = item as Record<string, unknown>;
+        const timeSec = Number(entry.timeSec ?? entry.start ?? 0);
+        if (!Number.isFinite(timeSec) || timeSec < 0) throw new Error('Chapter time must be a nonnegative finite number.');
+        return {
+          timeSec: Math.round(timeSec * 10) / 10,
+          title: String(entry.title ?? entry.label ?? entry.id ?? 'Chapter'),
+          narration: String(entry.narration ?? ''),
+        };
+      });
+      chapters = normalized.map(({ timeSec, title }) => ({ timeSec, title }));
+      if (durationSec === undefined && sceneDoc?.total_duration !== undefined) {
+        durationSec = parseDuration(sceneDoc.total_duration);
+      }
+      if (!transcript && sceneDoc) {
+        transcript = normalized.map(({ timeSec, title, narration }) => {
+          const minutes = Math.floor(timeSec / 60);
+          const seconds = String(Math.floor(timeSec % 60)).padStart(2, '0');
+          return `[${minutes}:${seconds}] ${title}\n${narration}`.trim();
+        }).join('\n\n');
       }
     }
 
@@ -959,6 +1018,38 @@ workerCmd
     console.log(`Trusted worker config: ${res.configPath}`);
     console.log(`  sha256  : ${res.sha256}`);
     console.log(`  handlers: ${res.handlers.length > 0 ? res.handlers.join(', ') : '(none)'}`);
+  });
+
+const runnerCmd = program
+  .command('runner')
+  .description('Manage opt-in user-local CLI runner trust (~/.contextdeck/runners.yaml)');
+
+runnerCmd
+  .command('trust')
+  .description('Review and trust the current ~/.contextdeck/runners.yaml local runner configuration')
+  .action(async () => {
+    const res = await trustRunnerConfig();
+    console.log(`Trusted runner config: ${res.configPath}`);
+    console.log(`  sha256 : ${res.sha256}`);
+    console.log(`  enabled: ${res.enabled}`);
+    console.log(`  runners: ${res.runners.length > 0 ? res.runners.join(', ') : '(none)'}`);
+  });
+
+runnerCmd
+  .command('status')
+  .description('Show whether user-local CLI runners are configured and trusted')
+  .action(async () => {
+    const res = await resolveTrustedRunnerConfig();
+    if (!res.trusted || !res.enabled) {
+      console.log(`Local runners: DISABLED (${res.reason})`);
+      return;
+    }
+    const enabledRunners = Object.entries(res.loaded.config.runners)
+      .filter(([, cfg]) => cfg?.enabled)
+      .map(([name]) => name);
+    console.log(`Local runners: TRUSTED & ENABLED (${res.loaded.configPath})`);
+    console.log(`  sha256 : ${res.loaded.sha256}`);
+    console.log(`  runners: ${enabledRunners.length > 0 ? enabledRunners.join(', ') : '(none)'}`);
   });
 
 // Setup harness adapters

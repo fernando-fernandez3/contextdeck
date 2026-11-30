@@ -5,6 +5,7 @@ import { defineConfig } from 'vitest/config';
 // once under a loaded --maxWorkers=2 run (council r4), so give I/O-bound tests a realistic budget.
 export default defineConfig({
   test: {
+    maxWorkers: 2,
     include: ['test/**/*.test.ts'],
     testTimeout: 30_000,
     hookTimeout: 30_000,

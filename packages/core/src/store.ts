@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createReadStream, existsSync, type Dirent } from 'node:fs';
+import fsSync, { createReadStream, existsSync, type Dirent } from 'node:fs';
 import yaml from 'js-yaml';
 import chokidar, { type FSWatcher } from 'chokidar';
 import type { ZodType, ZodTypeDef } from 'zod';
@@ -117,10 +117,28 @@ import {
 import {
   assertContainedPath,
   assertContainedPathSync,
+  assertExactContainedPath,
+  assertExactContainedPathSync,
   canonicalizePath,
   canonicalizePathSync,
+  isPathInside,
 } from './paths.js';
-import { CONTEXTDECK_DIR_NAME, readGlobalWorkspacePointerBoard } from './workspace.js';
+import {
+  normalizeHarnessName,
+  parseSessionExternalRef,
+  resolveTrustedProjectRoot,
+  sameSessionExternalRef,
+} from './runner-config.js';
+import {
+  classifyProcessGroupIdentitySync,
+  readProcessGroupIdentitySync,
+  terminateProcessGroup,
+} from './process.js';
+import {
+  CONTEXTDECK_DIR_NAME,
+  readGlobalWorkspacePointerBoard,
+  resolveContextDeckHome,
+} from './workspace.js';
 import { routeBoardForCwd, validateBoardParentHierarchy } from './routing.js';
 import { parseFrontmatter, stringifyFrontmatter } from './markdown.js';
 import {
@@ -198,6 +216,8 @@ export interface ContextDeckStoreOptions {
   /** Path to `.contextdeck.yaml` pointer in global mode so default board changes are observed dynamically (R2-7). */
   pointerPath?: string;
   maxMediaBytes?: number;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
 }
 
 export interface WatchOptions {
@@ -371,7 +391,98 @@ export function scoreQuizAttempt(
   return { score, total, percentage };
 }
 
+/**
+ * Verify that `events` contains contiguous revision coverage for every integer revision
+ * in `(afterRevision, targetRevision]`. Used to fail closed on missing or partial `events.jsonl`
+ * history during optimistic-lock conflict checks and session cursor acknowledgements (P1 #5).
+ */
+export function checkEventRevisionCoverage(
+  events: ReadonlyArray<{ revision: number }>,
+  afterRevision: number,
+  targetRevision: number,
+): { complete: boolean; missingRevisions: number[] } {
+  if (targetRevision <= afterRevision) {
+    return { complete: true, missingRevisions: [] };
+  }
+  const present = new Set<number>();
+  for (const ev of events) {
+    if (ev.revision > afterRevision && ev.revision <= targetRevision) {
+      present.add(ev.revision);
+    }
+  }
+  const missingRevisions: number[] = [];
+  for (let r = afterRevision + 1; r <= targetRevision; r += 1) {
+    if (!present.has(r)) {
+      missingRevisions.push(r);
+      if (missingRevisions.length >= 20) break;
+    }
+  }
+  return { complete: missingRevisions.length === 0, missingRevisions };
+}
+
+/**
+ * Reject a symlinked `.contextdeck` deck directory BEFORE canonicalization (P1 #3).
+ * If `canonicalProjectRoot` is supplied and `rawDeckDir` is lexically inside it, also rejects
+ * any intermediate symbolic link segment between `canonicalProjectRoot` and `rawDeckDir`.
+ */
+function assertDeckDirNotSymlinkSync(
+  rawDeckDir: string,
+  canonicalProjectRoot?: string,
+  rawProjectRoot?: string,
+): void {
+  const resolvedDeck = path.resolve(rawDeckDir);
+  let walkBase: string | undefined;
+  let relToWalk: string | undefined;
+  if (canonicalProjectRoot && isPathInside(canonicalProjectRoot, resolvedDeck, false)) {
+    walkBase = canonicalProjectRoot;
+    relToWalk = path.relative(canonicalProjectRoot, resolvedDeck);
+  } else if (rawProjectRoot && canonicalProjectRoot) {
+    const resolvedProjectRoot = path.resolve(rawProjectRoot);
+    if (isPathInside(resolvedProjectRoot, resolvedDeck, false)) {
+      walkBase = canonicalProjectRoot;
+      relToWalk = path.relative(resolvedProjectRoot, resolvedDeck);
+    }
+  }
+  if (walkBase && relToWalk) {
+    const segments = relToWalk.split(path.sep).filter(Boolean);
+    let cur = walkBase;
+    for (const seg of segments) {
+      cur = path.join(cur, seg);
+      try {
+        const st = fsSync.lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new SecurityError(
+            `Access denied: workspace deck path "${cur}" must be a regular directory, not a symbolic link.`,
+          );
+        }
+      } catch (err) {
+        if (err instanceof SecurityError) throw err;
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          break;
+        }
+        throw err;
+      }
+    }
+    return;
+  }
+
+  try {
+    const st = fsSync.lstatSync(resolvedDeck);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new SecurityError(
+        `Access denied: workspace deck directory "${resolvedDeck}" must be a regular directory, not a symbolic link.`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err;
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
+  }
+}
+
 export class ContextDeckStore {
+  public readonly instanceId: string = crypto.randomBytes(12).toString('hex');
   public readonly rootDir: string;
   public readonly projectRoot?: string;
   public readonly deckDir: string;
@@ -383,9 +494,39 @@ export class ContextDeckStore {
   public readonly pointerPath?: string;
   private _defaultBoardHint?: string;
   public readonly maxMediaBytes: number;
+  private runtimeEnv?: NodeJS.ProcessEnv;
+  private runtimeHomeDir?: string;
+  private readonly commitListeners = new Set<
+    (info: {
+      boardSlug: string;
+      revision: number;
+      events: BoardEvent[];
+      eventKinds: string[];
+    }) => void
+  >();
+  private readonly lastMirrorRevisionByBoard = new Map<string, number>();
+
+  public setRuntimeContext(options: { env?: NodeJS.ProcessEnv; homeDir?: string }): void {
+    if (options.env !== undefined) this.runtimeEnv = options.env;
+    if (options.homeDir !== undefined) this.runtimeHomeDir = options.homeDir;
+  }
 
   public get defaultBoardHint(): string | undefined {
     return this._defaultBoardHint;
+  }
+
+  public onCommit(
+    listener: (info: {
+      boardSlug: string;
+      revision: number;
+      events: BoardEvent[];
+      eventKinds: string[];
+    }) => void,
+  ): () => void {
+    this.commitListeners.add(listener);
+    return () => {
+      this.commitListeners.delete(listener);
+    };
   }
 
   constructor(rootDirOrOptions: string | ContextDeckStoreOptions) {
@@ -393,13 +534,18 @@ export class ContextDeckStore {
       const canonicalRoot = canonicalizePathSync(path.resolve(rootDirOrOptions));
       this.projectRoot = canonicalRoot;
       this.rootDir = canonicalRoot;
-      this.deckDir = canonicalizePathSync(path.join(canonicalRoot, CONTEXTDECK_DIR_NAME));
+      const rawDeckDir = path.join(canonicalRoot, CONTEXTDECK_DIR_NAME);
+      assertDeckDirNotSymlinkSync(rawDeckDir, canonicalRoot);
+      this.deckDir = canonicalizePathSync(rawDeckDir);
       this.maxMediaBytes = DEFAULT_MAX_MEDIA_BYTES;
     } else {
-      this.deckDir = canonicalizePathSync(path.resolve(rootDirOrOptions.deckDir));
-      this.projectRoot = rootDirOrOptions.projectRoot
+      const canonicalProjectRoot = rootDirOrOptions.projectRoot
         ? canonicalizePathSync(path.resolve(rootDirOrOptions.projectRoot))
         : undefined;
+      const rawDeckDir = path.resolve(rootDirOrOptions.deckDir);
+      assertDeckDirNotSymlinkSync(rawDeckDir, canonicalProjectRoot, rootDirOrOptions.projectRoot);
+      this.deckDir = canonicalizePathSync(rawDeckDir);
+      this.projectRoot = canonicalProjectRoot;
       this.rootDir = this.projectRoot ?? path.dirname(this.deckDir);
       this.pointerPath = rootDirOrOptions.pointerPath
         ? canonicalizePathSync(path.resolve(rootDirOrOptions.pointerPath))
@@ -408,6 +554,8 @@ export class ContextDeckStore {
         ? validateBoardSlug(rootDirOrOptions.defaultBoard, 'defaultBoard')
         : undefined;
       this.maxMediaBytes = rootDirOrOptions.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
+      this.runtimeEnv = rootDirOrOptions.env;
+      this.runtimeHomeDir = rootDirOrOptions.homeDir;
     }
     this.runtimeDir = path.join(this.deckDir, '.runtime');
     this.boardsDir = path.join(this.deckDir, 'boards');
@@ -461,7 +609,7 @@ export class ContextDeckStore {
   private async safeBoardFilePath(slug: string, ...segments: string[]): Promise<string> {
     const boardDir = this.boardPath(slug);
     const target = path.join(boardDir, ...segments);
-    return assertContainedPath(boardDir, target, {
+    return assertExactContainedPath(boardDir, target, {
       label: segments.join('/'),
     });
   }
@@ -806,6 +954,9 @@ export class ContextDeckStore {
       status: meta.status,
       summary: meta.summary,
       focusFiles: meta.focusFiles,
+      source: meta.source ?? 'manual',
+      model: meta.model ?? null,
+      branchReason: meta.branchReason ?? null,
       createdAt: meta.createdAt,
       updatedAt: meta.updatedAt,
     });
@@ -870,7 +1021,14 @@ export class ContextDeckStore {
 
       for (const file of files) {
         assertActive();
-        const legacyPath = await assertContainedPath(safeDir, path.join(safeDir, file), {
+        const rawCandidate = path.join(safeDir, file);
+        const entryStat = await fs.lstat(rawCandidate).catch(() => null);
+        if (!entryStat || entryStat.isSymbolicLink() || !entryStat.isFile()) {
+          throw new SecurityError(
+            `Access denied: legacy session "${file}" must be a regular file, not a symbolic link.`,
+          );
+        }
+        const legacyPath = await assertExactContainedPath(safeDir, rawCandidate, {
           label: `legacy session ${file}`,
         });
         let parsed: LegacySessionFile | null;
@@ -899,6 +1057,9 @@ export class ContextDeckStore {
             status: parsed.status,
             summary: parsed.summary,
             focusFiles: parsed.focusFiles,
+            source: parsed.source ?? 'manual',
+            ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+            ...(parsed.branchReason !== undefined ? { branchReason: parsed.branchReason } : {}),
             createdAt: parsed.createdAt,
             updatedAt: parsed.updatedAt,
           });
@@ -997,7 +1158,13 @@ export class ContextDeckStore {
 
       for (const rec of group) {
         assertActive();
-        await fs.rm(rec.legacyPath, { force: true });
+        const verifiedPath = await assertExactContainedPath(rec.safeDir, rec.legacyPath, {
+          label: `legacy session ${path.basename(rec.legacyPath)}`,
+        });
+        const delStat = await fs.lstat(verifiedPath).catch(() => null);
+        if (delStat && !delStat.isSymbolicLink() && delStat.isFile()) {
+          await fs.rm(verifiedPath, { force: true });
+        }
       }
     }
 
@@ -1122,7 +1289,7 @@ export class ContextDeckStore {
         );
       }
       const cfg = await readYamlStrict(boardYaml, BoardConfigSchema);
-      if (cfg) configs.push(cfg);
+      if (cfg && cfg.slug === entry.name) configs.push(cfg);
     }
     return configs.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
@@ -1354,7 +1521,14 @@ export class ContextDeckStore {
   ): Promise<T> {
     const validActor = parseStrict(ActorSchema, actor, 'actor');
 
-    return withWorkspaceLock(
+    let committedInfo: {
+      boardSlug: string;
+      revision: number;
+      events: BoardEvent[];
+      eventKinds: string[];
+    } | null = null;
+
+    const mutationResult = await withWorkspaceLock(
       this.runtimeDir,
       async (assertActive) => {
         await this.migrateLegacySessionsUnlocked(assertActive);
@@ -1374,6 +1548,7 @@ export class ContextDeckStore {
         > = {};
         const stagedWrites: StagedWrite[] = [];
         const eventsToAppend: TxnEventEntry[] = [];
+        const recordedEvents: BoardEvent[] = [];
         const afterCommitHooks: Array<() => Promise<void>> = [];
 
         const tx: MutationContext = {
@@ -1414,6 +1589,7 @@ export class ContextDeckStore {
               summary: evInput.summary,
               details: evInput.details,
             });
+            recordedEvents.push(ev);
             eventsToAppend.push({
               eventsPath: toDeckRelativePath(this.deckDir, eventsPath),
               eventId: ev.id,
@@ -1562,11 +1738,53 @@ export class ContextDeckStore {
           assertActive();
           await hook();
         }
+        if (recordedEvents.length > 0 || configDirty) {
+          committedInfo = {
+            boardSlug: slug,
+            revision: currentRevision,
+            events: recordedEvents,
+            eventKinds: recordedEvents.map((e) => e.kind),
+          };
+        }
         return result;
       },
       this.deckDir,
       lockOptions,
     );
+
+    if (committedInfo !== null) {
+      const info: {
+        boardSlug: string;
+        revision: number;
+        events: BoardEvent[];
+        eventKinds: string[];
+      } = committedInfo;
+      const shouldRefreshMirror = info.eventKinds.some(
+        (kind) =>
+          kind.startsWith('decision.') ||
+          kind.startsWith('brief.') ||
+          kind.startsWith('task.') ||
+          kind.startsWith('diagram.') ||
+          kind.startsWith('media.') ||
+          kind.startsWith('quiz.') ||
+          kind.startsWith('annotation.') ||
+          kind.startsWith('session.') ||
+          kind === 'board.updated' ||
+          kind === 'context_update.applied',
+      );
+      if (shouldRefreshMirror && !process.env.CONTEXTDECK_FAULT) {
+        await this.writeLiveContextMirror(info.boardSlug).catch(() => {});
+      }
+      for (const listener of this.commitListeners) {
+        try {
+          listener(info);
+        } catch {
+          // isolate commit listener errors
+        }
+      }
+    }
+
+    return mutationResult;
   }
 
   public async readBoardConfig(slug: string): Promise<BoardConfig> {
@@ -1576,7 +1794,48 @@ export class ContextDeckStore {
     if (!cfg) {
       throw new NotFoundError(`Board "${validSlug}" does not exist.`);
     }
+    if (cfg.slug !== validSlug) {
+      throw new CorruptDataError(
+        `Board config slug mismatch in "${cfgPath}": expected "${validSlug}", found "${cfg.slug}".`,
+      );
+    }
     return cfg;
+  }
+
+  /**
+   * Synchronously read initial `(slug -> revision)` baselines for all valid boards at server
+   * startup BEFORE attaching the file watcher (prevents startup-seeding vs watcher races while
+   * isolating malformed sibling boards and ignoring mismatched `cfg.slug !== dirName`).
+   */
+  public readInitialBoardRevisionsSync(): Map<string, number> {
+    const revisions = new Map<string, number>();
+    if (!this.isInitialized()) return revisions;
+    let entries: Dirent[];
+    try {
+      entries = fsSync.readdirSync(this.boardsDir, { withFileTypes: true });
+    } catch {
+      return revisions;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      try {
+        const validSlug = validateBoardSlug(entry.name);
+        const cfgPath = assertExactContainedPathSync(
+          this.boardsDir,
+          path.join(this.boardsDir, validSlug, 'board.yaml'),
+          { label: `board ${validSlug} config` },
+        );
+        const raw = fsSync.readFileSync(cfgPath, 'utf8');
+        const loaded = yaml.load(raw);
+        const parsed = BoardConfigSchema.safeParse(loaded);
+        if (parsed.success && parsed.data.slug === validSlug) {
+          revisions.set(validSlug, parsed.data.revision);
+        }
+      } catch {
+        // isolate unreadable/corrupt sibling boards without affecting healthy boards
+      }
+    }
+    return revisions;
   }
 
   private static fastParseBoardEvent(parsedJson: unknown, eventsPath: string): BoardEvent {
@@ -1654,6 +1913,7 @@ export class ContextDeckStore {
     slug: string,
     afterRevision: number,
     maxRevision?: number,
+    options?: { requireFile?: boolean },
   ): Promise<BoardEvent[]> {
     const validSlug = validateBoardSlug(slug);
     const eventsPath = await this.safeBoardFilePath(validSlug, 'events.jsonl');
@@ -1661,7 +1921,7 @@ export class ContextDeckStore {
     try {
       fh = await fs.open(eventsPath, 'r');
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT' && !options?.requireFile) {
         return [];
       }
       throw err;
@@ -1926,11 +2186,16 @@ export class ContextDeckStore {
       wsYamlEntries.map(async (entry) => {
         const candidatePath = path.join(canonicalSessionsDir, entry.name);
         // Fast path for non-symlink regular files inside already-canonicalized sessions dir;
-        // any symlink or unusual entry still goes through full assertContainedPath!
+        // any symlink or unusual entry must pass exact canonical identity (no in-dir symlink aliases!).
+        if (entry.isSymbolicLink()) {
+          throw new SecurityError(
+            `Access denied: session "${entry.name}" must be a regular file, not a symbolic link.`,
+          );
+        }
         const filePath =
-          entry.isFile() && !entry.isSymbolicLink()
+          entry.isFile()
             ? candidatePath
-            : await assertContainedPath(canonicalSessionsDir, candidatePath, {
+            : await assertExactContainedPath(canonicalSessionsDir, candidatePath, {
                 label: `session ${entry.name}`,
               });
         try {
@@ -1970,7 +2235,14 @@ export class ContextDeckStore {
       const legacyFiles = await listFilesStrict(safeDir, '.yaml');
       const legacyResults = await Promise.all(
         legacyFiles.map(async (file) => {
-          const filePath = await assertContainedPath(safeDir, path.join(safeDir, file), {
+          const rawCandidate = path.join(safeDir, file);
+          const lstatInfo = await fs.lstat(rawCandidate).catch(() => null);
+          if (!lstatInfo || lstatInfo.isSymbolicLink() || !lstatInfo.isFile()) {
+            throw new SecurityError(
+              `Access denied: legacy session "${file}" must be a regular file, not a symbolic link.`,
+            );
+          }
+          const filePath = await assertExactContainedPath(safeDir, rawCandidate, {
             label: `legacy session ${file}`,
           });
           try {
@@ -2030,10 +2302,15 @@ export class ContextDeckStore {
     return this.hydrateSession(raw, boardForCursor ?? raw.board, cursor);
   }
 
-  public async findSessionByExternalRef(externalRef: string): Promise<Session | null> {
+  public async findSessionByExternalRef(
+    externalRef: string,
+    harness?: string,
+  ): Promise<Session | null> {
     if (!externalRef) return null;
     const all = await this.listAllRawSessions();
-    const match = all.find((s) => s.externalRef === externalRef);
+    const match = all.find((s) =>
+      sameSessionExternalRef(s.externalRef, s.harness, externalRef, harness),
+    );
     if (!match) return null;
     const cursor = await this.readSessionCursor(match.id);
     return this.hydrateSession(match, match.board, cursor);
@@ -2278,7 +2555,7 @@ export class ContextDeckStore {
     const out: Annotation[] = [];
     for (const file of files) {
       try {
-        const filePath = await assertContainedPath(dir, path.join(dir, file), {
+        const filePath = await assertExactContainedPath(dir, path.join(dir, file), {
           label: `annotation ${file}`,
         });
         const raw = await readFileStrict(filePath);
@@ -2332,23 +2609,37 @@ export class ContextDeckStore {
     });
   }
 
+  private async readBackfillJobsStrict(slug: string): Promise<BackfillJob[]> {
+    const filePath = await this.safeBoardFilePath(slug, 'backfill', 'jobs.json');
+    const raw = await readFileStrict(filePath);
+    if (raw === null) return [];
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch (err) {
+      throw new CorruptDataError(
+        `Corrupt backfill jobs file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!Array.isArray(parsedJson)) {
+      throw new CorruptDataError(`Invalid backfill jobs file "${filePath}": expected JSON array.`);
+    }
+    const out: BackfillJob[] = [];
+    for (let i = 0; i < parsedJson.length; i += 1) {
+      const parsed = BackfillJobSchema.safeParse(parsedJson[i]);
+      if (!parsed.success) {
+        throw new CorruptDataError(
+          `Invalid backfill job entry #${i} in "${filePath}": ${formatZodError(parsed.error)}`,
+        );
+      }
+      out.push(parsed.data);
+    }
+    return out.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  }
+
   public async listBackfillJobs(boardSlug?: string): Promise<BackfillJob[]> {
     const slug = await this.resolveBoardSlug(boardSlug);
-    const filePath = await this.safeBoardFilePath(slug, 'backfill', 'jobs.json');
-    try {
-      const raw = await readFileStrict(filePath);
-      if (raw === null) return [];
-      const arr = JSON.parse(raw);
-      if (!Array.isArray(arr)) return [];
-      const out: BackfillJob[] = [];
-      for (const item of arr) {
-        const parsed = BackfillJobSchema.safeParse(item);
-        if (parsed.success) out.push(parsed.data);
-      }
-      return out.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
-    } catch {
-      return [];
-    }
+    return this.readBackfillJobsStrict(slug);
   }
 
   public async upsertBackfillJob(
@@ -2363,10 +2654,11 @@ export class ContextDeckStore {
         assertActive();
         const dir = await this.safeBoardFilePath(slug, 'backfill');
         await ensureDir(dir);
-        const jobsPath = await assertContainedPath(dir, path.join(dir, 'jobs.json'), {
+        const jobsPath = await assertExactContainedPath(dir, path.join(dir, 'jobs.json'), {
           label: 'backfill jobs.json',
         });
-        const list = await this.listBackfillJobs(slug);
+        // P2 #17: Fail loudly on corrupt jobs.json instead of silently overwriting history with [].
+        const list = await this.readBackfillJobsStrict(slug);
         const filtered = list.filter((j) => j.id !== validated.id);
         const next = [validated, ...filtered].slice(0, 40);
         await atomicWriteFile(jobsPath, `${JSON.stringify(next, null, 2)}\n`);
@@ -2376,108 +2668,786 @@ export class ContextDeckStore {
     );
   }
 
-  public async writeLiveContextMirror(boardSlug?: string): Promise<string[]> {
-    const slug = await this.resolveBoardSlug(boardSlug);
-    const snap = await this.getSnapshot(slug);
-    const accepted = snap.decisions.filter((d) => d.status === 'accepted');
-    const superseded = snap.decisions.filter((d) => d.status === 'superseded');
-    const openTasks = snap.tasks.filter((t) => t.column !== 'done');
-    const recentQa = snap.annotations.filter((a) => a.kind === 'question' && a.response).slice(0, 5);
-    const activeSessions = snap.sessions.filter((s) => s.status === 'active' || s.status === 'paused');
+  private static isProcessAlive(pid: number | undefined): boolean {
+    if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+    if (pid === process.pid) return true;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'EPERM';
+    }
+  }
 
-    const lines: string[] = [
-      `# ContextDeck Live Context - ${snap.config.title}`,
-      `> Board: \`${snap.config.slug}\` | Revision: **r${snap.config.revision}** | Updated: ${snap.config.updatedAt}`,
-      `> Auto-generated by ContextDeck. Sibling agent sessions read this file to stay aligned without copy/paste.`,
-      '',
-    ];
+  public static computeAcceptedDecisionDigest(decisions: Decision[]): string {
+    const canonical = decisions
+      .filter((d) => d.status === 'accepted')
+      .map((d) => `${d.id}|${d.title}|${d.summary}|${d.rationale}|${d.updatedAt}`)
+      .sort()
+      .join('\n');
+    return ContextDeckStore.sha256Hex(canonical);
+  }
 
-    if (snap.briefDepth.length > 0) {
-      lines.push('## At a Glance');
-      for (const sec of snap.briefDepth) {
-        lines.push(`### ${sec.title}`);
-        for (const bullet of sec.glance) lines.push(`- ${bullet}`);
+  /**
+   * Mark any abandoned `running` or `queued` backfill jobs whose owner process is no longer alive
+   * as interrupted on server startup (P2 #17 — safe when multiple servers run concurrently).
+   */
+  public async reconcileStaleBackfillJobs(reason = 'Interrupted by server restart'): Promise<number> {
+    if (!this.isInitialized()) return 0;
+    return withWorkspaceLock(
+      this.runtimeDir,
+      async (assertActive) => {
+        assertActive();
+        // Round 7 P2: Enumerate valid boards fault-tolerantly so one corrupt sibling board
+        // never blocks startup reconciliation of healthy boards.
+        const boardSlugs = Array.from(this.readInitialBoardRevisionsSync().keys());
+        let reconciled = 0;
+        const finishedAt = nowIso();
+        for (const slug of boardSlugs) {
+          assertActive();
+          let list: BackfillJob[];
+          try {
+            list = await this.readBackfillJobsStrict(slug);
+          } catch {
+            // Do not overwrite corrupt jobs.json during startup reconciliation
+            continue;
+          }
+          let changed = false;
+          const next = list.map((job) => {
+            if (job.status === 'running' || job.status === 'queued') {
+              const deadPid = !ContextDeckStore.isProcessAlive(job.ownerPid);
+              const reusedSamePid =
+                job.ownerPid === process.pid && job.ownerInstanceId !== this.instanceId;
+              const startTimeMismatch =
+                !deadPid &&
+                job.ownerPid !== undefined &&
+                typeof job.ownerStartTime === 'string' &&
+                job.ownerStartTime.length > 0 &&
+                readProcessGroupIdentitySync(job.ownerPid)?.startTime !== job.ownerStartTime;
+              if (deadPid || reusedSamePid || startTimeMismatch) {
+                changed = true;
+                reconciled += 1;
+                return BackfillJobSchema.parse({
+                  ...job,
+                  status: 'error',
+                  error: (job.error || reason).slice(0, 1900),
+                  finishedAt,
+                });
+              }
+            }
+            return job;
+          });
+          if (changed) {
+            const dir = await this.safeBoardFilePath(slug, 'backfill');
+            await ensureDir(dir);
+            const jobsPath = await assertExactContainedPath(dir, path.join(dir, 'jobs.json'), {
+              label: 'backfill jobs.json',
+            });
+            await atomicWriteFile(jobsPath, `${JSON.stringify(next, null, 2)}\n`);
+          }
+        }
+        return reconciled;
+      },
+      this.deckDir,
+    );
+  }
+
+  /**
+   * User-private per-workspace runtime directory under `~/.contextdeck/runtime/<workspaceHash>` (P1 #3).
+   * Never trusts checkout-local files inside `.contextdeck/.runtime` as OS process signaling authority
+   * or backfill scheduling cursor authority.
+   */
+  public getWorkspaceRuntimeHashSync(): string {
+    return ContextDeckStore.sha256Hex(canonicalizePathSync(this.deckDir)).slice(0, 32);
+  }
+
+  private getPrivateRuntimeDirSync(create = false): string {
+    const home = resolveContextDeckHome({
+      env: this.runtimeEnv,
+      homeDir: this.runtimeHomeDir,
+    });
+    const runtimeRoot = path.join(home, 'runtime');
+    const wsDir = path.join(runtimeRoot, this.getWorkspaceRuntimeHashSync());
+    const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+
+    const ensureSafePrivateDir = (dirPath: string): string => {
+      let st: fsSync.Stats | null = null;
+      try {
+        st = fsSync.lstatSync(dirPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
       }
-      lines.push('');
-    } else if (snap.brief.trim()) {
-      lines.push('## Brief', snap.brief.trim().slice(0, 1200), '');
-    }
-
-    lines.push(`## Governing Decisions (${accepted.length} accepted)`);
-    for (const d of accepted) {
-      lines.push(`- **${d.id} - ${d.title}**: ${d.summary || '(accepted)'}`);
-    }
-    if (superseded.length > 0) {
-      lines.push('', '## Superseded (DO NOT USE)');
-      for (const d of superseded) {
-        lines.push(`- ~~${d.id} - ${d.title}~~ -> replaced by **${d.supersededBy ?? 'newer decision'}**`);
+      if (!st) {
+        if (!create) return dirPath;
+        fsSync.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+        st = fsSync.lstatSync(dirPath);
       }
-    }
-    lines.push('');
-
-    if (openTasks.length > 0) {
-      lines.push(`## Open Work (${openTasks.length})`);
-      for (const t of openTasks.slice(0, 8)) {
-        lines.push(`- [${t.column}] **${t.title}** (${t.priority}, @${t.assignee})`);
-      }
-      lines.push('');
-    }
-
-    if (activeSessions.length > 0) {
-      lines.push(`## Active Sibling Sessions (${activeSessions.length})`);
-      for (const s of activeSessions) {
-        lines.push(
-          `- **${s.title}** (${s.harness}, ${s.status}${s.branchReason ? `, ${s.branchReason}` : ''}) - synced r${s.lastSyncedRevision}/${snap.config.revision}`,
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new SecurityError(
+          `Access denied: user-private runtime directory "${dirPath}" must be a regular directory, not a symbolic link.`,
         );
       }
-      lines.push('');
-    }
-
-    if (recentQa.length > 0) {
-      lines.push('## Recent Q&A');
-      for (const qa of recentQa) {
-        lines.push(`- **Q:** ${qa.prompt}`, `  **A:** ${qa.response.replace(/\s+/g, ' ').slice(0, 220)}`);
+      if (myUid !== null && st.uid !== myUid) {
+        throw new SecurityError(
+          `Access denied: user-private runtime directory "${dirPath}" is not owned by the current user.`,
+        );
       }
-      lines.push('');
-    }
-
-    const content = `${lines.join('\n')}\n`;
-    const written: string[] = [];
-    const boardMirror = await this.safeBoardFilePath(slug, 'LIVE_CONTEXT.md');
-    await atomicWriteFile(boardMirror, content);
-    written.push(boardMirror);
-
-    const workspaceMirror = await assertContainedPath(
-      this.deckDir,
-      path.join(this.deckDir, 'LIVE_CONTEXT.md'),
-      { label: 'workspace LIVE_CONTEXT.md' },
-    );
-    await atomicWriteFile(workspaceMirror, content);
-    written.push(workspaceMirror);
-
-    // Only mirror into an external projectPath if it already has a real (non-symlink) .contextdeck directory
-    if (snap.config.projectPath) {
-      const candidateDeck = path.join(snap.config.projectPath, CONTEXTDECK_DIR_NAME);
-      try {
-        const projStat = await fs.lstat(snap.config.projectPath);
-        const deckStat = await fs.lstat(candidateDeck);
-        if (projStat.isDirectory() && !projStat.isSymbolicLink() && deckStat.isDirectory() && !deckStat.isSymbolicLink()) {
-          const projRoot = await canonicalizePath(snap.config.projectPath);
-          const projDeckDir = await assertContainedPath(projRoot, candidateDeck, {
-            label: 'project .contextdeck',
-          });
-          const projMirror = await assertContainedPath(projDeckDir, path.join(projDeckDir, 'LIVE_CONTEXT.md'), {
-            label: 'project LIVE_CONTEXT.md',
-          });
-          await atomicWriteFile(projMirror, content);
-          written.push(projMirror);
+      if (create) {
+        try {
+          fsSync.chmodSync(dirPath, 0o700);
+        } catch {
+          // best-effort on non-POSIX filesystems
         }
-      } catch {
-        // Ignore missing/uncontained/symlinked external projectPath
+      }
+      return fsSync.realpathSync(dirPath);
+    };
+
+    if (create) {
+      fsSync.mkdirSync(home, { recursive: true, mode: 0o700 });
+    }
+    const safeRuntimeRoot = ensureSafePrivateDir(runtimeRoot);
+    return ensureSafePrivateDir(path.join(safeRuntimeRoot, this.getWorkspaceRuntimeHashSync()));
+  }
+
+  /**
+   * Read persisted per-board auto-backfill cursors from user-private storage so offline CLI/MCP
+   * supersessions made while the server was down are detected on next startup (P2 #15).
+   */
+  public readBackfillCursorsSync(): Map<string, number> {
+    const out = new Map<string, number>();
+    try {
+      const dir = this.getPrivateRuntimeDirSync(false);
+      const filePath = path.join(dir, 'backfill-cursors.json');
+      const noFollow = fsSync.constants.O_NOFOLLOW ?? 0;
+      const fd = fsSync.openSync(filePath, fsSync.constants.O_RDONLY | noFollow);
+      try {
+        const st = fsSync.fstatSync(fd);
+        if (!st.isFile() || st.nlink !== 1 || st.size > 256 * 1024) return out;
+        if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return out;
+        const buf = Buffer.alloc(st.size);
+        const bytes = st.size > 0 ? fsSync.readSync(fd, buf, 0, st.size, 0) : 0;
+        const parsed = JSON.parse(buf.subarray(0, bytes).toString('utf8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [slug, rev] of Object.entries(parsed as Record<string, unknown>)) {
+            if (BOARD_SLUG_REGEX.test(slug) && typeof rev === 'number' && Number.isInteger(rev) && rev >= 0) {
+              out.set(slug, rev);
+            }
+          }
+        }
+      } finally {
+        fsSync.closeSync(fd);
+      }
+    } catch {
+      // missing or unreadable -> empty map
+    }
+    return out;
+  }
+
+  public async writeBackfillCursor(boardSlug: string, revision: number): Promise<void> {
+    const validSlug = validateBoardSlug(boardSlug);
+    if (!Number.isInteger(revision) || revision < 0) return;
+    const dir = this.getPrivateRuntimeDirSync(true);
+    const filePath = path.join(dir, 'backfill-cursors.json');
+    await withWorkspaceLock(this.runtimeDir, async (assertActive) => {
+      const existing = this.readBackfillCursorsSync();
+      const nextObj: Record<string, number> = {};
+      for (const [k, v] of existing.entries()) {
+        nextObj[k] = v;
+      }
+      nextObj[validSlug] = revision;
+      await atomicWriteFile(filePath, `${JSON.stringify(nextObj, null, 2)}\n`, 0o600);
+      assertActive();
+    }, this.deckDir);
+  }
+
+  /**
+   * User-private dispatch runtime records under `~/.contextdeck/runtime/<workspaceHash>/dispatches/<dispatchId>.json`
+   * (P1 #3, Round 3 P0 + P1 #4). Checkout-local files can NEVER trigger OS process signaling.
+   */
+  public localDispatchDir(create = false): string {
+    return path.join(this.getPrivateRuntimeDirSync(create), 'dispatches');
+  }
+
+  private localDispatchFilePathSync(dispatchId: string): string {
+    const validDispatch = validateEntityId(dispatchId, 'dispatchId');
+    const dir = this.localDispatchDir(true);
+    fsSync.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const dirStat = fsSync.lstatSync(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new SecurityError('Local dispatch runtime directory must be a regular directory.');
+    }
+    if (typeof process.getuid === 'function' && dirStat.uid !== process.getuid()) {
+      throw new SecurityError('Local dispatch runtime directory is not owned by the current user.');
+    }
+    const realDir = fsSync.realpathSync(dir);
+    const full = path.join(realDir, `${validDispatch}.json`);
+    return full;
+  }
+
+  private readLocalDispatchRecordSync(dispatchId: string):
+    | {
+        status: 'ok';
+        record: {
+          dispatchId: string;
+          boardSlug: string;
+          annotationId: string;
+          ownerPid: number;
+          ownerInstanceId?: string;
+          ownerStartTime?: string;
+          state: 'spawning' | 'running';
+          startedAtMs: number;
+          timeoutMs: number;
+          runnerPid?: number;
+          runnerStartTime?: string;
+          terminationPending?: boolean;
+        };
+      }
+    | { status: 'missing' }
+    | { status: 'corrupt' } {
+    try {
+      const validDispatch = validateEntityId(dispatchId, 'dispatchId');
+      const dir = this.localDispatchDir(false);
+      let dirStat: fsSync.Stats;
+      try {
+        dirStat = fsSync.lstatSync(dir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' };
+        return { status: 'corrupt' };
+      }
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return { status: 'corrupt' };
+      if (typeof process.getuid === 'function' && dirStat.uid !== process.getuid()) {
+        return { status: 'corrupt' };
+      }
+      const filePath = path.join(fsSync.realpathSync(dir), `${validDispatch}.json`);
+      const noFollow = fsSync.constants.O_NOFOLLOW ?? 0;
+      let fd: number;
+      try {
+        fd = fsSync.openSync(filePath, fsSync.constants.O_RDONLY | noFollow);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' };
+        return { status: 'corrupt' };
+      }
+      try {
+        const st = fsSync.fstatSync(fd);
+        if (!st.isFile() || st.nlink !== 1 || st.size > 16 * 1024) return { status: 'corrupt' };
+        if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+          return { status: 'corrupt' };
+        }
+        const buf = Buffer.alloc(st.size);
+        const bytes = st.size > 0 ? fsSync.readSync(fd, buf, 0, st.size, 0) : 0;
+        const parsed = JSON.parse(buf.subarray(0, bytes).toString('utf8')) as Record<string, unknown>;
+        if (
+          parsed.dispatchId !== validDispatch ||
+          typeof parsed.boardSlug !== 'string' ||
+          typeof parsed.annotationId !== 'string' ||
+          typeof parsed.ownerPid !== 'number' ||
+          (parsed.state !== 'spawning' && parsed.state !== 'running') ||
+          typeof parsed.startedAtMs !== 'number' ||
+          typeof parsed.timeoutMs !== 'number'
+        ) {
+          return { status: 'corrupt' };
+        }
+        const hasValidRunnerPid =
+          typeof parsed.runnerPid === 'number' &&
+          Number.isInteger(parsed.runnerPid) &&
+          parsed.runnerPid > 1;
+        // Round 8 P1: A `running` local dispatch record without a valid runnerPid is corrupt
+        // and must NEVER be treated as permission to clear/redispatch a mutating change_request.
+        if (parsed.state === 'running' && !hasValidRunnerPid) {
+          return { status: 'corrupt' };
+        }
+        return {
+          status: 'ok',
+          record: {
+            dispatchId: validDispatch,
+            boardSlug: parsed.boardSlug,
+            annotationId: parsed.annotationId,
+            ownerPid: parsed.ownerPid,
+            ...(typeof parsed.ownerInstanceId === 'string' && parsed.ownerInstanceId.length > 0
+              ? { ownerInstanceId: parsed.ownerInstanceId }
+              : {}),
+            ...(typeof parsed.ownerStartTime === 'string' && parsed.ownerStartTime.length > 0
+              ? { ownerStartTime: parsed.ownerStartTime }
+              : {}),
+            state: parsed.state,
+            startedAtMs: parsed.startedAtMs,
+            timeoutMs: parsed.timeoutMs,
+            ...(hasValidRunnerPid ? { runnerPid: parsed.runnerPid as number } : {}),
+            ...(typeof parsed.runnerStartTime === 'string' && parsed.runnerStartTime.length > 0
+              ? { runnerStartTime: parsed.runnerStartTime }
+              : {}),
+            ...(parsed.terminationPending === true ? { terminationPending: true } : {}),
+          },
+        };
+      } finally {
+        fsSync.closeSync(fd);
+      }
+    } catch {
+      return { status: 'corrupt' };
+    }
+  }
+
+  private writeLocalDispatchRecordSync(record: {
+    dispatchId: string;
+    boardSlug: string;
+    annotationId: string;
+    ownerPid: number;
+    ownerInstanceId?: string;
+    ownerStartTime?: string;
+    state: 'spawning' | 'running';
+    startedAtMs: number;
+    timeoutMs: number;
+    runnerPid?: number;
+    runnerStartTime?: string;
+    terminationPending?: boolean;
+  }): void {
+    const filePath = this.localDispatchFilePathSync(record.dispatchId);
+    const tmpPath = path.join(
+      path.dirname(filePath),
+      `.tmp-dsp-${crypto.randomBytes(6).toString('hex')}`,
+    );
+    const fd = fsSync.openSync(tmpPath, 'wx', 0o600);
+    try {
+      fsSync.writeSync(fd, `${JSON.stringify(record)}\n`, null, 'utf8');
+      fsSync.fsyncSync(fd);
+    } finally {
+      fsSync.closeSync(fd);
+    }
+    fsSync.renameSync(tmpPath, filePath);
+  }
+
+  /**
+   * Mark a user-private dispatch recovery record as `terminationPending` when a supervisor's
+   * post-SIGKILL deadline elapsed without confirming that the runner process group exited (P1 #4).
+   * Keeps the recovery record intact so subsequent claims or restart recovery can confirm termination.
+   */
+  public markLocalDispatchTerminationPendingSync(dispatchId: string): void {
+    const existingRes = this.readLocalDispatchRecordSync(dispatchId);
+    if (existingRes.status !== 'ok') return;
+    this.writeLocalDispatchRecordSync({
+      ...existingRes.record,
+      terminationPending: true,
+    });
+  }
+
+  /**
+   * Synchronously mark a local dispatch as entering spawn BEFORE `child_process.spawn()` runs.
+   */
+  public recordLocalDispatchSpawningSync(
+    dispatchId: string,
+    meta: { boardSlug: string; annotationId: string; timeoutMs: number },
+  ): void {
+    const ownerStartTime = readProcessGroupIdentitySync(process.pid)?.startTime;
+    this.writeLocalDispatchRecordSync({
+      dispatchId: validateEntityId(dispatchId, 'dispatchId'),
+      boardSlug: validateBoardSlug(meta.boardSlug),
+      annotationId: validateEntityId(meta.annotationId, 'annotationId'),
+      ownerPid: process.pid,
+      ownerInstanceId: this.instanceId,
+      ...(ownerStartTime ? { ownerStartTime } : {}),
+      state: 'spawning',
+      startedAtMs: Date.now(),
+      timeoutMs: Math.max(5_000, meta.timeoutMs),
+    });
+  }
+
+  /**
+   * Synchronously persist the spawned runner PID and OS start timestamp in the exact tick `spawn()` returns.
+   */
+  public recordLocalDispatchRunnerSync(dispatchId: string, runnerPid: number): void {
+    if (!Number.isInteger(runnerPid) || runnerPid <= 1) return;
+    const existingRes = this.readLocalDispatchRecordSync(dispatchId);
+    if (existingRes.status !== 'ok') return;
+    const identity = readProcessGroupIdentitySync(runnerPid);
+    this.writeLocalDispatchRecordSync({
+      ...existingRes.record,
+      state: 'running',
+      runnerPid,
+      ...(identity ? { runnerStartTime: identity.startTime } : {}),
+    });
+  }
+
+  public async clearLocalDispatchRecord(dispatchId: string): Promise<void> {
+    try {
+      const validDispatch = validateEntityId(dispatchId, 'dispatchId');
+      const dir = this.localDispatchDir();
+      if (!existsSync(dir)) return;
+      const dirStat = await fs.lstat(dir).catch(() => null);
+      if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+      const filePath = path.join(await fs.realpath(dir), `${validDispatch}.json`);
+      await fs.rm(filePath, { force: true }).catch(() => {});
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Verify that any locally tracked detached runner process group for an orphaned dispatch has ended.
+   * NEVER signals any PID that was not recorded locally in `.runtime/dispatches/` AND matched by OS
+   * process group + `lstart` timestamp (closes Round 3 P0 + Round 2 P1 #4).
+   * Fails closed on corrupt/unreadable local records for `change_request` (Round 7 P1).
+   * Returns `true` iff it is safe to clear/reclaim the orphaned dispatch.
+   */
+  private async ensureOrphanedDispatchStopped(
+    boardSlug: string,
+    annotationId: string,
+    annotationKind: Annotation['kind'],
+    dispatchId: string,
+    recordedOwnerPid: number | undefined,
+  ): Promise<boolean> {
+    const localRes = this.readLocalDispatchRecordSync(dispatchId);
+    if (localRes.status === 'corrupt') {
+      // Round 7 P1: Never treat an unreadable or malformed local runtime record as permission
+      // to reclaim a potentially still-running mutating change_request.
+      return annotationKind !== 'change_request';
+    }
+    if (localRes.status === 'missing') {
+      // No local runtime record on this host (e.g. imported annotation or never reached spawn) -> never signal any PID!
+      return true;
+    }
+    const localRec = localRes.record;
+    if (
+      localRec.boardSlug !== boardSlug ||
+      localRec.annotationId !== annotationId ||
+      (recordedOwnerPid !== undefined && localRec.ownerPid !== recordedOwnerPid)
+    ) {
+      // Round 8 P1: Mismatched local runtime metadata fails closed for mutating change_request.
+      return annotationKind !== 'change_request';
+    }
+    if (localRec.state === 'spawning') {
+      // Round 4 P1: If the server crashed during spawn before recording runnerPid, never auto-reclaim
+      // a side-effecting change_request (its timeout timer died with the server). Read-only questions
+      // may be cleared once the spawn timeout window elapses.
+      if (annotationKind === 'change_request') {
+        return false;
+      }
+      if (Date.now() - localRec.startedAtMs < localRec.timeoutMs) {
+        return false;
+      }
+      await this.clearLocalDispatchRecord(dispatchId);
+      return true;
+    }
+    if (localRec.runnerPid && localRec.runnerPid > 1) {
+      const hasValidPosixStartTime =
+        process.platform !== 'win32' &&
+        Boolean(localRec.runnerStartTime) &&
+        localRec.runnerStartTime !== 'win32';
+      if (hasValidPosixStartTime) {
+        const idStatus = classifyProcessGroupIdentitySync(
+          localRec.runnerPid,
+          localRec.runnerStartTime!,
+        );
+        if (idStatus === 'match') {
+          const stopped = await terminateProcessGroup(
+            localRec.runnerPid,
+            1_000,
+            localRec.runnerStartTime!,
+          );
+          if (!stopped) return false;
+        } else if (idStatus === 'unverified_alive' && annotationKind === 'change_request') {
+          // Never signal an unverified process group, and never auto-reclaim a mutating
+          // change_request when an unverified group with that pgid is still alive (e.g. surviving descendants).
+          return false;
+        }
+        // 'gone' or 'reused': original process group has exited and been reaped; safe to clear without signaling.
+      } else if (annotationKind === 'change_request') {
+        // Never signal or auto-reclaim a mutating change_request when OS verification is unavailable
+        // (e.g. Windows or legacy "win32" records).
+        return false;
       }
     }
+    await this.clearLocalDispatchRecord(dispatchId);
+    return true;
+  }
 
-    return written;
+  /**
+   * Determine whether a `running` annotation's dispatch owner is dead, pending termination confirmation,
+   * or superseded by container/OS PID reuse (P1 #4, P2 #8).
+   */
+  private isAnnotationDispatchOwnerStaleSync(ann: Annotation): boolean {
+    if (!ann.dispatchId) return false;
+    const localRec = this.readLocalDispatchRecordSync(ann.dispatchId);
+    if (localRec.status === 'ok') {
+      if (localRec.record.terminationPending === true) {
+        return true;
+      }
+      if (
+        localRec.record.ownerPid === process.pid &&
+        localRec.record.ownerInstanceId &&
+        localRec.record.ownerInstanceId !== this.instanceId
+      ) {
+        return true;
+      }
+      if (
+        localRec.record.ownerStartTime &&
+        ann.ownerPid !== undefined &&
+        ContextDeckStore.isProcessAlive(ann.ownerPid)
+      ) {
+        const currentOwner = readProcessGroupIdentitySync(ann.ownerPid);
+        if (currentOwner && currentOwner.startTime !== localRec.record.ownerStartTime) {
+          return true;
+        }
+      }
+    }
+    return ann.ownerPid !== undefined && !ContextDeckStore.isProcessAlive(ann.ownerPid);
+  }
+
+  /**
+   * Mark orphaned `running` annotations whose owning dispatch process is dead, PID-reused, or
+   * pending termination confirmation as `error` once their runner process group is confirmed stopped
+   * (P1 #4, P1 #13, P2 #8).
+   */
+  public async reconcileStaleAnnotationDispatches(
+    reason = 'Interrupted by server restart',
+  ): Promise<number> {
+    if (!this.isInitialized()) return 0;
+    // Round 7 P2: Enumerate valid boards fault-tolerantly so one corrupt sibling board
+    // never blocks startup reconciliation of healthy boards.
+    const boardSlugs = Array.from(this.readInitialBoardRevisionsSync().keys());
+    let reconciled = 0;
+    for (const slug of boardSlugs) {
+      const anns = await this.listAnnotations(slug).catch(() => []);
+      for (const ann of anns) {
+        if (
+          ann.status === 'running' &&
+          ann.dispatchId &&
+          this.isAnnotationDispatchOwnerStaleSync(ann)
+        ) {
+          const safeToClear = await this.ensureOrphanedDispatchStopped(
+            slug,
+            ann.id,
+            ann.kind,
+            ann.dispatchId,
+            ann.ownerPid,
+          );
+          if (!safeToClear) {
+            continue;
+          }
+          try {
+            await this.completeAnnotationDispatch(
+              slug,
+              ann.id,
+              {
+                dispatchId: ann.dispatchId,
+                status: 'error',
+                error: reason,
+              },
+              { type: 'system', label: 'startup-reconcile' },
+            );
+            reconciled += 1;
+          } catch {
+            // ignore concurrent state changes
+          }
+        }
+      }
+    }
+    return reconciled;
+  }
+
+  public async getWorkspaceFingerprint(): Promise<string> {
+    const canonicalDeck = await canonicalizePath(this.deckDir);
+    return ContextDeckStore.sha256Hex(canonicalDeck).slice(0, 8);
+  }
+
+  public async getExternalMirrorFilename(boardSlug: string): Promise<string> {
+    const validSlug = validateBoardSlug(boardSlug);
+    const workspaceTag = await this.getWorkspaceFingerprint();
+    return `.runtime/mirrors/LIVE_CONTEXT.${workspaceTag}.${validSlug}.md`;
+  }
+
+  /**
+   * Resolve the persistent deck-level default board from `<deckDir>/workspace.yaml` (or the first
+   * board in the deck), independent of caller `.contextdeck.yaml` pointers (P2 #14).
+   */
+  private async getDeckLevelDefaultBoardSlug(): Promise<string | null> {
+    const meta = await readYamlStrict<WorkspaceMeta>(this.workspaceMetaPath());
+    if (meta?.defaultBoard) {
+      const valid = validateBoardSlug(meta.defaultBoard, 'defaultBoard');
+      if (existsSync(this.boardPath(valid))) {
+        return valid;
+      }
+    }
+    const boards = await this.listBoards();
+    return boards.length > 0 ? boards[0].slug : null;
+  }
+
+  public async writeLiveContextMirror(
+    boardSlug?: string,
+    options: { env?: NodeJS.ProcessEnv; homeDir?: string; strictExternal?: boolean } = {},
+  ): Promise<string[]> {
+    const slug = await this.resolveBoardSlug(boardSlug);
+    return withWorkspaceLock(
+      this.runtimeDir,
+      async (assertActive) => {
+        assertActive();
+        // Lightweight mirror-specific read under the workspace lock: skips events.jsonl, diagrams,
+        // media files, quizzes, refresh jobs, and drift computation (P2 #19).
+        const config = await this.readBoardConfig(slug);
+        const briefPath = await this.safeBoardFilePath(slug, 'brief.md');
+        const [briefRaw, briefDepth, decisions, tasks, annotations, sessions] = await Promise.all([
+          readFileStrict(briefPath),
+          this.readBriefDepth(slug),
+          this.listDecisions(slug),
+          this.listTasks(slug),
+          this.listAnnotations(slug),
+          this.listSessions(slug),
+        ]);
+        const brief = briefRaw ?? '';
+        const boardMirror = await this.safeBoardFilePath(slug, 'LIVE_CONTEXT.md');
+        const existingMirror = await readFileStrict(boardMirror);
+        const workspaceTag = await this.getWorkspaceFingerprint();
+
+        const accepted = decisions.filter((d) => d.status === 'accepted');
+        const superseded = decisions.filter((d) => d.status === 'superseded');
+        const openTasks = tasks.filter((t) => t.column !== 'done');
+        const recentQa = annotations.filter((a) => a.kind === 'question' && a.response).slice(0, 5);
+        const activeSessions = sessions.filter((s) => s.status === 'active' || s.status === 'paused');
+
+        const lines: string[] = [
+          `# ContextDeck Live Context - ${config.title}`,
+          `> Board: \`${config.slug}\` | Workspace: \`${workspaceTag}\` | Revision: **r${config.revision}** | Updated: ${config.updatedAt}`,
+          `> Auto-generated by ContextDeck. Sibling agent sessions read this file to stay aligned without copy/paste.`,
+          '',
+        ];
+
+        if (briefDepth.length > 0) {
+          lines.push('## At a Glance');
+          for (const sec of briefDepth) {
+            lines.push(`### ${sec.title}`);
+            for (const bullet of sec.glance) lines.push(`- ${bullet}`);
+          }
+          lines.push('');
+        } else if (brief.trim()) {
+          lines.push('## Brief', brief.trim().slice(0, 1200), '');
+        }
+
+        lines.push(`## Governing Decisions (${accepted.length} accepted)`);
+        for (const d of accepted) {
+          lines.push(`- **${d.id} - ${d.title}**: ${d.summary || '(accepted)'}`);
+        }
+        if (superseded.length > 0) {
+          lines.push('', '## Superseded (DO NOT USE)');
+          for (const d of superseded) {
+            lines.push(`- ~~${d.id} - ${d.title}~~ -> replaced by **${d.supersededBy ?? 'newer decision'}**`);
+          }
+        }
+        lines.push('');
+
+        if (openTasks.length > 0) {
+          lines.push(`## Open Work (${openTasks.length})`);
+          for (const t of openTasks.slice(0, 8)) {
+            lines.push(`- [${t.column}] **${t.title}** (${t.priority}, @${t.assignee})`);
+          }
+          lines.push('');
+        }
+
+        if (activeSessions.length > 0) {
+          lines.push(`## Active Sibling Sessions (${activeSessions.length})`);
+          for (const s of activeSessions) {
+            lines.push(
+              `- **${s.title}** (${s.harness}, ${s.status}${s.branchReason ? `, ${s.branchReason}` : ''}) - synced r${s.lastSyncedRevision}/${config.revision}`,
+            );
+          }
+          lines.push('');
+        }
+
+        if (recentQa.length > 0) {
+          lines.push('## Recent Q&A');
+          for (const qa of recentQa) {
+            lines.push(`- **Q:** ${qa.prompt}`, `  **A:** ${qa.response.replace(/\s+/g, ' ').slice(0, 220)}`);
+          }
+          lines.push('');
+        }
+
+        const content = `${lines.join('\n')}\n`;
+        const written: string[] = [];
+        // P1 #15: Skip redundant writes when content on disk already matches byte-for-byte.
+        if (existingMirror !== content) {
+          assertActive();
+          await atomicWriteFile(boardMirror, content);
+          written.push(boardMirror);
+        }
+        this.lastMirrorRevisionByBoard.set(slug, config.revision);
+
+        // P2 #14: Give workspace-wide `.contextdeck/LIVE_CONTEXT.md` a persistent deck-level owner.
+        // Never fall through to overwrite on lookup failure.
+        const deckDefaultSlug = await this.getDeckLevelDefaultBoardSlug().catch(() => null);
+        if (deckDefaultSlug !== null && deckDefaultSlug === slug) {
+          const workspaceMirror = await assertExactContainedPath(
+            this.deckDir,
+            path.join(this.deckDir, 'LIVE_CONTEXT.md'),
+            { label: 'workspace LIVE_CONTEXT.md' },
+          );
+          const existingWsMirror = await readFileStrict(workspaceMirror);
+          if (existingWsMirror !== content) {
+            assertActive();
+            await atomicWriteFile(workspaceMirror, content);
+            written.push(workspaceMirror);
+          }
+        }
+
+        // P1 #2 / P2 #14: Only mirror into an external project when explicitly bound for this workspace
+        // in `~/.contextdeck/bindings.yaml`, namespaced by workspace fingerprint inside `.contextdeck/`.
+        try {
+          const trusted = await resolveTrustedProjectRoot({
+            deckDir: this.deckDir,
+            workspaceProjectRoot: this.projectRoot,
+            boardSlug: slug,
+            boardProjectPath: config.projectPath,
+            requireBinding: true,
+            env: options.env ?? this.runtimeEnv,
+            homeDir: options.homeDir ?? this.runtimeHomeDir,
+          });
+          const canonicalDeck = await canonicalizePath(this.deckDir);
+          const candidateDeck = path.join(trusted.projectRoot, CONTEXTDECK_DIR_NAME);
+          const realCandidateDeck = await canonicalizePath(candidateDeck);
+          if (trusted.source === 'binding' && realCandidateDeck !== canonicalDeck) {
+            const deckStat = await fs.lstat(candidateDeck).catch(() => null);
+            if (deckStat && deckStat.isDirectory() && !deckStat.isSymbolicLink()) {
+              const projDeckDir = await assertExactContainedPath(trusted.projectRoot, candidateDeck, {
+                label: 'bound project .contextdeck',
+              });
+              // This destination carries its own ignore rule, independent of the bound project's
+              // repository policy. Imported .runtime never grants credentials or signaling authority.
+              const mirrorDir = await assertExactContainedPath(projDeckDir,
+                path.join(projDeckDir, '.runtime', 'mirrors'), { label: 'external mirrors directory' });
+              await fs.mkdir(mirrorDir, { recursive: true, mode: 0o700 });
+              const ignorePath = await assertExactContainedPath(mirrorDir,
+                path.join(mirrorDir, '.gitignore'), { label: 'external mirrors ignore policy' });
+              if (!existsSync(ignorePath)) {
+                await fs.writeFile(ignorePath, '*\n', { flag: 'wx', mode: 0o600 });
+              } else if ((await fs.readFile(ignorePath, 'utf8')).trim() !== '*') {
+                throw new SecurityError('External mirrors directory must ignore all generated content.');
+              }
+              const externalMirrorName = await this.getExternalMirrorFilename(slug);
+              const projMirror = await assertExactContainedPath(
+                projDeckDir,
+                path.join(projDeckDir, externalMirrorName),
+                { label: `bound project ${externalMirrorName}` },
+              );
+              const existingProjMirror = await readFileStrict(projMirror);
+              if (existingProjMirror !== content) {
+                assertActive();
+                await atomicWriteFile(projMirror, content);
+                written.push(projMirror);
+              }
+            } else if (options.strictExternal) {
+              throw new ValidationError(
+                `Bound project directory "${candidateDeck}" is missing or is not a regular directory.`,
+              );
+            }
+          }
+        } catch (err) {
+          if (options.strictExternal) {
+            throw err;
+          }
+          // Fail closed: never write mirrors to unbound or mismatched external projects.
+        }
+
+        return written;
+      },
+      this.deckDir,
+    );
   }
 
   private async readDecisionById(slug: string, decisionId: string): Promise<Decision | null> {
@@ -2529,13 +3499,13 @@ export class ContextDeckStore {
   private async readDiagramById(slug: string, diagramId: string): Promise<Diagram | null> {
     const validId = validateEntityId(diagramId, 'diagramId');
     const dir = await this.safeBoardFilePath(slug, 'diagrams');
-    const metaPath = await assertContainedPath(dir, path.join(dir, `${validId}.meta.yaml`), {
+    const metaPath = await assertExactContainedPath(dir, path.join(dir, `${validId}.meta.yaml`), {
       label: `diagram meta ${validId}`,
     });
     const meta = await readYamlStrict<Record<string, unknown>>(metaPath);
     if (!meta) return null;
     const ext = meta.kind === 'excalidraw' ? '.excalidraw' : '.mmd';
-    const contentPath = await assertContainedPath(dir, path.join(dir, `${validId}${ext}`), {
+    const contentPath = await assertExactContainedPath(dir, path.join(dir, `${validId}${ext}`), {
       label: `diagram content ${validId}${ext}`,
     });
     const content = (await readFileStrict(contentPath)) ?? '';
@@ -2543,6 +3513,11 @@ export class ContextDeckStore {
     if (!parsed.success) {
       throw new CorruptDataError(
         `Invalid diagram schema in ${metaPath}: ${formatZodError(parsed.error)}`,
+      );
+    }
+    if (parsed.data.id !== validId) {
+      throw new SecurityError(
+        `Diagram metadata "${metaPath}" declares mismatched id "${parsed.data.id}" (expected "${validId}").`,
       );
     }
     return parsed.data;
@@ -2556,7 +3531,7 @@ export class ContextDeckStore {
     const { loadContent = true } = options;
     const validId = validateEntityId(mediaId, 'mediaId');
     const dir = await this.safeBoardFilePath(slug, 'media');
-    const metaPath = await assertContainedPath(dir, path.join(dir, `${validId}.meta.yaml`), {
+    const metaPath = await assertExactContainedPath(dir, path.join(dir, `${validId}.meta.yaml`), {
       label: `media meta ${validId}`,
     });
     const meta = await readYamlStrict<Record<string, unknown>>(metaPath);
@@ -2568,7 +3543,7 @@ export class ContextDeckStore {
       typeof meta.filePath === 'string' &&
       (meta.kind === 'doc' || meta.kind === 'html' || meta.kind === 'json')
     ) {
-      const contentPath = await assertContainedPath(dir, path.join(dir, meta.filePath), {
+      const contentPath = await assertExactContainedPath(dir, path.join(dir, meta.filePath), {
         label: `media content ${meta.filePath}`,
       });
       content = (await readFileStrict(contentPath)) ?? undefined;
@@ -2577,6 +3552,11 @@ export class ContextDeckStore {
     if (!parsed.success) {
       throw new CorruptDataError(
         `Invalid media schema in ${metaPath}: ${formatZodError(parsed.error)}`,
+      );
+    }
+    if (parsed.data.id !== validId) {
+      throw new SecurityError(
+        `Media metadata "${metaPath}" declares mismatched id "${parsed.data.id}" (expected "${validId}").`,
       );
     }
     return parsed.data;
@@ -2992,7 +3972,36 @@ export class ContextDeckStore {
         );
       }
       if (baseRev < committedRev) {
-        const events = await this.readEventsSince(tx.slug, baseRev, committedRev);
+        let events: BoardEvent[];
+        try {
+          events = await this.readEventsSince(tx.slug, baseRev, committedRev, { requireFile: true });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+            throw new ConflictError(
+              `Brief conflict: event history is missing between revision ${baseRev} and ${committedRev}; cannot verify concurrent brief edits.`,
+              {
+                currentRevision: committedRev,
+                currentBrief,
+                baseRevision: baseRev,
+                historyIncomplete: true,
+              },
+            );
+          }
+          throw err;
+        }
+        const coverage = checkEventRevisionCoverage(events, baseRev, committedRev);
+        if (!coverage.complete) {
+          throw new ConflictError(
+            `Brief conflict: event history is incomplete between revision ${baseRev} and ${committedRev} (missing: ${coverage.missingRevisions.join(', ')}); cannot verify concurrent brief edits.`,
+            {
+              currentRevision: committedRev,
+              currentBrief,
+              baseRevision: baseRev,
+              historyIncomplete: true,
+              missingRevisions: coverage.missingRevisions,
+            },
+          );
+        }
         const briefChangedSince = events.some(
           (ev) => ev.revision > baseRev && ev.kind === 'brief.updated',
         );
@@ -3036,13 +4045,21 @@ export class ContextDeckStore {
     const now = nowIso();
     await ensureDir(this.sessionsDir);
 
-    // D11 / R3-2: Resolve BOTH externalRef and explicit id under the lock so conflicting
-    // identity assignments reject with ValidationError and we never clobber an existing session.
+    // D11 / R3-2 / P1 #4 / P2 #11: Resolve BOTH externalRef (normalized by harness+nativeId) and explicit id under the lock
+    // so conflicting identity assignments reject cleanly and we never silently rebind across boards.
     const requestedId = input.id ? validateEntityId(input.id, 'sessionId') : undefined;
     let existingByRef: (LegacySessionFile & { board: string }) | null = null;
     if (input.externalRef !== undefined) {
       const all = await this.listAllRawSessions();
-      existingByRef = all.find((s) => s.externalRef === input.externalRef) ?? null;
+      existingByRef =
+        all.find((s) =>
+          sameSessionExternalRef(
+            s.externalRef,
+            s.harness,
+            input.externalRef,
+            input.harness ?? effActor.harness,
+          ),
+        ) ?? null;
     }
     const existingById = requestedId ? await this.readWorkspaceSessionRaw(requestedId) : null;
 
@@ -3055,7 +4072,12 @@ export class ContextDeckStore {
       existingById &&
       input.externalRef !== undefined &&
       existingById.externalRef !== undefined &&
-      existingById.externalRef !== input.externalRef
+      !sameSessionExternalRef(
+        existingById.externalRef,
+        existingById.harness,
+        input.externalRef,
+        input.harness ?? existingById.harness,
+      )
     ) {
       throw new ValidationError(
         `Session "${existingById.id}" already has externalRef "${existingById.externalRef}"; cannot reassign to "${input.externalRef}".`,
@@ -3063,6 +4085,12 @@ export class ContextDeckStore {
     }
 
     const existing = existingByRef ?? existingById;
+    if (existing && existing.board !== tx.slug) {
+      throw new ConflictError(
+        `Session "${existing.id}" is already bound to board "${existing.board}" and cannot be silently moved to "${tx.slug}". Use rebindSession to move a session between boards.`,
+        { sessionId: existing.id, currentBoard: existing.board, targetBoard: tx.slug },
+      );
+    }
     const sessionPathExists = async (candidatePath: string): Promise<boolean> => {
       try {
         await fs.lstat(candidatePath);
@@ -3089,6 +4117,16 @@ export class ContextDeckStore {
       throw new ValidationError(`Session "${id}" already exists on disk.`);
     }
     const harness = input.harness ?? existing?.harness ?? effActor.harness ?? 'custom';
+    const nextExternalRef = input.externalRef ?? existing?.externalRef;
+    if (nextExternalRef !== undefined) {
+      const explicitPrefix = parseSessionExternalRef(nextExternalRef);
+      const normHarness = normalizeHarnessName(harness);
+      if (explicitPrefix?.harness && normHarness && explicitPrefix.harness !== normHarness) {
+        throw new ValidationError(
+          `Session harness "${harness}" conflicts with externalRef prefix "${explicitPrefix.harness}:" on session "${id}".`,
+        );
+      }
+    }
 
     const ev = tx.addEvent({
       kind: existing ? 'session.updated' : 'session.registered',
@@ -3177,6 +4215,15 @@ export class ContextDeckStore {
       throw new NotFoundError(`Session "${sessionId}" not found.`);
     }
 
+    // Round 8 P1: Session updates through board `tx.slug` require either that the session currently
+    // belongs to `tx.slug`, OR that `patch.board === tx.slug` (explicitly rebinding into `tx.slug`
+    // via `rebindSession`). Rejects mutating a session on B through A (even with `board: B`).
+    if (existing.board !== tx.slug && patch.board !== tx.slug) {
+      throw new ConflictError(
+        `Session "${sessionId}" belongs to board "${existing.board}", not "${tx.slug}".`,
+        { sessionId, ownerBoard: existing.board, requestedBoard: tx.slug },
+      );
+    }
     if (patch.board !== undefined) {
       // Verify target board exists
       await this.readBoardConfig(patch.board);
@@ -3184,20 +4231,46 @@ export class ContextDeckStore {
 
     const nextBoard = patch.board ?? existing.board;
 
-    // R4-1: externalRef is a unique hook identity. Apply registration's policy (R3-2) on the
-    // update path too, under the same lock: never reassign an existing ref, never take one
-    // that already belongs to another session.
-    if (patch.externalRef !== undefined && patch.externalRef !== existing.externalRef) {
-      if (existing.externalRef !== undefined) {
+    // R4-1 / Round 2 P2 #2 / Round 3 P2 / Round 7 P2: externalRef is a unique hook identity across normalized (harness, nativeId).
+    // Check both externalRef additions AND harness-only PATCHes on sessions that already hold an externalRef!
+    const nextHarness = patch.harness ?? existing.harness;
+    const nextExternalRef = patch.externalRef ?? existing.externalRef;
+    if (nextExternalRef !== undefined) {
+      const explicitPrefix = parseSessionExternalRef(nextExternalRef);
+      const normNextHarness = normalizeHarnessName(nextHarness);
+      if (
+        explicitPrefix?.harness &&
+        normNextHarness &&
+        explicitPrefix.harness !== normNextHarness
+      ) {
+        throw new ValidationError(
+          `Session harness "${nextHarness}" conflicts with externalRef prefix "${explicitPrefix.harness}:" on session "${existing.id}".`,
+        );
+      }
+    }
+    if (patch.externalRef !== undefined) {
+      const isSameRef =
+        existing.externalRef !== undefined &&
+        sameSessionExternalRef(existing.externalRef, existing.harness, patch.externalRef, nextHarness);
+      if (existing.externalRef !== undefined && !isSameRef) {
         throw new ValidationError(
           `Session "${existing.id}" already has externalRef "${existing.externalRef}"; cannot reassign to "${patch.externalRef}".`,
         );
       }
+    }
+    if (
+      nextExternalRef !== undefined &&
+      (patch.externalRef !== undefined || patch.harness !== undefined)
+    ) {
       const all = await this.listAllRawSessions();
-      const owner = all.find((s) => s.externalRef === patch.externalRef && s.id !== existing.id);
+      const owner = all.find(
+        (s) =>
+          s.id !== existing.id &&
+          sameSessionExternalRef(s.externalRef, s.harness, nextExternalRef, nextHarness),
+      );
       if (owner) {
         throw new ValidationError(
-          `Session identity conflict: externalRef "${patch.externalRef}" already belongs to session "${owner.id}".`,
+          `Session identity conflict: externalRef "${nextExternalRef}" (${nextHarness}) already belongs to session "${owner.id}".`,
         );
       }
     }
@@ -3605,6 +4678,12 @@ export class ContextDeckStore {
       sessionId?: string | null;
       jobId?: string;
       leaseToken?: string;
+      expectedVersion?: number;
+      expectedCreatedAt?: string;
+      expectedDecisionIds?: string[];
+      expectedContentHash?: string;
+      expectedDecisionDigest?: string;
+      requireExisting?: boolean;
       note?: string;
       now?: Date;
     },
@@ -3616,6 +4695,85 @@ export class ContextDeckStore {
     const existing = input.id ? ((await this.readDiagramById(tx.slug, input.id)) ?? undefined) : undefined;
     const nowDate = nowOpt ?? new Date();
     const now = nowDate.toISOString();
+
+    if (input.requireExisting && !existing) {
+      throw new NotFoundError(
+        `Diagram "${input.id ?? '(unknown)'}" no longer exists on board "${tx.slug}" and cannot be updated.`,
+      );
+    }
+    if (input.expectedVersion !== undefined) {
+      if (!existing) {
+        throw new NotFoundError(
+          `Diagram "${input.id ?? '(unknown)'}" no longer exists on board "${tx.slug}".`,
+        );
+      }
+      if (existing.version !== input.expectedVersion) {
+        throw new ConflictError(
+          `Diagram "${existing.id}" changed from expected version v${input.expectedVersion} to v${existing.version}.`,
+          {
+            artifactId: existing.id,
+            expectedVersion: input.expectedVersion,
+            currentVersion: existing.version,
+            currentContent: existing.content,
+          },
+        );
+      }
+    }
+    if (input.expectedCreatedAt !== undefined) {
+      if (!existing) {
+        throw new NotFoundError(
+          `Diagram "${input.id ?? '(unknown)'}" no longer exists on board "${tx.slug}".`,
+        );
+      }
+      if (existing.createdAt !== input.expectedCreatedAt) {
+        throw new ConflictError(
+          `Diagram "${existing.id}" was replaced concurrently (createdAt changed from ${input.expectedCreatedAt} to ${existing.createdAt}).`,
+          { artifactId: existing.id, expectedCreatedAt: input.expectedCreatedAt, currentCreatedAt: existing.createdAt },
+        );
+      }
+    }
+    if (input.expectedContentHash !== undefined) {
+      if (!existing) {
+        throw new NotFoundError(
+          `Diagram "${input.id ?? '(unknown)'}" no longer exists on board "${tx.slug}".`,
+        );
+      }
+      const actualHash = ContextDeckStore.sha256Hex(existing.content);
+      if (actualHash !== input.expectedContentHash) {
+        throw new ConflictError(
+          `Diagram "${existing.id}" content changed before refresh commit (recreated or modified concurrently).`,
+          { artifactId: existing.id, expectedContentHash: input.expectedContentHash, currentContentHash: actualHash },
+        );
+      }
+    }
+    if (input.expectedDecisionIds !== undefined || input.expectedDecisionDigest !== undefined) {
+      const allDecisions = await this.listDecisions(tx.slug);
+      if (input.expectedDecisionIds !== undefined) {
+        const currentAccepted = allDecisions
+          .filter((d) => d.status === 'accepted')
+          .map((d) => d.id)
+          .sort();
+        const expectedSorted = [...input.expectedDecisionIds].sort();
+        if (
+          currentAccepted.length !== expectedSorted.length ||
+          currentAccepted.some((idVal, idx) => idVal !== expectedSorted[idx])
+        ) {
+          throw new ConflictError(
+            `Governing accepted decisions changed on board "${tx.slug}" while generating diagram update.`,
+            { expectedDecisionIds: expectedSorted, currentDecisionIds: currentAccepted },
+          );
+        }
+      }
+      if (input.expectedDecisionDigest !== undefined) {
+        const actualDigest = ContextDeckStore.computeAcceptedDecisionDigest(allDecisions);
+        if (actualDigest !== input.expectedDecisionDigest) {
+          throw new ConflictError(
+            `Governing accepted decision substance changed on board "${tx.slug}" while generating diagram update.`,
+            { expectedDecisionDigest: input.expectedDecisionDigest, currentDecisionDigest: actualDigest },
+          );
+        }
+      }
+    }
 
     const kind = input.kind ?? existing?.kind ?? 'mermaid';
     const id = existing?.id ?? input.id ?? `diag_${slugify(input.title)}_${shortId('x').slice(2, 6)}`;
@@ -3629,10 +4787,44 @@ export class ContextDeckStore {
       id,
       nowDate.getTime(),
     );
-    if (activeClaim && existing && input.content.trim() === existing.content.trim()) {
-      throw new ValidationError(
-        'Cannot record refresh job version without changing diagram content.',
-      );
+    if (activeClaim) {
+      if (!existing) {
+        throw new NotFoundError(
+          `Diagram "${id}" no longer exists on board "${tx.slug}" and cannot be recreated by refresh job "${activeClaim.job.id}".`,
+        );
+      }
+      const expectedClaimVersion = activeClaim.job.claimedBaseVersion ?? activeClaim.job.baseVersion;
+      if (existing.version !== expectedClaimVersion) {
+        throw new ConflictError(
+          `Diagram "${existing.id}" changed from claimed version v${expectedClaimVersion} to v${existing.version}; refusing stale refresh job publication.`,
+          {
+            artifactId: existing.id,
+            jobId: activeClaim.job.id,
+            expectedVersion: expectedClaimVersion,
+            currentVersion: existing.version,
+          },
+        );
+      }
+      const expectedClaimHash = activeClaim.job.claimedContentHash ?? activeClaim.job.inputContentHash;
+      if (expectedClaimHash) {
+        const actualHash = ContextDeckStore.sha256Hex(existing.content);
+        if (actualHash !== expectedClaimHash) {
+          throw new ConflictError(
+            `Diagram "${existing.id}" content changed after refresh job "${activeClaim.job.id}" claimed it.`,
+            {
+              artifactId: existing.id,
+              jobId: activeClaim.job.id,
+              expectedContentHash: expectedClaimHash,
+              currentContentHash: actualHash,
+            },
+          );
+        }
+      }
+      if (input.content.trim() === existing.content.trim()) {
+        throw new ValidationError(
+          'Cannot record refresh job version without changing diagram content.',
+        );
+      }
     }
 
     // H10: Attribute the event ONLY to the actual caller's sessionId (never existing.sessionId),
@@ -3717,6 +4909,58 @@ export class ContextDeckStore {
     if (!existing) {
       throw new NotFoundError(`Media artifact "${mediaId}" not found on board "${tx.slug}".`);
     }
+    if (patch.expectedVersion !== undefined && existing.version !== patch.expectedVersion) {
+      throw new ConflictError(
+        `Media artifact "${existing.id}" changed from expected version v${patch.expectedVersion} to v${existing.version}.`,
+        { artifactId: existing.id, expectedVersion: patch.expectedVersion, currentVersion: existing.version },
+      );
+    }
+    if (patch.expectedCreatedAt !== undefined && existing.createdAt !== patch.expectedCreatedAt) {
+      throw new ConflictError(
+        `Media artifact "${existing.id}" was replaced concurrently (createdAt changed from ${patch.expectedCreatedAt} to ${existing.createdAt}).`,
+        { artifactId: existing.id, expectedCreatedAt: patch.expectedCreatedAt, currentCreatedAt: existing.createdAt },
+      );
+    }
+    if (patch.expectedContentHash !== undefined) {
+      const actualHash =
+        existing.content !== undefined
+          ? ContextDeckStore.sha256Hex(existing.content)
+          : existing.history.at(-1)?.contentHash;
+      if (actualHash !== patch.expectedContentHash) {
+        throw new ConflictError(
+          `Media artifact "${existing.id}" content changed before refresh commit.`,
+          { artifactId: existing.id, expectedContentHash: patch.expectedContentHash, currentContentHash: actualHash },
+        );
+      }
+    }
+    if (patch.expectedDecisionIds !== undefined || patch.expectedDecisionDigest !== undefined) {
+      const allDecisions = await this.listDecisions(tx.slug);
+      if (patch.expectedDecisionIds !== undefined) {
+        const currentAccepted = allDecisions
+          .filter((d) => d.status === 'accepted')
+          .map((d) => d.id)
+          .sort();
+        const expectedSorted = [...patch.expectedDecisionIds].sort();
+        if (
+          currentAccepted.length !== expectedSorted.length ||
+          currentAccepted.some((idVal, idx) => idVal !== expectedSorted[idx])
+        ) {
+          throw new ConflictError(
+            `Governing accepted decisions changed on board "${tx.slug}" while generating media update.`,
+            { expectedDecisionIds: expectedSorted, currentDecisionIds: currentAccepted },
+          );
+        }
+      }
+      if (patch.expectedDecisionDigest !== undefined) {
+        const actualDigest = ContextDeckStore.computeAcceptedDecisionDigest(allDecisions);
+        if (actualDigest !== patch.expectedDecisionDigest) {
+          throw new ConflictError(
+            `Governing accepted decision substance changed on board "${tx.slug}" while generating media update.`,
+            { expectedDecisionDigest: patch.expectedDecisionDigest, currentDecisionDigest: actualDigest },
+          );
+        }
+      }
+    }
 
     const isTextMediaKind =
       existing.kind === 'doc' || existing.kind === 'html' || existing.kind === 'json';
@@ -3754,6 +4998,30 @@ export class ContextDeckStore {
       nowDate.getTime(),
     );
     if (activeClaim) {
+      const expectedClaimVersion = activeClaim.job.claimedBaseVersion ?? activeClaim.job.baseVersion;
+      if (existing.version !== expectedClaimVersion) {
+        throw new ConflictError(
+          `Media artifact "${existing.id}" changed from claimed version v${expectedClaimVersion} to v${existing.version}; refusing stale refresh job publication.`,
+          {
+            artifactId: existing.id,
+            jobId: activeClaim.job.id,
+            expectedVersion: expectedClaimVersion,
+            currentVersion: existing.version,
+          },
+        );
+      }
+      const expectedClaimHash = activeClaim.job.claimedContentHash ?? activeClaim.job.inputContentHash;
+      if (expectedClaimHash && existingContentHash && existingContentHash !== expectedClaimHash) {
+        throw new ConflictError(
+          `Media artifact "${existing.id}" content changed after refresh job "${activeClaim.job.id}" claimed it.`,
+          {
+            artifactId: existing.id,
+            jobId: activeClaim.job.id,
+            expectedContentHash: expectedClaimHash,
+            currentContentHash: existingContentHash,
+          },
+        );
+      }
       const hasNewBinary = Boolean(stagedBinary);
       const hasNewContent = patch.content !== undefined && patch.content !== existing.content;
       const hasNewTranscript =
@@ -3798,7 +5066,7 @@ export class ContextDeckStore {
     // D19: Immutable versioned media files `<id>.v<N>.<ext>` (keep previous versions on disk!)
     if (stagedBinary) {
       nextFilePath = `${existing.id}.v${nextVersion}${stagedBinary.ext}`;
-      const finalFilePath = await assertContainedPath(
+      const finalFilePath = await assertExactContainedPath(
         mediaDir,
         path.join(mediaDir, nextFilePath),
         { label: `media file "${nextFilePath}"` },
@@ -3813,7 +5081,7 @@ export class ContextDeckStore {
     ) {
       const ext = existing.kind === 'html' ? '.html' : existing.kind === 'json' ? '.json' : '.md';
       nextFilePath = `${existing.id}.v${nextVersion}${ext}`;
-      const targetContentPath = await assertContainedPath(
+      const targetContentPath = await assertExactContainedPath(
         mediaDir,
         path.join(mediaDir, nextFilePath),
         { label: `media file "${nextFilePath}"` },
@@ -3884,7 +5152,7 @@ export class ContextDeckStore {
       updatedAt: now,
     });
 
-    const metaPath = await assertContainedPath(
+    const metaPath = await assertExactContainedPath(
       mediaDir,
       path.join(mediaDir, `${updated.id}.meta.yaml`),
       { label: `media meta for "${updated.id}"` },
@@ -4097,10 +5365,42 @@ export class ContextDeckStore {
             : currentRevision;
         const ackRevision = Math.max(prevSynced, requestedAck);
 
-        const tailEvents =
-          ackRevision > prevSynced
-            ? await this.readEventsSince(slug, prevSynced, ackRevision)
-            : [];
+        let tailEvents: BoardEvent[] = [];
+        if (ackRevision > prevSynced) {
+          try {
+            tailEvents = await this.readEventsSince(slug, prevSynced, ackRevision, {
+              requireFile: true,
+            });
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+              throw new ConflictError(
+                `Cannot advance session "${existing.id}" sync cursor from r${prevSynced} to r${ackRevision}: events.jsonl is missing.`,
+                {
+                  sessionId: existing.id,
+                  prevSynced,
+                  requestedAck: ackRevision,
+                  currentRevision,
+                  historyIncomplete: true,
+                },
+              );
+            }
+            throw err;
+          }
+          const coverage = checkEventRevisionCoverage(tailEvents, prevSynced, ackRevision);
+          if (!coverage.complete) {
+            throw new ConflictError(
+              `Cannot advance session "${existing.id}" sync cursor from r${prevSynced} to r${ackRevision}: event history is incomplete (missing revisions: ${coverage.missingRevisions.join(', ')}).`,
+              {
+                sessionId: existing.id,
+                prevSynced,
+                requestedAck: ackRevision,
+                currentRevision,
+                historyIncomplete: true,
+                missingRevisions: coverage.missingRevisions,
+              },
+            );
+          }
+        }
         const digestResult = buildSessionDriftDigest({
           sessionId: existing.id,
           lastSyncedRevision: prevSynced,
@@ -4271,7 +5571,9 @@ export class ContextDeckStore {
         const existingBoardsSet = new Set(boards.map((b) => b.slug));
 
         const allRaw = await this.listAllRawSessions({ skipCorrupt: true, onCorrupt });
-        const existing = allRaw.find((s) => s.externalRef === params.externalRef);
+        const existing = allRaw.find((s) =>
+          sameSessionExternalRef(s.externalRef, s.harness, params.externalRef, params.harness),
+        );
 
         let nextMeta: SessionMetadata;
         let wasCreated = false;
@@ -4285,13 +5587,16 @@ export class ContextDeckStore {
             id: existing.id,
             title: existing.title,
             harness: existing.harness,
-            externalRef: existing.externalRef,
+            ...(existing.externalRef !== undefined ? { externalRef: existing.externalRef } : {}),
             board: resolvedBoardSlug,
             parentSessionId: existing.parentSessionId,
             relatedSessionIds: existing.relatedSessionIds,
             status: existing.status === 'idle' || existing.status === 'paused' ? 'active' : existing.status,
             summary: existing.summary,
             focusFiles: existing.focusFiles,
+            source: existing.source ?? 'manual',
+            ...(existing.model !== undefined ? { model: existing.model } : {}),
+            ...(existing.branchReason !== undefined ? { branchReason: existing.branchReason } : {}),
             createdAt: existing.createdAt,
             updatedAt:
               existing.status === 'idle' ||
@@ -4414,8 +5719,8 @@ export class ContextDeckStore {
       revision: number;
       result: SessionDigestResult;
     } | null = null;
-    const fastMatch = (await this.listAllRawSessions({ skipCorrupt: true, onCorrupt })).find(
-      (s) => s.externalRef === params.externalRef,
+    const fastMatch = (await this.listAllRawSessions({ skipCorrupt: true, onCorrupt })).find((s) =>
+      sameSessionExternalRef(s.externalRef, s.harness, params.externalRef, params.harness),
     );
     if (fastMatch) {
       const boardSlug = fastMatch.board;
@@ -4436,43 +5741,65 @@ export class ContextDeckStore {
             return { action: 'noop' };
           }
         } else {
-          const tailEvents = await this.readEventsSince(boardSlug, lastSynced, config.revision);
-          const fastDigest = buildSessionDriftDigest({
-            sessionId: fastMatch.id,
-            lastSyncedRevision: lastSynced,
-            currentRevision: config.revision,
-            events: tailEvents,
-            maxLines: params.maxDigestLines,
-          });
-          cachedFastDigest = {
-            sessionId: fastMatch.id,
-            boardSlug,
-            lastSynced,
-            revision: config.revision,
-            result: fastDigest,
-          };
-
-          if (fastDigest.behindBy === 0 || fastDigest.digest.length === 0) {
-            // H8 + R2-2: Fast-forward runtime cursor via bounded locked commit (swallows lock timeout)
-            await this.commitHookDelivery(
-              {
-                sessionId: fastMatch.id,
-                boardSlug,
-                revision: config.revision,
-                stampCursorThrottle: false,
-                now: nowStr,
-              },
-              { maxWaitMs: Math.min(maxWaitMs, 250) },
-            );
+          let tailEvents: BoardEvent[] | null = null;
+          try {
+            tailEvents = await this.readEventsSince(boardSlug, lastSynced, config.revision, {
+              requireFile: true,
+            });
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+              tailEvents = null;
+            } else {
+              throw err;
+            }
+          }
+          const coverage =
+            tailEvents !== null
+              ? checkEventRevisionCoverage(tailEvents, lastSynced, config.revision)
+              : { complete: false, missingRevisions: [] };
+          if (!coverage.complete || tailEvents === null) {
+            // P1 #5: Fail closed on missing/incomplete events.jsonl — NEVER advance hook cursor past missing history.
             if (!needsReactivate) {
               return { action: 'noop' };
             }
-          } else if (params.throttleMs !== undefined && cursor?.lastCursorInjectAt) {
-            const lastInjectMs = Date.parse(cursor.lastCursorInjectAt);
-            if (Number.isFinite(lastInjectMs) && nowMs - lastInjectMs < params.throttleMs) {
-              // D12: Never advance cursor when throttled
+          } else {
+            const fastDigest = buildSessionDriftDigest({
+              sessionId: fastMatch.id,
+              lastSyncedRevision: lastSynced,
+              currentRevision: config.revision,
+              events: tailEvents,
+              maxLines: params.maxDigestLines,
+            });
+            cachedFastDigest = {
+              sessionId: fastMatch.id,
+              boardSlug,
+              lastSynced,
+              revision: config.revision,
+              result: fastDigest,
+            };
+
+            if (fastDigest.behindBy === 0 || fastDigest.digest.length === 0) {
+              // H8 + R2-2: Fast-forward runtime cursor via bounded locked commit (swallows lock timeout)
+              await this.commitHookDelivery(
+                {
+                  sessionId: fastMatch.id,
+                  boardSlug,
+                  revision: config.revision,
+                  stampCursorThrottle: false,
+                  now: nowStr,
+                },
+                { maxWaitMs: Math.min(maxWaitMs, 250) },
+              );
               if (!needsReactivate) {
-                return { action: 'throttled' };
+                return { action: 'noop' };
+              }
+            } else if (params.throttleMs !== undefined && cursor?.lastCursorInjectAt) {
+              const lastInjectMs = Date.parse(cursor.lastCursorInjectAt);
+              if (Number.isFinite(lastInjectMs) && nowMs - lastInjectMs < params.throttleMs) {
+                // D12: Never advance cursor when throttled
+                if (!needsReactivate) {
+                  return { action: 'throttled' };
+                }
               }
             }
           }
@@ -4493,7 +5820,9 @@ export class ContextDeckStore {
         const existingBoardsSet = new Set(boards.map((b) => b.slug));
 
         const allRaw = await this.listAllRawSessions({ skipCorrupt: true, onCorrupt });
-        const existing = allRaw.find((s) => s.externalRef === params.externalRef);
+        const existing = allRaw.find((s) =>
+          sameSessionExternalRef(s.externalRef, s.harness, params.externalRef, params.harness),
+        );
 
         if (!existing) {
           const boardSlug = routeBoardForCwd(boards, params.cwd, this.projectRoot, defaultBoard);
@@ -4550,6 +5879,9 @@ export class ContextDeckStore {
             status: 'active',
             summary: existing.summary,
             focusFiles: existing.focusFiles,
+            source: existing.source ?? 'manual',
+            ...(existing.model !== undefined ? { model: existing.model } : {}),
+            ...(existing.branchReason !== undefined ? { branchReason: existing.branchReason } : {}),
             createdAt: existing.createdAt,
             updatedAt: nowStr,
           });
@@ -4572,20 +5904,47 @@ export class ContextDeckStore {
           return { action: 'noop' as const };
         }
 
-        const digestResult =
+        let digestResult: SessionDigestResult;
+        if (
           cachedFastDigest &&
           cachedFastDigest.sessionId === activeExisting.id &&
           cachedFastDigest.boardSlug === boardSlug &&
           cachedFastDigest.lastSynced === lastSynced &&
           cachedFastDigest.revision === boardConfig.revision
-            ? cachedFastDigest.result
-            : buildSessionDriftDigest({
-                sessionId: activeExisting.id,
-                lastSyncedRevision: lastSynced,
-                currentRevision: boardConfig.revision,
-                events: await this.readEventsSince(boardSlug, lastSynced, boardConfig.revision),
-                maxLines: params.maxDigestLines,
-              });
+        ) {
+          digestResult = cachedFastDigest.result;
+        } else {
+          let lockedTailEvents: BoardEvent[] | null = null;
+          try {
+            lockedTailEvents = await this.readEventsSince(
+              boardSlug,
+              lastSynced,
+              boardConfig.revision,
+              { requireFile: true },
+            );
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+              lockedTailEvents = null;
+            } else {
+              throw err;
+            }
+          }
+          const lockedCoverage =
+            lockedTailEvents !== null
+              ? checkEventRevisionCoverage(lockedTailEvents, lastSynced, boardConfig.revision)
+              : { complete: false, missingRevisions: [] };
+          if (!lockedCoverage.complete || lockedTailEvents === null) {
+            // P1 #5: Fail closed on missing/incomplete events.jsonl — leave cursor unchanged.
+            return { action: 'noop' as const };
+          }
+          digestResult = buildSessionDriftDigest({
+            sessionId: activeExisting.id,
+            lastSyncedRevision: lastSynced,
+            currentRevision: boardConfig.revision,
+            events: lockedTailEvents,
+            maxLines: params.maxDigestLines,
+          });
+        }
 
         if (digestResult.behindBy === 0 || digestResult.digest.length === 0) {
           // H8 + R2-2: Fast-forward runtime cursor using unlocked helper (workspace lock already held)
@@ -4640,14 +5999,15 @@ export class ContextDeckStore {
    */
   public async markHookSessionIdle(params: {
     externalRef: string;
+    harness?: string;
     maxWaitMs?: number;
     onCorruptSession?: (filePath: string, message: string) => void;
   }): Promise<boolean> {
     const onCorrupt = (filePath: string, err: unknown) => {
       params.onCorruptSession?.(filePath, err instanceof Error ? err.message : String(err));
     };
-    const fastMatch = (await this.listAllRawSessions({ skipCorrupt: true, onCorrupt })).find(
-      (s) => s.externalRef === params.externalRef,
+    const fastMatch = (await this.listAllRawSessions({ skipCorrupt: true, onCorrupt })).find((s) =>
+      sameSessionExternalRef(s.externalRef, s.harness, params.externalRef, params.harness),
     );
     if (
       !fastMatch ||
@@ -4663,8 +6023,8 @@ export class ContextDeckStore {
       this.runtimeDir,
       async (assertActive) => {
         await this.migrateLegacySessionsUnlocked(assertActive, { skipCorrupt: true, onCorrupt });
-        const current = (await this.listAllRawSessions({ skipCorrupt: true, onCorrupt })).find(
-          (s) => s.externalRef === params.externalRef,
+        const current = (await this.listAllRawSessions({ skipCorrupt: true, onCorrupt })).find((s) =>
+          sameSessionExternalRef(s.externalRef, s.harness, params.externalRef, params.harness),
         );
         if (
           !current ||
@@ -4685,6 +6045,9 @@ export class ContextDeckStore {
           status: 'idle',
           summary: current.summary,
           focusFiles: current.focusFiles,
+          source: current.source ?? 'manual',
+          ...(current.model !== undefined ? { model: current.model } : {}),
+          ...(current.branchReason !== undefined ? { branchReason: current.branchReason } : {}),
           createdAt: current.createdAt,
           updatedAt: nowIso(),
         });
@@ -4977,12 +6340,48 @@ export class ContextDeckStore {
       sessionId?: string | null;
       jobId?: string;
       leaseToken?: string;
+      expectedVersion?: number;
+      expectedCreatedAt?: string;
+      expectedDecisionIds?: string[];
+      expectedContentHash?: string;
+      expectedDecisionDigest?: string;
+      requireExisting?: boolean;
       note?: string;
       now?: Date;
     },
     actor: Actor = DEFAULT_ACTOR,
   ): Promise<Diagram> {
     return this.mutate(boardSlug, actor, (tx) => this.upsertDiagramUnlocked(tx, input));
+  }
+
+  private async cancelOpenRefreshJobsForArtifactUnlocked(
+    tx: MutationContext,
+    artifactType: RefreshJobArtifactType,
+    artifactId: string,
+    reason: string,
+  ): Promise<void> {
+    const jobs = await this.listJobsRaw(tx.slug);
+    const nowStr = nowIso();
+    for (const job of jobs) {
+      if (job.artifactType !== artifactType || job.artifactId !== artifactId) continue;
+      if (job.status !== 'queued' && job.status !== 'claimed') continue;
+      const { leaseToken: _legacyToken, ...cleanJob } = job;
+      const failed = RefreshJobSchema.parse({
+        ...cleanJob,
+        status: 'failed',
+        leaseTokenHash: null,
+        leaseExpiresAt: null,
+        result: { error: reason },
+        updatedAt: nowStr,
+      });
+      const jobPath = await this.safeBoardFilePath(tx.slug, 'jobs', `${failed.id}.yaml`);
+      tx.stageFile(jobPath, ContextDeckStore.serializeJobForDisk(failed));
+      tx.addEvent({
+        kind: 'job.failed',
+        entityId: failed.id,
+        summary: `Cancelled refresh job ${failed.id}: ${reason}`,
+      });
+    }
   }
 
   public async deleteDiagram(
@@ -5000,6 +6399,12 @@ export class ContextDeckStore {
       tx.stageDelete(metaPath);
       tx.stageDelete(mmdPath);
       tx.stageDelete(excalPath);
+      await this.cancelOpenRefreshJobsForArtifactUnlocked(
+        tx,
+        'diagram',
+        diagramId,
+        `Target diagram "${diagramId}" was deleted.`,
+      );
       tx.addEvent({
         kind: 'diagram.deleted',
         entityId: diagramId,
@@ -5141,7 +6546,7 @@ export class ContextDeckStore {
         });
 
         if (preStagedTmp && storedFileName) {
-          const finalFilePath = await assertContainedPath(
+          const finalFilePath = await assertExactContainedPath(
             mediaDir,
             path.join(mediaDir, storedFileName),
             { label: `media file "${storedFileName}"` },
@@ -5149,7 +6554,7 @@ export class ContextDeckStore {
           tx.stagePreStagedFile(preStagedTmp, finalFilePath);
         }
 
-        const metaPath = await assertContainedPath(
+        const metaPath = await assertExactContainedPath(
           mediaDir,
           path.join(mediaDir, `${artifact.id}.meta.yaml`),
           { label: `media meta "${artifact.id}"` },
@@ -5216,6 +6621,11 @@ export class ContextDeckStore {
       maxBytes?: number;
       jobId?: string;
       leaseToken?: string;
+      expectedVersion?: number;
+      expectedCreatedAt?: string;
+      expectedDecisionIds?: string[];
+      expectedContentHash?: string;
+      expectedDecisionDigest?: string;
       note?: string;
       now?: Date;
     },
@@ -5296,21 +6706,29 @@ export class ContextDeckStore {
     await this.mutate(boardSlug, actor, async (tx) => {
       const existing = await this.readMediaById(tx.slug, mediaId, { loadContent: false });
       const mediaDir = await this.safeBoardFilePath(tx.slug, 'media');
-      const metaPath = await assertContainedPath(
+      const metaPath = await assertExactContainedPath(
         mediaDir,
         path.join(mediaDir, `${mediaId}.meta.yaml`),
         { label: `media meta "${mediaId}"` },
       );
       tx.stageDelete(metaPath);
 
-      // D19: Delete removes ALL immutable versions `<id>.v<N>.<ext>` + current filePath + history filePaths
+      // D19 / Round 2 P1 #2: Delete ONLY files demonstrably owned by `mediaId` (`<mediaId>` or
+      // `<mediaId>.v<N>` with an optional safe extension). Never delete another artifact's file
+      // even if a stale or imported history entry references a foreign filename.
+      const escapedId = mediaId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const ownedFileRegex = new RegExp(`^${escapedId}(?:\\.v\\d+)?(?:\\.[a-z0-9]{1,12})?$`);
       const filesToDelete = new Set<string>();
-      if (existing?.filePath) filesToDelete.add(existing.filePath);
+      if (existing?.filePath && ownedFileRegex.test(existing.filePath)) {
+        filesToDelete.add(existing.filePath);
+      }
       for (const h of existing?.history ?? []) {
-        if (h.filePath) filesToDelete.add(h.filePath);
+        if (h.filePath && ownedFileRegex.test(h.filePath)) {
+          filesToDelete.add(h.filePath);
+        }
       }
       const allMediaFiles = await listFilesStrict(mediaDir);
-      const versionRegex = new RegExp(`^${mediaId}\\.v\\d+(?:\\.[a-z0-9]{1,12})?$`);
+      const versionRegex = new RegExp(`^${escapedId}\\.v\\d+(?:\\.[a-z0-9]{1,12})?$`);
       for (const file of allMediaFiles) {
         if (versionRegex.test(file)) {
           filesToDelete.add(file);
@@ -5318,11 +6736,18 @@ export class ContextDeckStore {
       }
 
       for (const relFile of filesToDelete) {
-        const assetPath = await assertContainedPath(mediaDir, path.join(mediaDir, relFile), {
+        const assetPath = await assertExactContainedPath(mediaDir, path.join(mediaDir, relFile), {
           label: `media file "${relFile}"`,
         });
         tx.stageDelete(assetPath);
       }
+
+      await this.cancelOpenRefreshJobsForArtifactUnlocked(
+        tx,
+        'media',
+        mediaId,
+        `Target media artifact "${mediaId}" was deleted.`,
+      );
 
       tx.addEvent({
         kind: 'media.deleted',
@@ -5418,7 +6843,7 @@ export class ContextDeckStore {
             keptFiles.push(cand.file);
             continue;
           }
-          const absPath = await assertContainedPath(mediaDir, path.join(mediaDir, cand.file), {
+          const absPath = await assertExactContainedPath(mediaDir, path.join(mediaDir, cand.file), {
             label: `prune media "${cand.file}"`,
           });
           const st = await fs.stat(absPath).catch(() => null);
@@ -5446,7 +6871,7 @@ export class ContextDeckStore {
     if (!artifact?.filePath) return null;
     const mediaDir = await this.safeBoardFilePath(slug, 'media');
     const candidate = path.join(mediaDir, artifact.filePath);
-    const absolutePath = await assertContainedPath(mediaDir, candidate, {
+    const absolutePath = await assertExactContainedPath(mediaDir, candidate, {
       label: `media file for "${mediaId}"`,
     });
     if (!existsSync(absolutePath)) return null;
@@ -5510,6 +6935,33 @@ export class ContextDeckStore {
         nowDate.getTime(),
       );
       if (activeClaim) {
+        const expectedClaimVersion = activeClaim.job.claimedBaseVersion ?? activeClaim.job.baseVersion;
+        if (existing.version !== expectedClaimVersion) {
+          throw new ConflictError(
+            `Quiz "${existing.id}" changed from claimed version v${expectedClaimVersion} to v${existing.version}; refusing stale refresh job publication.`,
+            {
+              artifactId: existing.id,
+              jobId: activeClaim.job.id,
+              expectedVersion: expectedClaimVersion,
+              currentVersion: existing.version,
+            },
+          );
+        }
+        const expectedClaimHash = activeClaim.job.claimedContentHash ?? activeClaim.job.inputContentHash;
+        if (expectedClaimHash) {
+          const actualQuizHash = ContextDeckStore.sha256Hex(JSON.stringify(existing.questions));
+          if (actualQuizHash !== expectedClaimHash) {
+            throw new ConflictError(
+              `Quiz "${existing.id}" questions changed after refresh job "${activeClaim.job.id}" claimed it.`,
+              {
+                artifactId: existing.id,
+                jobId: activeClaim.job.id,
+                expectedContentHash: expectedClaimHash,
+                currentContentHash: actualQuizHash,
+              },
+            );
+          }
+        }
         if (
           !patch.questions ||
           JSON.stringify(patch.questions) === JSON.stringify(existing.questions)
@@ -5805,7 +7257,7 @@ export class ContextDeckStore {
           updatedAt: now,
         });
         const mediaDir = await this.safeBoardFilePath(tx.slug, 'media');
-        const metaPath = await assertContainedPath(
+        const metaPath = await assertExactContainedPath(
           mediaDir,
           path.join(mediaDir, `${updated.id}.meta.yaml`),
           { label: `media meta "${updated.id}"` },
@@ -6060,12 +7512,53 @@ export class ContextDeckStore {
         if (!target) return null;
       }
 
+      // P2 #7: Snapshot the target artifact's current version and content hash at claim time so
+      // publication under this lease ALWAYS fails closed if a human or other writer edits the artifact concurrently.
+      // If the target artifact is currently corrupt on disk, fall back to the job's recorded baseVersion/hash
+      // so the worker can claim the job and cleanly transition it to `failed` during setup (R2-7).
+      let claimedBaseVersion = target.baseVersion;
+      let claimedContentHash = target.inputContentHash;
+      try {
+        if (target.artifactType === 'diagram') {
+          const diag = await this.readDiagramById(tx.slug, target.artifactId);
+          if (!diag) {
+            throw new NotFoundError(`Target diagram "${target.artifactId}" no longer exists.`);
+          }
+          claimedBaseVersion = diag.version;
+          claimedContentHash = ContextDeckStore.sha256Hex(diag.content);
+        } else if (target.artifactType === 'media') {
+          const media = await this.readMediaById(tx.slug, target.artifactId, { loadContent: true });
+          if (!media) {
+            throw new NotFoundError(`Target media "${target.artifactId}" no longer exists.`);
+          }
+          claimedBaseVersion = media.version;
+          if (media.content !== undefined) {
+            claimedContentHash = ContextDeckStore.sha256Hex(media.content);
+          } else if (media.history.at(-1)?.contentHash) {
+            claimedContentHash = media.history.at(-1)?.contentHash;
+          }
+        } else {
+          const quiz = await this.readQuizById(tx.slug, target.artifactId);
+          if (!quiz) {
+            throw new NotFoundError(`Target quiz "${target.artifactId}" no longer exists.`);
+          }
+          claimedBaseVersion = quiz.version;
+          claimedContentHash = ContextDeckStore.sha256Hex(JSON.stringify(quiz.questions));
+        }
+      } catch (err) {
+        if (!(err instanceof CorruptDataError)) {
+          throw err;
+        }
+      }
+
       const leaseToken = crypto.randomBytes(16).toString('hex');
       const leaseTokenHash = ContextDeckStore.sha256Hex(leaseToken);
       const leaseExpiresAt = new Date(nowMs + ttlMs).toISOString();
       const { leaseToken: _legacyToken, ...cleanTarget } = target;
       const updated = RefreshJobSchema.parse({
         ...cleanTarget,
+        claimedBaseVersion,
+        ...(claimedContentHash ? { claimedContentHash } : {}),
         status: 'claimed',
         claimedBy: input.claimedBy,
         leaseTokenHash,
@@ -6507,9 +8000,12 @@ export class ContextDeckStore {
       const id = input.id ? validateEntityId(input.id, 'annotationId') : shortId('ann');
       const dir = await this.safeBoardFilePath(tx.slug, 'annotations');
       await ensureDir(dir);
-      const filePath = await assertContainedPath(dir, path.join(dir, `${id}.json`), {
+      const filePath = await assertExactContainedPath(dir, path.join(dir, `${id}.json`), {
         label: `annotation ${id}`,
       });
+      if (input.id && existsSync(filePath)) {
+        throw new ConflictError(`Annotation "${id}" already exists on board "${tx.slug}".`);
+      }
       const now = nowIso();
       const annotation = AnnotationSchema.parse({
         id,
@@ -6529,10 +8025,14 @@ export class ContextDeckStore {
         updatedAt: now,
       });
       tx.stageFile(filePath, `${JSON.stringify(annotation, null, 2)}\n`);
+      // P1 #9 & P2 #16: Keep event summaries content-safe for notes (metadata only).
       tx.addEvent({
         kind: `annotation.${annotation.kind}`,
         entityId: annotation.id,
-        summary: `${annotation.kind === 'note' ? 'Pinned note' : annotation.kind === 'question' ? 'Asked Q&A' : 'Requested change'} on ${annotation.lens}: "${annotation.prompt.slice(0, 72)}"`,
+        summary:
+          annotation.kind === 'note'
+            ? `Added board note ${annotation.id} on ${annotation.lens}`
+            : `${annotation.kind === 'question' ? 'Asked Q&A' : 'Requested change'} on ${annotation.lens}: "${annotation.prompt.slice(0, 72)}"`,
       });
       return annotation;
     });
@@ -6565,6 +8065,28 @@ export class ContextDeckStore {
         throw new NotFoundError(`Annotation "${validId}" not found.`);
       }
       const existing = AnnotationSchema.parse(JSON.parse(existingRaw));
+      // P1 #13: Ordinary annotation PATCH cannot clear a live dispatchId without stopping its process.
+      if (
+        existing.status === 'running' &&
+        existing.dispatchId &&
+        patch.status !== undefined &&
+        patch.status !== 'running'
+      ) {
+        throw new ConflictError(
+          `Annotation "${validId}" has an active dispatch ("${existing.dispatchId}") in progress and cannot be manually transitioned via PATCH.`,
+        );
+      }
+      // P2 #13: Freeze prompt while annotation is actively running so a response can never be
+      // attached to a mutated prompt.
+      if (
+        existing.status === 'running' &&
+        ((patch.prompt !== undefined && patch.prompt !== existing.prompt) ||
+          (patch.runnerHarness !== undefined && patch.runnerHarness !== existing.runnerHarness))
+      ) {
+        throw new ConflictError(
+          `Annotation "${validId}" is currently running and its claimed input cannot be modified until the dispatch completes.`,
+        );
+      }
       const nextRaw: Record<string, unknown> = {
         ...existing,
         ...patch,
@@ -6573,17 +8095,258 @@ export class ContextDeckStore {
       if (patch.error === null || ('error' in patch && patch.error === undefined)) {
         delete nextRaw.error;
       }
+      if (patch.status && patch.status !== 'running') {
+        delete nextRaw.dispatchId;
+        delete nextRaw.ownerPid;
+      }
       const updated = AnnotationSchema.parse(nextRaw);
       tx.stageFile(filePath, `${JSON.stringify(updated, null, 2)}\n`);
+      // P2 #16: Emit revision-bumping, content-safe events for ALL meaningful annotation edits and terminal states.
+      const errorChanged = (existing.error ?? null) !== (updated.error ?? null);
       if (patch.status === 'answered' || patch.status === 'resolved') {
         tx.addEvent({
           kind: `annotation.${patch.status}`,
           entityId: updated.id,
-          summary: `${patch.status === 'answered' ? 'Answered Q&A' : 'Resolved change request'}: "${updated.prompt.slice(0, 68)}"`,
+          summary: `${patch.status === 'answered' ? 'Answered Q&A' : 'Resolved change request'} ${updated.id}`,
+        });
+      } else if (patch.status === 'error') {
+        tx.addEvent({
+          kind: 'annotation.failed',
+          entityId: updated.id,
+          summary: `Annotation ${updated.id} dispatch failed`,
+        });
+      } else if (
+        (patch.prompt !== undefined && patch.prompt !== existing.prompt) ||
+        (patch.response !== undefined && patch.response !== existing.response) ||
+        (patch.runnerHarness !== undefined && patch.runnerHarness !== existing.runnerHarness) ||
+        errorChanged ||
+        (patch.resultingDecisionId !== undefined &&
+          patch.resultingDecisionId !== existing.resultingDecisionId) ||
+        (patch.savedToMastery !== undefined && patch.savedToMastery !== existing.savedToMastery) ||
+        (patch.status !== undefined && patch.status !== existing.status)
+      ) {
+        tx.addEvent({
+          kind: 'annotation.updated',
+          entityId: updated.id,
+          summary: `Updated annotation ${updated.id} on ${updated.lens}`,
         });
       }
       return updated;
     });
+  }
+
+  /**
+   * Atomically claim a dispatch attempt for a question/change_request annotation under the workspace lock (P2 #13, Round 2 P1 #4).
+   * - If a dispatch is already running and its owner process is alive (or its runner process group is still
+   *   pending termination confirmation), returns `{ claimed: false, alreadyCompleted: false, annotation, dispatchId }`.
+   * - If the annotation is already `answered`/`resolved` (or `attemptKey` matches `lastCompletedAttemptKey`)
+   *   and `force !== true`, returns `{ claimed: false, alreadyCompleted: true, annotation, dispatchId: '' }`
+   *   so HTTP retries after completion never re-execute a change request.
+   * - If the previous owner process died, confirms any detached runner process group (`runnerPid`) has
+   *   terminated before allowing a fresh claim.
+   */
+  public async claimAnnotationDispatch(
+    boardSlug: string | undefined,
+    annotationId: string,
+    options: { runnerHarness?: string; attemptKey?: string; force?: boolean } = {},
+    actor: Actor = { type: 'system', label: 'runner-dispatch' },
+  ): Promise<{
+    claimed: boolean;
+    alreadyCompleted?: boolean;
+    annotation: Annotation;
+    dispatchId: string;
+  }> {
+    const validId = validateEntityId(annotationId, 'annotationId');
+    return this.mutate(boardSlug, actor, async (tx) => {
+      const filePath = await this.safeBoardFilePath(tx.slug, 'annotations', `${validId}.json`);
+      const existingRaw = await readFileStrict(filePath);
+      if (existingRaw === null) {
+        throw new NotFoundError(`Annotation "${validId}" not found.`);
+      }
+      const existing = AnnotationSchema.parse(JSON.parse(existingRaw));
+      if (existing.kind === 'note') {
+        throw new ValidationError('Board notes cannot be dispatched to a local runner.');
+      }
+      const requestedKey = options.attemptKey?.trim();
+      if (options.force && !requestedKey) {
+        throw new ValidationError('An intentional rerun requires a fresh attemptKey.');
+      }
+      if (!requestedKey && (existing.lastCompletedAttemptKey || existing.completedAttemptKeys.length)) {
+        return { claimed: false, alreadyCompleted: true, annotation: existing, dispatchId: '' };
+      }
+      if (requestedKey && (existing.completedAttemptKeys.includes(requestedKey) ||
+          existing.lastCompletedAttemptKey === requestedKey)) {
+        return { claimed: false, alreadyCompleted: true, annotation: existing, dispatchId: '' };
+      }
+      if (existing.status === 'running' && existing.dispatchId) {
+        if (!this.isAnnotationDispatchOwnerStaleSync(existing)) {
+          return {
+            claimed: false,
+            alreadyCompleted: false,
+            annotation: existing,
+            dispatchId: existing.dispatchId,
+          };
+        }
+        // Owner HTTP server crashed, PID was reused, OR previous supervisor hit post-kill deadline with
+        // an unconfirmed process group: verify/stop any locally tracked runner process group before reclaiming!
+        const safeToReclaim = await this.ensureOrphanedDispatchStopped(
+          tx.slug,
+          existing.id,
+          existing.kind,
+          existing.dispatchId,
+          existing.ownerPid,
+        );
+        if (!safeToReclaim) {
+          return {
+            claimed: false,
+            alreadyCompleted: false,
+            annotation: existing,
+            dispatchId: existing.dispatchId,
+          };
+        }
+      } else if (!options.force) {
+        if (existing.status === 'answered' || existing.status === 'resolved') {
+          if (!options.attemptKey || options.attemptKey === existing.lastCompletedAttemptKey) {
+            return {
+              claimed: false,
+              alreadyCompleted: true,
+              annotation: existing,
+              dispatchId: '',
+            };
+          }
+        } else if (
+          options.attemptKey &&
+          existing.lastCompletedAttemptKey &&
+          options.attemptKey === existing.lastCompletedAttemptKey
+        ) {
+          return {
+            claimed: false,
+            alreadyCompleted: true,
+            annotation: existing,
+            dispatchId: '',
+          };
+        }
+      }
+
+      const dispatchId = shortId('dsp');
+      const attemptKey = options.attemptKey?.trim() || dispatchId;
+      const nextRaw: Record<string, unknown> = {
+        ...existing,
+        status: 'running',
+        dispatchId,
+        attemptKey,
+        ownerPid: process.pid,
+        runnerHarness: options.runnerHarness ?? existing.runnerHarness,
+        updatedAt: nowIso(),
+      };
+      delete nextRaw.error;
+      const updated = AnnotationSchema.parse(nextRaw);
+      tx.stageFile(filePath, `${JSON.stringify(updated, null, 2)}\n`);
+      tx.addEvent({
+        kind: 'annotation.dispatched',
+        entityId: updated.id,
+        summary: `Dispatched annotation ${updated.id} (${updated.runnerHarness})`,
+      });
+      return { claimed: true, alreadyCompleted: false, annotation: updated, dispatchId };
+    });
+  }
+
+  /**
+   * Complete an active annotation dispatch attempt ONLY if `dispatchId` still matches the claimed attempt (P2 #13).
+   * When `processConfirmedStopped === false` (P1 #4), keeps the annotation `running` with its `dispatchId`
+   * and preserves the user-private local dispatch recovery record marked `terminationPending` so no duplicate
+   * concurrent run can start until the process group is confirmed dead.
+   */
+  public async completeAnnotationDispatch(
+    boardSlug: string | undefined,
+    annotationId: string,
+    input: {
+      dispatchId: string;
+      status: 'answered' | 'resolved' | 'error';
+      response?: string;
+      error?: string | null;
+      runnerHarness?: string;
+      savedToMastery?: boolean;
+      processConfirmedStopped?: boolean;
+    },
+    actor: Actor = DEFAULT_ACTOR,
+  ): Promise<Annotation> {
+    const validId = validateEntityId(annotationId, 'annotationId');
+    const processConfirmedStopped = input.processConfirmedStopped !== false;
+    if (!processConfirmedStopped) {
+      this.markLocalDispatchTerminationPendingSync(input.dispatchId);
+    }
+    const result = await this.mutate(boardSlug, actor, async (tx) => {
+      const filePath = await this.safeBoardFilePath(tx.slug, 'annotations', `${validId}.json`);
+      const existingRaw = await readFileStrict(filePath);
+      if (existingRaw === null) {
+        throw new NotFoundError(`Annotation "${validId}" not found.`);
+      }
+      const existing = AnnotationSchema.parse(JSON.parse(existingRaw));
+      if (existing.dispatchId !== input.dispatchId) {
+        throw new ConflictError(
+          `Annotation "${validId}" dispatch "${input.dispatchId}" is no longer active (current: ${existing.dispatchId ?? 'none'}).`,
+        );
+      }
+      if (!processConfirmedStopped) {
+        const pendingRaw: Record<string, unknown> = {
+          ...existing,
+          status: 'running',
+          error:
+            input.error ??
+            'Runner process group termination was not confirmed after shutdown/timeout; retaining recovery ownership.',
+          ...(input.response !== undefined ? { response: input.response } : {}),
+          ...(input.runnerHarness !== undefined ? { runnerHarness: input.runnerHarness } : {}),
+          updatedAt: nowIso(),
+        };
+        const updatedPending = AnnotationSchema.parse(pendingRaw);
+        tx.stageFile(filePath, `${JSON.stringify(updatedPending, null, 2)}\n`);
+        tx.addEvent({
+          kind: 'annotation.updated',
+          entityId: updatedPending.id,
+          summary: `Annotation ${updatedPending.id} dispatch termination pending`,
+        });
+        return updatedPending;
+      }
+
+      const nextRaw: Record<string, unknown> = {
+        ...existing,
+        status: input.status,
+        lastCompletedAttemptKey: existing.attemptKey ?? input.dispatchId,
+        completedAttemptKeys: [...new Set([
+          ...existing.completedAttemptKeys,
+          ...(existing.lastCompletedAttemptKey ? [existing.lastCompletedAttemptKey] : []),
+          existing.attemptKey ?? input.dispatchId,
+        ])],
+        ...(input.response !== undefined ? { response: input.response } : {}),
+        ...(input.runnerHarness !== undefined ? { runnerHarness: input.runnerHarness } : {}),
+        ...(input.savedToMastery !== undefined ? { savedToMastery: input.savedToMastery } : {}),
+        updatedAt: nowIso(),
+      };
+      delete nextRaw.dispatchId;
+      delete nextRaw.attemptKey;
+      delete nextRaw.ownerPid;
+      if (input.error === null || input.error === undefined) {
+        delete nextRaw.error;
+      } else {
+        nextRaw.error = input.error;
+      }
+      const updated = AnnotationSchema.parse(nextRaw);
+      tx.stageFile(filePath, `${JSON.stringify(updated, null, 2)}\n`);
+      tx.addEvent({
+        kind: input.status === 'error' ? 'annotation.failed' : `annotation.${input.status}`,
+        entityId: updated.id,
+        summary:
+          input.status === 'error'
+            ? `Annotation ${updated.id} dispatch failed`
+            : `${input.status === 'answered' ? 'Answered Q&A' : 'Resolved change request'} ${updated.id}`,
+      });
+      return updated;
+    });
+    if (processConfirmedStopped) {
+      await this.clearLocalDispatchRecord(input.dispatchId);
+    }
+    return result;
   }
 
   public async deleteAnnotation(
@@ -6594,7 +8357,38 @@ export class ContextDeckStore {
     const validId = validateEntityId(annotationId, 'annotationId');
     await this.mutate(boardSlug, actor, async (tx) => {
       const filePath = await this.safeBoardFilePath(tx.slug, 'annotations', `${validId}.json`);
+      const existingRaw = await readFileStrict(filePath);
+      if (existingRaw === null) {
+        throw new NotFoundError(`Annotation "${validId}" not found.`);
+      }
+      // Round 7 P1: Refuse to delete an annotation while an active dispatch is running (or an
+      // orphaned change_request cannot be confirmed stopped), preventing delete+recreate races.
+      const existing = AnnotationSchema.safeParse(JSON.parse(existingRaw));
+      if (existing.success && existing.data.status === 'running' && existing.data.dispatchId) {
+        if (!this.isAnnotationDispatchOwnerStaleSync(existing.data)) {
+          throw new ConflictError(
+            `Annotation "${validId}" has an active dispatch ("${existing.data.dispatchId}") in progress and cannot be deleted until it completes.`,
+          );
+        }
+        const safeToDelete = await this.ensureOrphanedDispatchStopped(
+          tx.slug,
+          existing.data.id,
+          existing.data.kind,
+          existing.data.dispatchId,
+          existing.data.ownerPid,
+        );
+        if (!safeToDelete) {
+          throw new ConflictError(
+            `Annotation "${validId}" has an orphaned dispatch ("${existing.data.dispatchId}") whose process could not be confirmed stopped.`,
+          );
+        }
+      }
       tx.stageDelete(filePath);
+      tx.addEvent({
+        kind: 'annotation.deleted',
+        entityId: validId,
+        summary: `Deleted annotation ${validId}`,
+      });
     });
   }
 
@@ -6626,7 +8420,9 @@ export class ContextDeckStore {
           seg === '.runtime' ||
           seg === '.cache' ||
           seg.startsWith('.lock') ||
-          seg.includes('.tmp')
+          seg.includes('.tmp') ||
+          seg === 'LIVE_CONTEXT.md' ||
+          /^LIVE_CONTEXT\.[^/]+\.md$/.test(seg)
         ) {
           return true;
         }
@@ -6656,7 +8452,10 @@ export class ContextDeckStore {
       const rel = path.relative(this.boardsDir, filePath);
       const parts = rel.split(path.sep);
       const slug = parts.length > 0 && parts[0] && !parts[0].startsWith('..') ? parts[0] : null;
-      const key = slug ?? '__workspace__';
+      // Round 2 P2 #5: Give board.yaml its own debounce bucket so sibling writes (e.g. jobs.json)
+      // in the same debounce window cannot suppress a committed board.yaml notification.
+      const isBoardYaml = path.basename(filePath) === 'board.yaml';
+      const key = `${slug ?? '__workspace__'}:${isBoardYaml ? 'board.yaml' : 'other'}`;
       const existing = timers.get(key);
       if (existing) clearTimeout(existing);
       timers.set(

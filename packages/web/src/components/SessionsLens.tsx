@@ -34,7 +34,7 @@ import {
 import type { BoardSnapshot, DiscoveredLocalSession, Session, SessionStatus } from '../types';
 import { api } from '../api';
 import { isSafeHttpUrl } from '../security';
-import { buildSessionDeltaMarkdown } from '../utils/delta';
+import { buildSessionDelta } from '../utils/delta';
 import { DecisionChip, HarnessBadge, StatusBadge } from './Badge';
 import { SectionNotesPin } from './SectionNotesPin';
 import { InfoHint, Tooltip } from './Tooltip';
@@ -225,6 +225,9 @@ export function SessionsLens({
   const [cliSyncing, setCliSyncing] = useState(false);
   const [backfilling, setBackfilling] = useState(false);
   const [hookFeedback, setHookFeedback] = useState<string | null>(null);
+  const [syncFeedback, setSyncFeedback] = useState<{ kind: 'ok' | 'error'; message: string } | null>(
+    null,
+  );
   const [copiedDelta, setCopiedDelta] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -317,15 +320,62 @@ export function SessionsLens({
 
   const handleCopyDeltaAndSync = async () => {
     if (!selectedSession) return;
-    const md = buildSessionDeltaMarkdown(snapshot, selectedSession);
+    setSyncFeedback(null);
+    // P1 #8: Never advance session sync cursor if clipboard copy fails.
+    if (!navigator.clipboard?.writeText) {
+      setSyncFeedback({
+        kind: 'error',
+        message: 'Clipboard API unavailable; session cursor left unchanged.',
+      });
+      return;
+    }
+    // Round 2 P1 #5: Fetch full event history (?events=all) so >200-event boards never skip
+    // undelivered events before the latest-200 suffix when computing the delta and ackRevision.
+    let fullSnapshot: BoardSnapshot;
+    try {
+      fullSnapshot = await api.getBoard(snapshot.config.slug, { allEvents: true });
+    } catch (err) {
+      setSyncFeedback({
+        kind: 'error',
+        message: `Failed to fetch full board history (${err instanceof Error ? err.message : 'request failed'}); session cursor left unchanged.`,
+      });
+      return;
+    }
+    const freshSession =
+      fullSnapshot.sessions.find((s) => s.id === selectedSession.id) ?? selectedSession;
+    const {
+      markdown: md,
+      ackRevision,
+      omittedCount,
+      historyIncomplete,
+      missingRevisions,
+    } = buildSessionDelta(fullSnapshot, freshSession);
+    if (historyIncomplete) {
+      setSyncFeedback({
+        kind: 'error',
+        message: `Incomplete event history between r${freshSession.lastSyncedRevision} and r${fullSnapshot.config.revision} (missing: ${missingRevisions.join(', ')}); session cursor left unchanged.`,
+      });
+      return;
+    }
     try {
       await navigator.clipboard.writeText(md);
-    } catch {
-      // ignore clipboard errors
+    } catch (err) {
+      setSyncFeedback({
+        kind: 'error',
+        message: `Clipboard copy failed (${err instanceof Error ? err.message : 'permission denied'}); session cursor left unchanged.`,
+      });
+      return;
     }
     setCopiedDelta(true);
     setTimeout(() => setCopiedDelta(false), 2000);
-    await api.syncSession(snapshot.config.slug, selectedSession.id);
+    await api.syncSession(fullSnapshot.config.slug, freshSession.id, ackRevision);
+    setSyncFeedback({
+      kind: 'ok',
+      message:
+        omittedCount > 0
+          ? `Copied delta through r${ackRevision} (${omittedCount} newer event(s) remain).`
+          : `Copied delta and acknowledged r${ackRevision}.`,
+    });
     onRefresh();
   };
 
@@ -343,8 +393,9 @@ export function SessionsLens({
   const handleLinkRealSession = async (item: DiscoveredLocalSession) => {
     setLinkingRef(item.externalRef);
     try {
+      // P2 #11: Always pass harness-qualified externalRef so bare IDs across harnesses cannot collide.
       await api.linkDiscoveredSessions(snapshot.config.slug, {
-        externalRefs: [item.externalRef],
+        externalRefs: [`${item.harness}:${item.externalRef}`],
         branchReason: item.branchReason,
       });
       const res = await api.discoverLocalSessions(snapshot.config.slug);
@@ -358,9 +409,19 @@ export function SessionsLens({
   const handleCliSync = async () => {
     if (!selectedSession) return;
     setCliSyncing(true);
+    setSyncFeedback(null);
     try {
-      await api.cliSyncSession(snapshot.config.slug, selectedSession.id);
+      const { job } = await api.cliSyncSession(snapshot.config.slug, selectedSession.id);
+      setSyncFeedback({
+        kind: job.status === 'error' ? 'error' : 'ok',
+        message: job.error || job.summary || `Sync finished (${job.status}).`,
+      });
       onRefresh();
+    } catch (err) {
+      setSyncFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setCliSyncing(false);
     }
@@ -397,8 +458,18 @@ export function SessionsLens({
 
   const handleSync = async () => {
     if (!selectedSession) return;
-    await api.syncSession(snapshot.config.slug, selectedSession.id);
-    onRefresh();
+    setSyncFeedback(null);
+    const rev = snapshot.config.revision;
+    try {
+      await api.syncSession(snapshot.config.slug, selectedSession.id, rev);
+      setSyncFeedback({ kind: 'ok', message: `Marked session synced to r${rev}.` });
+      onRefresh();
+    } catch (err) {
+      setSyncFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
   };
 
   const handleDelete = async () => {
@@ -673,6 +744,27 @@ export function SessionsLens({
                           </>
                         )}
                       </button>
+                    )}
+                    {syncFeedback && (
+                      <div
+                        role={syncFeedback.kind === 'error' ? 'alert' : 'status'}
+                        className="text-[11px] leading-snug rounded-md px-2 py-1 border"
+                        style={
+                          syncFeedback.kind === 'error'
+                            ? {
+                                color: 'var(--danger)',
+                                borderColor: 'var(--danger-border)',
+                                background: 'var(--danger-soft)',
+                              }
+                            : {
+                                color: 'var(--ok)',
+                                borderColor: 'var(--ok-border)',
+                                background: 'var(--ok-soft)',
+                              }
+                        }
+                      >
+                        {syncFeedback.message}
+                      </div>
                     )}
                   </div>
                 ) : (

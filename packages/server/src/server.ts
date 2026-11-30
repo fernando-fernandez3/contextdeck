@@ -19,6 +19,8 @@ export interface StartServerOptions {
   webDistDir?: string;
   maxMediaBytes?: number;
   bootstrapTtlMs?: number;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
 }
 
 export function resolveDefaultWebDistDir(
@@ -74,6 +76,8 @@ export async function startServer(options: StartServerOptions): Promise<{
     allowedHosts,
     maxMediaBytes: options.maxMediaBytes,
     bootstrapTtlMs: options.bootstrapTtlMs,
+    env: options.env,
+    homeDir: options.homeDir,
   });
 
   const server = serve({
@@ -114,10 +118,15 @@ export async function startServer(options: StartServerOptions): Promise<{
     token,
     mintBootstrapCode,
     close: async () => {
-      await closeApp();
-      await new Promise<void>((resolve, reject) => {
+      // Stop accepting new HTTP connections immediately while active dispatches & SSE streams drain cleanly.
+      const serverClosed = new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
+      await closeApp();
+      if ('closeIdleConnections' in server && typeof server.closeIdleConnections === 'function') {
+        server.closeIdleConnections();
+      }
+      await serverClosed;
     },
   };
 }

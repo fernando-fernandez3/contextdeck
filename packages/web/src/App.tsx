@@ -102,6 +102,7 @@ export function App() {
   const initialLensChosenForSlugRef = useRef<string | null>(null);
   const userPickedLensRef = useRef<boolean>(false);
   const selectedSlugRef = useRef<string | null>(null);
+  const boardLoadGenRef = useRef<number>(0);
   selectedSlugRef.current = selectedSlug;
 
   const navigateLens = useCallback((lens: string) => {
@@ -122,11 +123,19 @@ export function App() {
   }, []);
 
   const loadBoard = useCallback(async (slug: string, options?: { autoPickInitialLens?: boolean }) => {
+    // P2 #20: Ignore late refresh calls for non-selected boards BEFORE bumping request generation
+    // so a stale callback from board A can never invalidate board B's in-flight load.
+    if (selectedSlugRef.current !== slug) return;
+    const reqGen = ++boardLoadGenRef.current;
+    const isCurrentRequest = () =>
+      reqGen === boardLoadGenRef.current && selectedSlugRef.current === slug;
+
     try {
       const [snap, report] = await Promise.all([
         api.getBoard(slug),
         api.getCatchUp(slug),
       ]);
+      if (!isCurrentRequest()) return;
       setSnapshot(snap);
       setCatchUp(report);
       setError(null);
@@ -138,9 +147,12 @@ export function App() {
       }
       api
         .getRunners(slug)
-        .then((res) => setRunners(res))
+        .then((res) => {
+          if (isCurrentRequest()) setRunners(res);
+        })
         .catch(() => {});
     } catch (err) {
+      if (!isCurrentRequest()) return;
       if (err instanceof AuthExpiredError) {
         setAuthenticated(false);
         setAuthExpired(true);
@@ -163,6 +175,17 @@ export function App() {
           : defaultBoard) ??
         list[0]?.slug ??
         null;
+      if (nextSlug !== selectedSlugRef.current) {
+        setRegionMode(false);
+        setPackModal(null);
+        setInspectedDecisionId(null);
+        setNotesDrawerOpen(false);
+        setFocusAnnotationId(null);
+        setReferenceDrawerOpen(false);
+        setReferenceTarget(null);
+        setHistoryOpen(false);
+      }
+      selectedSlugRef.current = nextSlug;
       setSelectedSlug(nextSlug);
       if (nextSlug) {
         await loadBoard(nextSlug, { autoPickInitialLens: true });
@@ -276,7 +299,20 @@ export function App() {
   }, [paletteOpen, packModal, showNewBoard]);
 
   const handleSelectBoard = (slug: string) => {
+    // P2 #20 / Round 7 P2: Update active slug ref immediately & close ALL board-scoped overlays,
+    // drawers, decision inspections, and drafts before loading target board.
+    selectedSlugRef.current = slug;
     setSelectedSlug(slug);
+    setRegionMode(false);
+    setPackModal(null);
+    setInspectedDecisionId(null);
+    setNotesDrawerOpen(false);
+    setFocusAnnotationId(null);
+    setReferenceDrawerOpen(false);
+    setReferenceTarget(null);
+    setHistoryOpen(false);
+    setSnapshot((prev) => (prev?.config.slug === slug ? prev : null));
+    setCatchUp(null);
     initialLensChosenForSlugRef.current = null;
     userPickedLensRef.current = false;
     void loadBoard(slug, { autoPickInitialLens: true });
@@ -311,6 +347,8 @@ export function App() {
       const snap = await api.seedDemo();
       const { boards: updatedBoards } = await api.listBoards();
       setBoards(updatedBoards);
+      // Round 2 P2 #8: Keep selectedSlugRef synchronized before awaiting loadBoard so the stale-board guard keeps the result.
+      selectedSlugRef.current = snap.config.slug;
       setSelectedSlug(snap.config.slug);
       initialLensChosenForSlugRef.current = null;
       await loadBoard(snap.config.slug, { autoPickInitialLens: true });
@@ -376,7 +414,7 @@ export function App() {
                 <select
                   aria-label="Select board"
                   value={selectedSlug ?? ''}
-                  onChange={(e) => handleSelectBoard(e.target.value)}
+                  onChange={(e) => e.target.value === '__create__' ? setShowNewBoard(true) : handleSelectBoard(e.target.value)}
                   className="cd-input rounded-lg px-2 py-1 text-xs font-medium max-w-[155px] sm:max-w-[230px] truncate"
                 >
                   {boardOptions.map((opt) => (
@@ -384,6 +422,7 @@ export function App() {
                       {opt.label}
                     </option>
                   ))}
+                  <option value="__create__">Create board…</option>
                 </select>
               </div>
             )}
@@ -538,6 +577,17 @@ export function App() {
                         type="button"
                         onClick={() => {
                           setMoreMenuOpen(false);
+                          setRegionMode((v) => !v);
+                        }}
+                        className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
+                      >
+                        <MessageSquarePlus className="w-3.5 h-3.5 text-[var(--accent-ink)]" />{' '}
+                        {regionMode ? 'Exit Annotate Mode' : 'Annotate Region'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
                           setPackModal('export');
                         }}
                         className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
@@ -664,6 +714,10 @@ export function App() {
               Retry
             </button>
           </div>
+        ) : !snapshot && selectedSlug && boards.length > 0 ? (
+          <div className="py-24 text-center text-sm text-[var(--muted)]">
+            Loading board...
+          </div>
         ) : !snapshot ? (
           <div className="cd-card max-w-lg mx-auto rounded-xl p-8 text-center space-y-4">
             <Layers className="w-8 h-8 text-[var(--accent-ink)] mx-auto" />
@@ -693,12 +747,14 @@ export function App() {
           </div>
         ) : activeLens === 'catchup' && catchUp ? (
           <CatchUpLens
+            key={snapshot.config.slug}
             boardSlug={snapshot.config.slug}
             catchUp={catchUp}
             onUpdated={() => void loadBoard(snapshot.config.slug)}
           />
         ) : activeLens === 'brief' ? (
           <BoardLens
+            key={snapshot.config.slug}
             snapshot={snapshot}
             theme={theme}
             themeId={themeId}
@@ -718,6 +774,7 @@ export function App() {
             }
           >
             <SessionsLensLazy
+              key={snapshot.config.slug}
               snapshot={snapshot}
               onRefresh={() => void loadBoard(snapshot.config.slug)}
               onInspectDecision={(id) => setInspectedDecisionId(id)}
@@ -727,6 +784,7 @@ export function App() {
           </Suspense>
         ) : activeLens === 'decisions' ? (
           <DecisionsCanvasLens
+            key={snapshot.config.slug}
             snapshot={snapshot}
             theme={theme}
             themeId={themeId}
@@ -735,12 +793,14 @@ export function App() {
           />
         ) : activeLens === 'tasks' ? (
           <TasksLens
+            key={snapshot.config.slug}
             snapshot={snapshot}
             onRefresh={() => void loadBoard(snapshot.config.slug)}
             onInspectDecision={(id) => setInspectedDecisionId(id)}
           />
         ) : activeLens === 'media' ? (
           <MediaMasteryLens
+            key={snapshot.config.slug}
             snapshot={snapshot}
             onRefresh={() => void loadBoard(snapshot.config.slug)}
             onInspectDecision={(id) => setInspectedDecisionId(id)}
@@ -749,8 +809,9 @@ export function App() {
       </main>
 
       {/* 2-Way Highlight & Region Annotator Layer (works everywhere, including drawers) */}
-      {snapshot && (
+      {snapshot && selectedSlug === snapshot.config.slug && (
         <AnnotatorLayer
+          key={snapshot.config.slug}
           boardSlug={snapshot.config.slug}
           activeLens={activeLens}
           regionMode={regionMode}
@@ -767,9 +828,10 @@ export function App() {
       )}
 
       {/* Slide-in Studio Drawers */}
-      {snapshot && (
+      {snapshot && selectedSlug === snapshot.config.slug && (
         <>
           <AnnotationsDrawer
+            key={`notes-${snapshot.config.slug}`}
             open={notesDrawerOpen}
             snapshot={snapshot}
             initialFilter={notesFilter}
@@ -783,6 +845,7 @@ export function App() {
           />
 
           <ReferenceSheetDrawer
+            key={`ref-${snapshot.config.slug}`}
             open={referenceDrawerOpen}
             snapshot={snapshot}
             initialSelection={referenceTarget}
@@ -792,6 +855,7 @@ export function App() {
           />
 
           <DecisionDrawer
+            key={`dec-${snapshot.config.slug}`}
             snapshot={snapshot}
             decisionId={inspectedDecisionId}
             onClose={() => setInspectedDecisionId(null)}
@@ -804,6 +868,7 @@ export function App() {
           />
 
           <HistoryDrawer
+            key={`hist-${snapshot.config.slug}`}
             open={historyOpen}
             snapshot={snapshot}
             onClose={() => setHistoryOpen(false)}
@@ -830,6 +895,7 @@ export function App() {
       {/* Context Pack Export / Import Modal */}
       {packModal && selectedSlug && (
         <ContextPackModal
+          key={selectedSlug}
           boardSlug={selectedSlug}
           initialMode={packModal}
           onClose={() => setPackModal(null)}

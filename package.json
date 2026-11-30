@@ -10,17 +10,13 @@
     "build:web": "pnpm --filter @contextdeck/web build",
     "dev:web": "pnpm --filter @contextdeck/web dev",
     "pack:check": "node scripts/check-pack.mjs",
-    "test": "pnpm build:backend && pnpm -r test",
+    "test": "pnpm build:backend && pnpm -r --workspace-concurrency=1 test",
     "test:e2e": "playwright test --workers=1",
     "typecheck": "pnpm --filter @contextdeck/core build && pnpm --filter @contextdeck/server build && pnpm -r typecheck"
   },
+  "packageManager": "pnpm@12.23.0",
   "engines": {
     "node": ">=20.0.0"
-  },
-  "pnpm": {
-    "overrides": {
-      "jsdom": "^29.1.1"
-    }
   },
   "devDependencies": {
     "@playwright/test": "1.58.2"

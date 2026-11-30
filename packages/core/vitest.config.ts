@@ -4,6 +4,7 @@ import { defineConfig } from 'vitest/config';
 // runs on a shared disk, Vitest's 5s default can trip without any hang.
 export default defineConfig({
   test: {
+    maxWorkers: 2,
     projects: [
       {
         test: {
