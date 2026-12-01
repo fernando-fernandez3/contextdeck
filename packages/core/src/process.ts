@@ -290,7 +290,7 @@ export function executeSupervisedCommand(
     const isPosix = process.platform !== 'win32';
     const maxCapture = params.maxCaptureBytes ?? 256 * 1024;
     const useStdinPipe = params.stdin !== undefined;
-    const guarded = params.parentDeathGuard ? spawnNativeGuarded(cmd, args, { cwd: params.cwd, env: params.env }, true) : undefined;
+    const guarded = params.parentDeathGuard ? spawnNativeGuarded(cmd, args, { cwd: params.cwd, env: params.env }, true, useStdinPipe) : undefined;
     const child = guarded?.child ?? spawn(cmd, args, {
       cwd: params.cwd, env: params.env, shell: false, detached: isPosix,
       stdio: [useStdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'],

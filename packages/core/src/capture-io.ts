@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { findLocalProject, readLocalProject, withLocalProjectLock, localHash, assertCanonicalOwnedDirectory, type LocalProject } from './local-projects.js';
+import { findLocalProject, readLocalProject, withLocalProjectLock, localHash, enrolledSessionExternalRef, assertCanonicalOwnedDirectory, type LocalProject } from './local-projects.js';
 import { resolveContextDeckHome, type ResolveWorkspaceOptions } from './workspace.js';
 import { atomicWriteFile } from './txn.js';
 import { SecurityError } from './errors.js';
@@ -202,7 +202,7 @@ export async function processCaptureQueue(store: ContextDeckStore, options: Reso
           const witnesses = [...new Map(related.filter(e => e.value.event === 'prompt').map(e => [JSON.stringify([e.value.turnId, e.value.prompt]), { turnId: e.value.turnId!, prompt: e.value.prompt! }])).values()];
           next = finalizeNativeTurns(next, witnesses);
           Object.assign(next, { offset: source.offset, prefixHash: source.prefixHash, sourceIdentity: source.sourceIdentity });
-          await store.commitCapture(value.board, { stream, sourceIdentity: source.sourceIdentity, harness: 'codex', profile: native.enrollmentId, session: value.session, parserVersion: 'codex-0.164-v1', finalizedNative: true, messages: next.messages, nativeState: next }, async () => {
+          await store.commitCapture(value.board, { stream, sourceIdentity: source.sourceIdentity, harness: 'codex', profile: native.enrollmentId, session: value.session, sessionExternalRef: enrolledSessionExternalRef(binding, 'codex', value.profile, value.session), parserVersion: 'codex-0.164-v1', finalizedNative: true, messages: next.messages, nativeState: next }, async () => {
             await readNativeIncrement(value.transcriptPath, profile.transcriptRoot, next, true);
             if (localHash((await readCaptureFile(path.join(native.profileRoot, 'hooks.json'), native.profileRoot, 32768)).text) !== native.hooksHash) throw new SecurityError('Native observer changed before commit.');
           });

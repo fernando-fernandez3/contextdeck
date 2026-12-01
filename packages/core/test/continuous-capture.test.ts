@@ -33,9 +33,10 @@ it('keeps capture receipts auditable without reporting bookkeeping as unseen cha
 it('distinguishes real commitments from identical assistant/tool/synthetic/quoted/hypothetical content', () => {
   const human: CaptureMessage = { id: 'a', role: 'user', origin: 'human', text: 'Use SQLite for storage.', branch: 'main' };
   expect(extractCaptureCandidates([human])).toHaveLength(1);
-  for (const patch of [{ role: 'assistant', origin: 'assistant' }, { role: 'tool', origin: 'tool' }, { origin: 'synthetic' }, { origin: 'unknown' }, { text: '> Use SQLite for storage.' }, { text: 'If we decide later, use SQLite.' }, { text: '"Use SQLite for storage."' }, { text: 'user: Use SQLite for storage.' }, { text: 'Use SQLite, she said.' }, { text: 'Use SQLite is one option.' }, { text: 'Use SQLite for now but choose Postgres later.' }]) {
+  for (const patch of [{ role: 'assistant', origin: 'assistant' }, { role: 'tool', origin: 'tool' }, { origin: 'synthetic' }, { origin: 'unknown' }, { text: '> Use SQLite for storage.' }, { text: 'If we decide later, use SQLite.' }, { text: '"Use SQLite for storage."' }, { text: 'user: Use SQLite for storage.' }, { text: 'Use SQLite, she said.' }, { text: 'Use SQLite is one option.' }, { text: 'Use SQLite for now but choose Postgres later.' }, { text: 'Decision needs approval from legal.' }]) {
     expect(extractCaptureCandidates([{ ...human, ...patch } as CaptureMessage])).toEqual([]);
   }
+  expect(extractCaptureCandidates([{ ...human, text: 'Decision: use SQLite for storage.' }])).toHaveLength(1);
   const proposal = { ...human, id: 'b', role: 'assistant' as const, origin: 'assistant' as const, text: 'I recommend Use SQLite for storage.' };
   const approval = { ...human, id: 'c', text: 'Yes, do that.' };
   const contextual = extractCaptureCandidates([proposal, approval]);
