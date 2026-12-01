@@ -49,7 +49,7 @@ export type DecisionStatus = 'proposed' | 'accepted' | 'superseded' | 'deprecate
 
 export interface Decision {
   conflictsWith?: string[];
-  provenance?: { harness: string; sourceSession: string; sessionId?: string; evidence: Array<{ messageId: string; role: string; origin: string }> };
+  provenance?: { sourceAuthorization?: { kind: 'owner-enrolled-project' }; harness: string; sourceSession: string; sessionId?: string; evidence: Array<{ messageId: string; role: string; origin: string }> };
   version?: number;
   id: string;
   title: string;

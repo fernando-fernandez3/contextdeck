@@ -2,6 +2,7 @@ import { explicitDecisionTopic, capturedChoicesConflict, captureMessageHashes } 
 import { semanticCaptureInput, validateSemanticCapture, type SemanticCaptureReceipt } from './semantic-capture.js';
 import { artifactDecisionReferences, evaluateArtifactCoverage, type CoverageNotice } from './coverage.js';
 import { extractCaptureCandidates, OpenQuestionSchema, type CaptureBatch, type CaptureProvenance, type OpenQuestion } from './capture-domain.js';
+import { captureAuthorizationGuard } from './capture-authorization.js';
 import { readLocalProject } from './local-projects.js';
 import { assertDecisionVersion, decisionIdentity } from './decision-domain.js';
 import crypto from 'node:crypto';
@@ -6216,6 +6217,7 @@ export class ContextDeckStore {
       } else {
         if (!raw) throw new ConflictError('Completed observation has no capture receipt. Retained evidence cannot be archived.');
         const previous = JSON.parse(raw);
+        if (previous.sourceAuthorization !== undefined && JSON.stringify(previous.sourceAuthorization) !== JSON.stringify(batch.sourceAuthorization)) throw new ConflictError('Capture source authorization changed. Retained evidence cannot be archived.');
         const hashes = captureMessageHashes(batch, true);
         if (previous.semantic !== true || Boolean(previous.finalizedNative) !== Boolean(batch.finalizedNative)
           || previous.sourceIdentity !== batch.sourceIdentity
@@ -6231,6 +6233,7 @@ export class ContextDeckStore {
   }
 
   public async commitCapture(boardSlug: string | undefined, batch: CaptureBatch, revalidate: () => Promise<void> = async () => {}, semantic?: SemanticCaptureReceipt): Promise<{ decisions: Decision[]; questions: OpenQuestion[]; replay: boolean }> {
+    const verifyAuthorization = captureAuthorizationGuard(batch, this.deckDir, boardSlug);
     batch = structuredClone(batch);
     if (semantic) { semantic = structuredClone(semantic); semanticCaptureInput(batch, [], semantic.input.startIndex); }
     if (batch.messages.length > 20000) throw new ValidationError('Capture range is too large.');
@@ -6239,10 +6242,12 @@ export class ContextDeckStore {
     const finalized = batch.finalizedNative || Boolean(semantic);
     const hashes = captureMessageHashes(batch, finalized);
     return this.mutate(boardSlug, { type: 'system', harness: 'capture' }, async tx => {
+      await verifyAuthorization(tx.slug);
       await revalidate();
       const cursorPath = await this.safeBoardFilePath(tx.slug, 'captures', `cursor_${streamKey}.json`);
       const raw = await readFileStrict(cursorPath);
-      const previous = raw ? JSON.parse(raw) as { sourceIdentity: string; sessionExternalRef?: string; hashes: string[]; decisionIds: string[]; handledIds?: string[]; finalizedNative?: boolean; semantic?: boolean; nativeState?: CaptureBatch['nativeState'] } : null;
+      const previous = raw ? JSON.parse(raw) as { sourceIdentity: string; sourceAuthorization?: CaptureBatch['sourceAuthorization']; sessionExternalRef?: string; hashes: string[]; decisionIds: string[]; handledIds?: string[]; finalizedNative?: boolean; semantic?: boolean; nativeState?: CaptureBatch['nativeState'] } : null;
+      if (previous && JSON.stringify(previous.sourceAuthorization) !== JSON.stringify(batch.sourceAuthorization)) throw new ConflictError('Capture source authorization cannot change for a consumed stream.');
       if (previous?.sessionExternalRef && previous.sessionExternalRef !== batch.sessionExternalRef) throw new ConflictError('Capture session identity changed.');
       if (previous && Boolean(previous.finalizedNative) !== Boolean(batch.finalizedNative)) throw new ConflictError('Capture receipt mode cannot change.');
       if (previous && Boolean(previous.semantic) !== Boolean(semantic)) throw new ConflictError('Capture extraction mode cannot change for an existing stream.');
@@ -6277,6 +6282,7 @@ export class ContextDeckStore {
           ...(captureSessionId ? { sessionId: captureSessionId } : {}),
           branch: batch.messages.find(m => m.id === candidate.messageId)!.branch, parserVersion: batch.parserVersion, extractorVersion: semantic?.extractorVersion ?? 'commitment-grammar-v2', messageKey,
           evidence: candidate.evidence, settingsRevision: tx.initialConfig.revision,
+          ...(batch.sourceAuthorization ? { sourceAuthorization: batch.sourceAuthorization } : {}),
         };
         if (candidate.kind === 'question') {
           const question = OpenQuestionSchema.parse({ id: `question_${messageKey.slice(0, 32)}`, title: candidate.title, version: 1, provenance });
@@ -6301,7 +6307,7 @@ export class ContextDeckStore {
         decisions.push(decision);
       }
       const receipt = { sourceIdentity: batch.sourceIdentity, ...(batch.sessionExternalRef ? { sessionExternalRef: batch.sessionExternalRef } : {}), hashes, ...(batch.finalizedNative ? { finalizedNative: true, nativeState: batch.nativeState } : {}), ...(semantic ? { semantic: true, inputHash: semantic.inputHash, extractorVersion: semantic.extractorVersion, selection: semantic.selection } : {}), handledIds: finalized ? batch.messages.map(m => m.id) : [...handledIds, ...pendingCandidates.map(c => c.messageId)], decisionIds: [...(previous?.decisionIds ?? []), ...decisions.map(d => d.id)] };
-      tx.stageFile(cursorPath, JSON.stringify(receipt) + '\n');
+      tx.stageFile(cursorPath, JSON.stringify({ ...receipt, ...(batch.sourceAuthorization ? { sourceAuthorization: batch.sourceAuthorization } : {}) }) + '\n');
       tx.addEvent({ kind: 'capture.received', actor: captureActor, summary: `Captured ${decisions.length} decisions and ${questions.length} questions`, details: { streamKey, from: consumed, to: hashes.length, parserVersion: batch.parserVersion, decisionIds: decisions.map(d => d.id), questionIds: questions.map(q => q.id) } });
       return { decisions, questions, replay: false };
     });

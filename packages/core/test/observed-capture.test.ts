@@ -23,6 +23,98 @@ const transport: SemanticCaptureTransport = { model: 'fixture', reasoning: 'high
   const user = input.messages.find((m: any) => m.role === 'user');
   return { schemaVersion: 1, candidates: [{ messageId: user.id, kind: 'decision', intent: 'commitment', title: 'PostgreSQL with hourly backups', summary: 'Production uses PostgreSQL.', rationale: '', tags: ['storage'], evidence: [{ messageId: user.id, quote: user.text }], supersedes: null, conflictsWith: [] }] };
 } };
+it('uses the commit-time setting and never promotes an OFF receipt after ON or replay', async () => {
+  const f = await fixture(); calls = 0;
+  const turn = async (id: string) => {
+    await f.hook('UserPromptSubmit', { turn_id: id, prompt: 'We settled on PostgreSQL. Backups will run hourly.' });
+    await f.hook('Stop', { turn_id: id, stop_hook_active: false, last_assistant_message: 'Understood.' });
+  };
+  await turn('first');
+  const off = { ...transport, extract: async (request: any) => {
+    const output = await transport.extract(request);
+    await f.store.updateBoard('main', { automaticallyAcceptCapturedDecisions: false }); return output;
+  } };
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport: off })).processed).toBe(1);
+  const [old] = await f.store.listDecisions('main'); expect(old.status).toBe('proposed');
+  await f.store.updateBoard('main', { automaticallyAcceptCapturedDecisions: true });
+  await turn('second');
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  const all = await f.store.listDecisions('main'); expect(all).toHaveLength(2);
+  expect(all.find(d => d.id === old.id)?.status).toBe('proposed');
+  expect(all.find(d => d.id !== old.id)?.status).toBe('accepted'); expect(calls).toBe(2);
+});
+it.each([
+  '> We decided on PostgreSQL.',
+  'Please compare PostgreSQL with SQLite.',
+  'Thanks. Compare PostgreSQL with SQLite before making a decision.',
+  'Hypothetically, PostgreSQL would be appropriate.',
+])('keeps excluded enrolled speech proposed even when extraction mislabels intent: %s', async prompt => {
+  const f = await fixture();
+  await f.hook('UserPromptSubmit', { prompt });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Understood.' });
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  expect((await f.store.listDecisions('main'))[0].status).toBe('proposed');
+});
+it.each([{ source: 'scheduled' }, { source: 'tool' }, { source: 'hook' }, { is_synthetic: true }, { agent_id: 'background' }, { is_scheduled: true }])('never authorizes identified noninteractive input %j', async marker => {
+  const f = await fixture(); calls = 0;
+  expect((await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.', ...marker })).status).toBe('ignored');
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Understood.' });
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  expect(calls).toBe(0); expect(await f.store.listDecisions('main')).toEqual([]);
+});
+it('preserves explicit decisions when an authorized candidate remains tentative or conflicted', async () => {
+  for (const intent of ['proposal', 'commitment']) {
+    const f = await fixture();
+    const old = await f.store.recordDecision('main', { title: 'SQLite for storage' });
+    await f.hook('UserPromptSubmit', { prompt: 'PostgreSQL may fit the new deployment. This needs a discussion.' });
+    await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'We can discuss that.' });
+    const tentative = { ...transport, extract: async (request: any) => {
+      const output: any = await transport.extract(request);
+      Object.assign(output.candidates[0], { intent, supersedes: { id: old.id, version: old.version ?? 1 }, conflictsWith: intent === 'commitment' ? [old.id] : [] }); return output;
+    } };
+    await processObservedCaptureQueue(f.store, { env: f.env, transport: tentative });
+    const decisions = await f.store.listDecisions('main');
+    expect(decisions.find(d => d.id === old.id)?.status).toBe('accepted');
+    expect(decisions.find(d => d.id !== old.id)?.status).toBe('proposed');
+  }
+});
+it('requires the in-process enrolled verifier and rejects changed or serialized authorization', async () => {
+  const f = await fixture();
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  const original = f.store.commitSemanticCapture.bind(f.store);
+  f.store.commitSemanticCapture = async (board, batch, receipt, revalidate) => {
+    await expect(original(board, structuredClone(batch), receipt, revalidate)).rejects.toThrow('enrolled adapter');
+    const witness = batch.sourceAuthorization!;
+    batch.sourceAuthorization = { ...witness, scopeHash: 'a'.repeat(64) };
+    await expect(original(board, batch, receipt, revalidate)).rejects.toThrow('enrolled adapter');
+    batch.sourceAuthorization = witness;
+    return original(board, batch, receipt, revalidate);
+  };
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).processed).toBe(1);
+  expect((await f.store.listDecisions('main'))[0].status).toBe('accepted');
+});
+it('accepts an evidenced enrolled correction, flags dependencies and preserves undo across replay and archive', async () => {
+  const f = await fixture();
+  const old = await f.store.recordDecision('main', { title: 'SQLite for production', tags: ['storage'] });
+  const diagram = await f.store.upsertDiagram('main', { title: 'Storage', content: 'graph TD; App-->SQLite', basedOnDecisions: [old.id] });
+  await f.hook('UserPromptSubmit', { prompt: 'Replace our SQLite production decision with PostgreSQL. Keep hourly backups and the existing development setup.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Understood.' });
+  const correction = { ...transport, extract: async (request: any) => {
+    const output: any = await transport.extract(request); output.candidates[0].supersedes = { id: old.id, version: old.version ?? 1 }; return output;
+  } };
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport: correction })).processed).toBe(1);
+  const updated = (await f.store.listDecisions('main')).find(d => d.id !== old.id)!;
+  expect(updated.status).toBe('accepted'); expect(updated.supersedes).toBe(old.id);
+  expect(updated.provenance?.evidence[0].origin).toBe('unknown');
+  expect((await f.store.getSnapshot('main')).drift.staleArtifacts.some(a => a.artifactId === diagram.id)).toBe(true);
+  await f.store.undoDecision('main', updated.id, updated.version ?? 1);
+  await processObservedCaptureQueue(f.store, { env: f.env, transport: correction });
+  const { archiveObservedCapture } = await import('../src/index.js');
+  expect((await archiveObservedCapture(f.store, { env: f.env })).archived).toBe(1);
+  expect((await f.store.listDecisions('main')).find(d => d.id === old.id)?.status).toBe('accepted');
+  expect((await f.store.listDecisions('main')).find(d => d.id === updated.id)?.status).toBe('rejected');
+});
 it.each(['codex', 'cursor', 'claude-code'] as const)('observes %s public hooks without transcript reads, preserves uncertain origin and deduplicates', async harness => {
   const f = await fixture(harness); calls = 0;
   const promptEvent = harness === 'cursor' ? 'beforeSubmitPrompt' : 'UserPromptSubmit';
@@ -38,7 +130,8 @@ it.each(['codex', 'cursor', 'claude-code'] as const)('observes %s public hooks w
   const result = await processObservedCaptureQueue(f.store, { env: f.env, transport });
   expect(result.processed).toBe(1); expect(calls).toBe(1);
   const decisions = await f.store.listDecisions('main');
-  expect(decisions).toHaveLength(1); expect(decisions[0].status).toBe('proposed');
+  expect(decisions).toHaveLength(1); expect(decisions[0].status).toBe('accepted');
+  expect(decisions[0].provenance).toHaveProperty('sourceAuthorization.kind', 'owner-enrolled-project');
   expect(decisions[0].provenance?.evidence[0].origin).toBe('unknown');
   expect(decisions[0].provenance?.sourceSession).toBe(localHash('chat'));
   await f.store.undoDecision('main', decisions[0].id, decisions[0].version ?? 1);
@@ -440,7 +533,7 @@ it('freezes public chronology for unknown-origin approval, then preserves replay
   expect(await f.store.listDecisions('main')).toHaveLength(0);
   expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval})).processed).toBe(2);
   const [decision]=await f.store.listDecisions('main');
-  expect(decision.status).toBe('proposed');expect(decision.provenance?.evidence.map(e=>e.origin)).toEqual(['unknown','assistant']);
+  expect(decision.status).toBe('accepted');expect(decision.provenance?.evidence.map(e=>e.origin)).toEqual(['unknown','assistant']);
   expect(decision.provenance?.evidence[1].turnId).toBe('prior');
   await f.store.undoDecision('main',decision.id,decision.version??1);
   const reads=f.reads();
@@ -481,19 +574,41 @@ it('requires exact current and predecessor witnesses in the same enrollment befo
   const root=path.join(f.env.CONTEXTDECK_HOME,'observations/events',localHash(f.store.deckDir));
   for(const k of await fs.readdir(root))expect(await fs.stat(path.join(root,k,'context.json')).catch(()=>null)).toBeNull();
 });
-it('does not add history or repeat extraction for a consumed two-message receipt', async () => {
+it('does not add history or promote legacy consumed receipts without authorization witnesses', async () => {
   const f=await historyFixture();
+  await f.store.updateBoard('main', { automaticallyAcceptCapturedDecisions: false });
   await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval});
+  expect((await f.store.listDecisions('main'))[0].status).toBe('proposed');
+  await f.store.updateBoard('main', { automaticallyAcceptCapturedDecisions: true });
   const root=path.join(f.env.CONTEXTDECK_HOME,'observations/events',localHash(f.store.deckDir));
   for(const k of await fs.readdir(root)){
     const file=path.join(root,k,'context.json'),context=JSON.parse(await fs.readFile(file,'utf8'));
     if(!context.previous)await fs.unlink(file);
   }
-  const captureDir=path.join(f.store.deckDir,'boards/main/captures'),receipts=await Promise.all((await fs.readdir(captureDir)).map(async n=>[n,await fs.readFile(path.join(captureDir,n),'utf8')]));
+  const captureDir=path.join(f.store.deckDir,'boards/main/captures');
+  // Model the old receipt format explicitly. New witness-bearing receipts must
+  // reject this context removal; the next test covers that stricter invariant.
+  for (const name of await fs.readdir(captureDir)) {
+    const file = path.join(captureDir, name), receipt = JSON.parse(await fs.readFile(file, 'utf8'));
+    delete receipt.sourceAuthorization; await fs.writeFile(file, JSON.stringify(receipt));
+  }
+  const receipts=await Promise.all((await fs.readdir(captureDir)).map(async n=>[n,await fs.readFile(path.join(captureDir,n),'utf8')]));
   const reads=f.reads();calls=0;
   expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval})).processed).toBe(2);
   expect(f.reads()).toBe(reads);expect(calls).toBe(0);
+  expect((await f.store.listDecisions('main'))[0].status).toBe('proposed');
   for(const [name,raw]of receipts)expect(await fs.readFile(path.join(captureDir,name),'utf8')).toBe(raw);
+});
+it('rejects removed frozen context for a new authorization-bearing receipt without extraction', async () => {
+  const f = await historyFixture();
+  await processObservedCaptureQueue(f.store, { env: f.env, historyReader: f.reader, transport: f.approval });
+  const root = path.join(f.env.CONTEXTDECK_HOME, 'observations/events', localHash(f.store.deckDir));
+  for (const key of await fs.readdir(root)) {
+    const file = path.join(root, key, 'context.json');
+    if (!JSON.parse(await fs.readFile(file, 'utf8')).previous) await fs.unlink(file);
+  }
+  const failed = { ...transport, extract: async () => { throw new Error('Must not re-extract'); } };
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, historyReader: f.reader, transport: failed })).blocked).toBe(1);
 });
 it('enables history on an existing enrollment without invalidating old receipts or predecessor evidence', async () => {
   const f=await fixture(); calls=0;

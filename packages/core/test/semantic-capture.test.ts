@@ -86,6 +86,18 @@ it('retains unknown-origin input as a proposal and rejects forged/truncated/bran
   const altered = structuredClone(b); altered.messages[0].text += ' Correction: no change.';
   expect(() => validateSemanticCapture(altered, r)).toThrow('input changed');
 });
+it('does not turn approval of an investigation into a replacement decision', async () => {
+  const old = await store.recordDecision('main', { title: 'SQLite for production' });
+  const b = batch('Yes, go ahead.', 'approval');
+  b.messages.unshift({ id: 'investigation', role: 'assistant', origin: 'assistant', branch: 'main', text: 'I recommend comparing PostgreSQL with the existing SQLite design.' });
+  const c = candidate(b, { intent: 'approval', evidence: b.messages.map(m => ({ messageId: m.id, quote: m.text })), supersedes: { id: old.id, version: old.version ?? 1 } });
+  expect((await store.commitSemanticCapture('main', b, await receipt(b, [c]))).decisions[0].status).toBe('proposed');
+  expect((await store.listDecisions('main')).find(d => d.id === old.id)?.status).toBe('accepted');
+});
+it('does not demote a distinct actual commitment because another topic is undecided', async () => {
+  const b = batch('We have not decided on analytics. We settled on PostgreSQL for production storage and hourly backups.');
+  expect((await store.commitSemanticCapture('main', b, await receipt(b))).decisions[0].status).toBe('accepted');
+});
 
 it('does not consume a range when a supersession target changes during extraction', async () => {
   const a = await store.recordDecision('main', { title: 'SQLite with nightly backups' });

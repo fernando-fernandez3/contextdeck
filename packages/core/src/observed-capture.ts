@@ -12,6 +12,7 @@ import type { CaptureBatch } from './capture-domain.js';
 import { readCodexHistory, CodexHistoryPairSchema, type CodexHistoryPair } from './codex-history.js';
 import { resolveSubscriptionTransport } from './subscription-transport.js';
 import { SubscriptionError } from './subscription-http.js';
+import { bindCaptureAuthorization } from './capture-authorization.js';
 
 const Id = z.string().regex(/^[A-Za-z0-9_-]{1,160}$/);
 const ObservationSchema = z.object({
@@ -102,7 +103,9 @@ function normalize(binding: LocalProject, profileId: string, event: string, payl
   const events = cursor ? ['beforeSubmitPrompt', 'afterAgentResponse', 'stop'] : ['UserPromptSubmit', 'Stop'];
   if (!events.includes(event) || payload.hook_event_name !== event) return null;
   // Known noninteractive sources are not supported by this observation contract.
-  if (payload.is_background_agent === true || payload.agent_id || payload.agent_type || payload.is_synthetic === true || payload.source === 'tool' || payload.source === 'hook') return null;
+  if (payload.is_background_agent === true || payload.agent_id || payload.agent_type || payload.is_synthetic === true
+    || payload.is_scheduled === true || payload.scheduled_task_id
+    || ['tool', 'hook', 'assistant', 'synthetic', 'scheduled', 'scheduler', 'subagent', 'cross_session'].includes(String(payload.source))) return null;
   if (profile.accountHash && (typeof payload.user_email !== 'string' || localHash(payload.user_email) !== profile.accountHash)) throw new SecurityError('Observation account scope does not match enrollment.');
   const turnField = cursor ? 'generation_id' : harness === 'codex' ? 'turn_id' : 'prompt_id';
   const turn = payload[turnField];
@@ -216,7 +219,17 @@ async function readObservedState(directory: string, key: string, deckDir: string
     if (context.previous) normalized.batch.messages.unshift({ id: localHash(JSON.stringify(['codex-history-v1', value.session, context.previous.turn, context.previous.assistantItem])), role: 'assistant', origin: 'assistant', text: context.previous.answer, branch: value.session, turnId: context.previous.turn });
     normalized.batch.parserVersion = 'codex-hooks-history-v1';
   }
-  return { entries, normalized, context, digest: raw === null ? hookHash : localHash(JSON.stringify([hookHash, localHash(raw)])) };
+  const digest = raw === null ? hookHash : localHash(JSON.stringify([hookHash, localHash(raw)]));
+  if (normalized.batch) {
+    const value = entries[0].value;
+    normalized.batch.sourceAuthorization = {
+      version: 1, kind: 'owner-enrolled-project', bindingRevision: value.bindingRevision,
+      scopeHash: localHash(JSON.stringify([value.projectRoot, value.deckDir, value.board, value.harness, value.profile, value.profileRoot, value.accountHash ?? null, value.contract])),
+      sourceIdentity: normalized.batch.sourceIdentity, stream: normalized.batch.stream,
+      anchorMessageIds: normalized.batch.messages.filter(m => m.role === 'user' && m.origin === 'unknown').map(m => m.id), evidenceHash: digest,
+    };
+  }
+  return { entries, normalized, context, digest };
 }
 
 async function predecessorEntries(root: string, value: Observation, turn: string): Promise<StoredObservation[]> {
@@ -445,8 +458,9 @@ async function processObservedUnlocked(store: ContextDeckStore, options: Process
         if (context && pairIdentity(await inspectHistory()) !== context.pairHash) throw new ConflictError('Public history changed after context was frozen. Retained context cannot be replaced or consumed.');
         return output;
       } };
+      bindCaptureAuthorization(batch, store.deckDir, value.board, revalidate);
       await extractAndCommitSemanticCapture(store, entries[0].value.board, batch, safeTransport, { signal: options.signal, revalidate, commitGuard });
-      await status('processed', 'Committed with source origin preserved. Generic hook observations cannot attest human authorship.');
+      await status('processed', 'Committed under local project/profile enrollment with source origin preserved. Enrollment does not attest human authorship.');
     } catch (error) {
       options.signal?.throwIfAborted();
       await status('blocked', observationError(error));

@@ -2,7 +2,7 @@
 
 ContextDeck can process enrolled public-hook observations with an app-owned **Sign in with ChatGPT** connection. It uses the documented subscription Responses endpoint with no tools and no command executor. Native Codex, Cursor and Claude logins are separate and are never read or copied by this transport. This is an optional user-local setup; it creates no work-project files.
 
-This implementation has deterministic protocol tests. Live subscription authorization, selected-model availability and native end-to-end generation still require validation. Hook observations retain their original authority: generic public-hook user messages have unknown origin, so extracted decisions remain proposals. This transport does not establish human-only input or complete multi-harness acceptance.
+This implementation has deterministic protocol tests. Live subscription authorization, selected-model availability and native end-to-end generation still require validation. Explicit local project/profile enrollment authorizes evidenced project decisions independently of human authorship. Completed eligible observations carry a scoped source witness; default-ON accepts actual commitments and witnessed approvals, while OFF and uncertain/conflicting intent produce proposals. Generic public-hook user messages retain unknown origin. Enrollment never proves human authorship or authorizes execution, provider changes or publishing. This transport does not complete multi-harness acceptance.
 
 ## Setup
 
