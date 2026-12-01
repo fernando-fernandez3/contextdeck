@@ -5613,6 +5613,8 @@ export class ContextDeckStore {
     externalRef: string;
     harness: string;
     defaultTitle: string;
+    /** An enrolled profile binds delivery to this board, independently of cwd routing. */
+    board?: string;
     cwd?: string;
     maxWaitMs?: number;
     deferCursorCommit?: boolean;
@@ -5640,6 +5642,7 @@ export class ContextDeckStore {
         }
         const defaultBoard = await this.getDefaultBoardSlug();
         const existingBoardsSet = new Set(boards.map((b) => b.slug));
+        if (params.board && !existingBoardsSet.has(params.board)) throw new NotFoundError('The enrolled delivery board no longer exists.');
 
         const allRaw = await this.listAllRawSessions({ skipCorrupt: true, onCorrupt });
         const existing = allRaw.find((s) =>
@@ -5651,9 +5654,9 @@ export class ContextDeckStore {
         let resolvedBoardSlug: string;
 
         if (existing) {
-          resolvedBoardSlug = existingBoardsSet.has(existing.board)
+          resolvedBoardSlug = params.board ?? (existingBoardsSet.has(existing.board)
             ? existing.board
-            : routeBoardForCwd(boards, params.cwd, this.projectRoot, defaultBoard);
+            : routeBoardForCwd(boards, params.cwd, this.projectRoot, defaultBoard));
           nextMeta = SessionMetadataSchema.parse({
             id: existing.id,
             title: existing.title,
@@ -5685,7 +5688,7 @@ export class ContextDeckStore {
           }
         } else {
           wasCreated = true;
-          resolvedBoardSlug = routeBoardForCwd(boards, params.cwd, this.projectRoot, defaultBoard);
+          resolvedBoardSlug = params.board ?? routeBoardForCwd(boards, params.cwd, this.projectRoot, defaultBoard);
           nextMeta = SessionMetadataSchema.parse({
             id: shortId('sess'),
             title: params.defaultTitle,

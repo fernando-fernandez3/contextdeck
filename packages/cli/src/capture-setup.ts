@@ -21,10 +21,19 @@ function installedHookArgs(command: string): string[] | null {
   return args;
 }
 /** Shared exact document for the dedicated native profile and generic installer. */
-export function generatedCaptureHooks(harness: string, profile: string): { hooks: Record<string, any[]>; version?: number } {
+export function generatedCaptureHooks(harness: string, profile: string, captureOnly = false): { hooks: Record<string, any[]>; version?: number } {
   const cli = fileURLToPath(new URL('./index.js', import.meta.url));
-  const prefix = `${quote(process.execPath)} ${quote(cli)} capture-hook ${quote(harness)} ${quote(profile)} `;
-  return { ...(harness === 'cursor' ? { version: 1 } : {}), hooks: Object.fromEntries((harness === 'cursor' ? ['beforeSubmitPrompt', 'stop'] : ['UserPromptSubmit', 'Stop']).map(event => [event, [harness === 'cursor' ? { command: prefix + quote(event) } : { hooks: [{ type: 'command', command: prefix + quote(event), timeout: 2 }] }]])) };
+  const hooks: Record<string, any[]> = {};
+  const add = (subcommand: string, events: string[]) => {
+    const prefix = `${quote(process.execPath)} ${quote(cli)} ${subcommand} ${quote(harness)} ${quote(profile)} `;
+    for (const event of events) {
+      const command = prefix + quote(event);
+      (hooks[event] ??= []).push(harness === 'cursor' ? { command } : { hooks: [{ type: 'command', command, timeout: 2 }] });
+    }
+  };
+  add('capture-hook', harness === 'cursor' ? ['beforeSubmitPrompt', 'stop'] : ['UserPromptSubmit', 'Stop']);
+  if (!captureOnly) add('scoped-hook', harness === 'cursor' ? ['sessionStart', 'postToolUse', 'sessionEnd'] : ['SessionStart', 'UserPromptSubmit', 'SessionEnd']);
+  return { ...(harness === 'cursor' ? { version: 1 } : {}), hooks };
 }
 /** User-scoped hooks merge only the owned capture command, including prior install paths. */
 export async function setupCaptureHooks(projectRoot: string, harness: string, profile: string, uninstall = false): Promise<string> {
@@ -44,13 +53,13 @@ export async function setupCaptureHooks(projectRoot: string, harness: string, pr
   const data = JSON.parse(raw);
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new SecurityError('Invalid user hooks document.');
   data.hooks ??= {};
-  for (const event of harness === 'cursor' ? ['beforeSubmitPrompt', 'stop'] : ['UserPromptSubmit', 'Stop']) {
+  for (const event of Object.keys(generated.hooks)) {
     const current = data.hooks[event] ?? [];
     if (!Array.isArray(current)) throw new SecurityError('Invalid existing hook list.');
     const ownedCommand = (command: unknown) => {
       if (typeof command !== 'string') return false;
       const args = installedHookArgs(command);
-      return args?.length === 6 && path.isAbsolute(args[0]) && path.isAbsolute(args[1]) && ['index.js', 'index.ts'].includes(path.basename(args[1])) && args[2] === 'capture-hook' && args[3] === harness && args[4] === profile && args[5] === event;
+      return args?.length === 6 && path.isAbsolute(args[0]) && path.isAbsolute(args[1]) && ['index.js', 'index.ts'].includes(path.basename(args[1])) && ['capture-hook', 'scoped-hook'].includes(args[2]) && args[3] === harness && args[4] === profile && args[5] === event;
     };
     const owned = (entry: any) => harness === 'cursor' ? ownedCommand(entry.command) : Array.isArray(entry.hooks) && entry.hooks.length === 1 && ownedCommand(entry.hooks[0].command);
     data.hooks[event] = current.filter((entry: any) => !owned(entry));

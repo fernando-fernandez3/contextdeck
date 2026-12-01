@@ -10,6 +10,7 @@ import {
   UNTRUSTED_BOARD_CONTENT_FOOTER,
   UNTRUSTED_BOARD_CONTENT_HEADER,
   withWorkspaceLock,
+  saveLocalProject,
 } from '@contextdeck/core';
 import { runHookCli } from '../src/hooks.js';
 
@@ -1674,4 +1675,95 @@ describe('AC5.1-AC5.4 + AC5.9 + D11/D12/D14 cdeck hook contract fixtures and cro
       store.recordDecision('main', { title: 'Strict Mutation Fails On Corrupt Legacy' }),
     ).rejects.toThrow(/Corrupt/i);
   });
+});
+
+
+describe('enrolled user-local context delivery', () => {
+  it('lazily delivers exact enrolled board, isolates profiles, retries updates immediately and resumes without repository files', async () => {
+    const root = await makeTempDir('cdeck-enrolled-');
+    const repo = path.join(root, 'project'); const deck = path.join(root, 'deck'); const profileRoot = path.join(root, 'profile');
+    for (const dir of [repo, deck, profileRoot]) await fs.mkdir(dir);
+    const env = { CONTEXTDECK_HOME: path.join(root, 'home'), CONTEXTDECK_DIR: path.join(root, 'wrong-deck') };
+    const store = new ContextDeckStore({ deckDir: deck, projectRoot: repo });
+    await store.createBoard({ title: 'Foreign default board', slug: 'other', setAsDefault: true });
+    await store.recordDecision('other', { title: 'Foreign board content must stay private' });
+    await store.createBoard({ title: 'Enrolled board', slug: 'main' });
+    await store.recordDecision('main', { title: 'Use SQLite for the cache' });
+    const binding = { projectRoot: repo, deckDir: deck, board: 'main', zeroFootprint: true,
+      profiles: ['one', 'two'].map(id => ({ harness: 'codex' as const, id, transcriptRoot: profileRoot })) };
+    await saveLocalProject(binding, { env });
+    const invoke = (profile: string, event = 'UserPromptSubmit') => runCliWithStdin(['scoped-hook', 'codex', profile, event], {
+      cwd: repo, env, stdin: JSON.stringify({ hook_event_name: event, cwd: repo, session_id: 'same-native-id' }),
+    });
+    const first = await invoke('one'); const second = await invoke('two');
+    for (const result of [first, second]) {
+      expect(result.code).toBe(0); expect(result.stdout).toContain('Use SQLite for the cache');
+      expect(result.stdout).not.toContain('Foreign board content'); expect(result.stdout).toContain('Your ContextDeck session id');
+    }
+    const sessionId = (stdout: string) => stdout.match(/session id is (sess_[A-Za-z0-9_-]+)/)![1];
+    expect(sessionId(first.stdout)).not.toBe(sessionId(second.stdout));
+    expect((await invoke('two')).stdout).toBe('');
+    await store.recordDecision('main', { title: 'Use PostgreSQL for the cache', supersedes: 'dec_001', expectedSupersedesVersion: 1 });
+    const changed = await invoke('two'); expect(changed.stdout).toContain('Use PostgreSQL for the cache');
+    expect(sessionId(changed.stdout)).toBe(sessionId(second.stdout));
+    const resumed = await invoke('two', 'SessionStart');
+    expect(resumed.stdout).toContain('Use PostgreSQL for the cache'); expect(sessionId(resumed.stdout)).toBe(sessionId(second.stdout));
+    expect((await invoke('missing')).stdout).toBe('');
+    await saveLocalProject(binding, { env });
+    expect(sessionId((await invoke('two')).stdout)).not.toBe(sessionId(second.stdout));
+    expect(await fs.readdir(repo)).toEqual([]);
+  });
+
+  it('leaves delivery unacknowledged during board outage, reports stale context and catches up after recovery', async () => {
+    const root = await makeTempDir('cdeck-delivery-retry-'); const repo = path.join(root, 'project'); const deck = path.join(root, 'deck');
+    for (const dir of [repo, deck]) await fs.mkdir(dir);
+    const env = { CONTEXTDECK_HOME: path.join(root, 'home') };
+    const store = new ContextDeckStore({ deckDir: deck, projectRoot: repo });
+    await store.createBoard({ title: 'Retry board', slug: 'main' });
+    await saveLocalProject({ projectRoot: repo, deckDir: deck, board: 'main', zeroFootprint: true, profiles: [{ harness: 'cursor', id: 'one', transcriptRoot: root }] }, { env });
+    const invoke = (roots = [repo]) => runCliWithStdin(['scoped-hook', 'cursor', 'one', 'postToolUse'], {
+      cwd: repo, env, stdin: JSON.stringify({ hook_event_name: 'postToolUse', workspace_roots: roots, conversation_id: 'cursor-one' }),
+    });
+    const started = await invoke(); expect(started.stdout).toContain('Retry board');
+    const id = started.stdout.match(/session id is (sess_[A-Za-z0-9_-]+)/)![1];
+    const before = (await store.readSessionCursor(id))!.syncedRevisions.main;
+    await store.recordDecision('main', { title: 'A newly committed keyboard layout' });
+    const boards = path.join(deck, 'boards'); await fs.rename(boards, boards + '.unavailable');
+    try {
+      const failed = await invoke(); expect(failed.code).toBe(0); expect(failed.stdout).toContain('context is unavailable');
+      expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(before);
+    } finally { await fs.rename(boards + '.unavailable', boards); }
+    const retry = await invoke(); expect(retry.stdout).toContain('A newly committed keyboard layout');
+    expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(before + 1);
+    const ambiguous = await invoke([repo, root]); expect(ambiguous.stdout).toContain('context is unavailable'); expect(ambiguous.stdout).not.toContain('keyboard');
+    const logBefore = await fs.readFile(path.join(deck, '.runtime', 'hooks.log'), 'utf8').catch(() => '');
+    const invalid = await runCliWithStdin(['scoped-hook', 'cursor', 'one', 'postToolUse'], { cwd: repo, env: { ...env, CONTEXTDECK_DIR: deck }, stdin: '{invalid' });
+    expect(invalid.stdout).toContain('context is unavailable');
+    expect(await fs.readFile(path.join(deck, '.runtime', 'hooks.log'), 'utf8').catch(() => '')).toBe(logBefore);
+
+    expect(await fs.readdir(repo)).toEqual([]);
+  });
+  it('pages changed revisions without losing late decisions on a large board', async () => {
+    const root = await makeTempDir('cdeck-delivery-pages-'); const repo = path.join(root, 'project'); const deck = path.join(root, 'deck');
+    for (const dir of [repo, deck]) await fs.mkdir(dir);
+    const env = { CONTEXTDECK_HOME: path.join(root, 'home') };
+    const store = new ContextDeckStore({ deckDir: deck, projectRoot: repo });
+    await store.createBoard({ title: 'Large board', slug: 'main' });
+    await saveLocalProject({ projectRoot: repo, deckDir: deck, board: 'main', zeroFootprint: true, profiles: [{ harness: 'codex', id: 'one', transcriptRoot: root }] }, { env });
+    const invoke = (event = 'UserPromptSubmit') => runCliWithStdin(['scoped-hook', 'codex', 'one', event], {
+      cwd: repo, env, stdin: JSON.stringify({ hook_event_name: event, cwd: repo, session_id: 'large-session' }),
+    });
+    const initial = await invoke(); const id = initial.stdout.match(/session id is (sess_[A-Za-z0-9_-]+)/)![1];
+    for (let i = 0; i < 16; i++) await store.recordDecision('main', { title: `Decision ${i} ${'synthetic detail '.repeat(8)}`, summary: 'Additional context. '.repeat(16) });
+    const first = await invoke(); expect(first.stdout).toContain('More context is pending');
+    expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(9);
+    const second = await invoke(); expect(second.stdout).toContain('Decision 15');
+    expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(17);
+    await store.recordDecision('main', { title: 'Late correction must reach an existing session' });
+    const resume = await invoke('SessionStart'); expect(resume.stdout).toContain('NOT been acknowledged');
+    expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(17);
+    expect((await invoke()).stdout).toContain('Late correction must reach an existing session');
+    expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(18);
+  });
+
 });

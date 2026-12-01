@@ -133,6 +133,9 @@ program.command('capture-hook <harness> <profile> <event>').description('Spool a
   } catch { /* No continuation, stdout prompt, or model invocation from a hook. */ }
   finally { clearTimeout(timer); clearTimeout(deadline); }
 });
+program.command('scoped-hook <harness> <profile> <event>').description('Deliver context for an enrolled user-local profile').action(async (harness, profile, event) => {
+  await runHookCli(harness, event, process.env, { profile, exitOnHardDeadline: true });
+});
 program.command('export').description('Export a read-only board snapshot').option('--dir <path>').option('--board <slug>').option('--output <path>').option('--format <format>', 'html or cursor-canvas', 'html').option('--watch', 'Regenerate managed Canvas source when the board changes').option('--capabilities').action(async opts => {
   if (opts.capabilities) { console.log(JSON.stringify(EXTERNAL_SURFACES, null, 2)); return; }
   if (!['html', 'cursor-canvas'].includes(opts.format)) throw new ValidationError('Choose html or cursor-canvas.');
