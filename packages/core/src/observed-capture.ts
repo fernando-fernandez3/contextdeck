@@ -397,25 +397,28 @@ async function processObservedUnlocked(store: ContextDeckStore, options: Process
   const result = { processed: 0, pending: 0, blocked: 0, ignored: 0 };
   const progress = path.join(root, 'progress'); await privateDir(progress);
   const progressFile = path.join(progress, `${localHash(store.deckDir)}.json`);
-  const last = await readPrivate(progressFile).then(raw => JSON.parse(raw).last as string).catch(() => '');
+  const last = await readPrivate(progressFile).then(raw => {
+    const value = JSON.parse(raw)?.last;
+    return typeof value === 'string' && turnPattern.test(value) ? value : '';
+  }).catch(() => '');
   const found = keys.findIndex(k => k > last), start = found < 0 ? 0 : found;
   const rotated = [...keys.slice(start), ...keys.slice(0, start)];
-  let selected: string[];
-  if (rotated.length <= 20) {
-    selected = rotated;
-  } else {
-    const active: string[] = [];
-    const settled: string[] = [];
-    for (const key of rotated) {
+  // Reserve a global round-robin prefix even when active work fills every pass.
+  // A stable retained set is fully revalidated in at most ceil(size / 4) scans.
+  const roundRobin = rotated.slice(0, rotated.length <= 20 ? 20 : 4);
+  const selected = [...roundRobin];
+  if (rotated.length > 20) {
+    for (const key of rotated.slice(roundRobin.length)) {
       const prior = await readPrivate(path.join(directory, `${key}.json`)).then(raw => JSON.parse(raw) as { status?: string }).catch(() => null);
-      if (prior?.status === 'processed' || prior?.status === 'ignored') settled.push(key);
-      else active.push(key);
-      if (active.length >= 20) break;
+      if (prior?.status !== 'processed' && prior?.status !== 'ignored') selected.push(key);
+      if (selected.length >= 20) break;
     }
-    selected = [...active, ...settled].slice(0, 20);
   }
+  let nextLast = last;
   for (const key of selected) {
     options.signal?.throwIfAborted();
+    // Prioritized work must not move the global cursor past uninspected records.
+    if (roundRobin.includes(key)) nextLast = key;
     const turnDir = path.join(boardEvents, key);
     let digest = 'unreadable';
     let saved: { status?: string; reason?: string; source?: string; evidenceHash?: string } | null = null;
@@ -498,7 +501,6 @@ async function processObservedUnlocked(store: ContextDeckStore, options: Process
       if (error instanceof SubscriptionError) break; // Never drain further work after an auth/quota/protocol failure.
     }
   }
-  const nextLast = selected.at(-1);
   if (nextLast && nextLast !== last) await writePrivate(progressFile, JSON.stringify({ last: nextLast }));
   return result;
 }

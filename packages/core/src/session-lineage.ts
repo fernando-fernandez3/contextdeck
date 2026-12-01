@@ -49,6 +49,10 @@ function bindingFor(request: Request, options: ResolveWorkspaceOptions) {
   if (!binding || binding.deckDir !== request.deckDir || binding.board !== request.board || binding.revision !== request.revision || !profile?.observation?.history || localHash(JSON.stringify(profile)) !== request.profileHash) return null;
   return { binding, history: profile.observation.history };
 }
+async function withQueueLock<T>(dir: string, action: () => Promise<T>): Promise<T> {
+  const release = await lockfile.lock(dir, { realpath: false, stale: 15000, update: 5000, retries: { retries: 50, minTimeout: 20, maxTimeout: 100 } });
+  try { return await action(); } finally { await release(); }
+}
 
 /** Fast metadata-only spool. Hook payload parents never enter this request. */
 export async function spoolSessionLineage(binding: LocalProject, profileId: string, session: string, options: ResolveWorkspaceOptions = {}) {
@@ -70,20 +74,28 @@ export async function spoolSessionLineage(binding: LocalProject, profileId: stri
 /** Runs independently of semantic extraction and never acknowledges delivery. */
 export async function processSessionLineage(store: ContextDeckStore, options: ResolveWorkspaceOptions & { signal?: AbortSignal; reader?: typeof readCodexLineage; now?: number } = {}) {
   const dir = directory(store.deckDir, options); await privateDir(dir);
-  const release = await lockfile.lock(dir, { realpath: false, stale: 15000, update: 5000, retries: { retries: 50, minTimeout: 20, maxTimeout: 100 } });
+  // Serialize readers across processes without excluding hook producers during
+  // external metadata reads or board transactions.
+  const sentinel = path.join(dir, 'processor.sentinel');
+  const handle = await fs.open(sentinel, fs.constants.O_CREAT | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600); await handle.close();
+  const release = await lockfile.lock(sentinel, { realpath: false, stale: 15000, update: 5000, retries: { retries: 50, minTimeout: 20, maxTimeout: 100 } });
   try {
     const due: { file: string; state: z.infer<typeof State> }[] = [];
     const now = options.now ?? Date.now();
-    for (const name of await names(dir)) {
-      const file = path.join(dir, name);
-      // Retain malformed entries for inspection; one bad file cannot stop others.
-      const state = await read(file).catch(() => null);
-      if (state && ['pending', 'blocked'].includes(state.status) && state.retryAt <= now) due.push({ file, state });
-    }
+    await withQueueLock(dir, async () => {
+      for (const name of await names(dir)) {
+        const file = path.join(dir, name);
+        // Retain malformed entries for inspection; one bad file cannot stop others.
+        const state = await read(file).catch(() => null);
+        if (state && ['pending', 'blocked'].includes(state.status) && state.retryAt <= now) due.push({ file, state });
+      }
+    });
     // Oldest due first remains fair even when several readers time out.
     due.sort((a, b) => a.state.retryAt - b.state.retryAt || a.file.localeCompare(b.file));
     for (const { file, state } of due.slice(0, 4)) {
       options.signal?.throwIfAborted();
+      const original = JSON.stringify(state);
+      const unchanged = async () => JSON.stringify(await read(file).catch(() => null)) === original;
       try {
         if (state.request.deckDir !== store.deckDir) throw new SecurityError('Lineage workspace changed.');
         const selected = bindingFor(state.request, options);
@@ -94,6 +106,7 @@ export async function processSessionLineage(store: ContextDeckStore, options: Re
           await withLocalProjectLock(state.request.projectRoot, options, async () => {
             options.signal?.throwIfAborted();
             if (!bindingFor(state.request, options)) throw new ConflictError('Enrollment or selected reader changed during lineage inspection.');
+            if (!await unchanged()) throw new ConflictError('Lineage request changed during inspection.');
             const ref = (id: string) => enrolledSessionExternalRef(selected.binding, 'codex', state.request.profile, id);
             const result = await store.reconcileSessionLineage(state.request.board, { childRef: ref(state.request.session), parentRef: evidence.parent ? ref(evidence.parent.id) : null, relationship: evidence.relationship });
             state.status = result; state.reason = result === 'pending' ? 'Waiting for both source sessions to register in this enrolled board and profile.' : 'Public Codex metadata verified; source authorship and delivery cursors are unchanged.';
@@ -108,7 +121,11 @@ export async function processSessionLineage(store: ContextDeckStore, options: Re
       }
       const backoffMs = state.status === 'blocked' ? 60000 * 2 ** Math.min((state.attempts ?? 1) - 1, 6) : 60000;
       state.retryAt = (options.now ?? Date.now()) + backoffMs;
-      await atomicWriteFile(file, JSON.stringify(state), 0o600);
+      await withQueueLock(dir, async () => {
+        // A removed, replaced, or newer record belongs to its writer. Never
+        // recreate it or publish results from an obsolete snapshot over it.
+        if (await unchanged()) await atomicWriteFile(file, JSON.stringify(state), 0o600);
+      });
     }
   } finally { await release(); }
 }

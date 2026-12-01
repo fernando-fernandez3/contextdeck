@@ -637,6 +637,44 @@ it.each([0,1,2])('refuses a partial enriched receipt of length %i without histor
   expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval})).blocked).toBe(1);
   expect(f.reads()).toBe(reads);expect(calls).toBe(0);expect(await fs.readFile(damaged,'utf8')).toBe(before);
 });
+it.each(['late callback', 'tampered evidence'] as const)('fairly revalidates settled turns with %s behind more than twenty incomplete turns', async change => {
+  const f = await fixture();
+  const empty: SemanticCaptureTransport = { model: 'fixture', reasoning: 'high', extractorVersion: 'fixture', extract: async () => ({ schemaVersion: 1, candidates: [] }) };
+  await f.hook('UserPromptSubmit', { turn_id: 'settled', prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { turn_id: 'settled', stop_hook_active: false, last_assistant_message: 'Understood.' });
+  await processObservedCaptureQueue(f.store, { env: f.env, transport: empty });
+  const statuses = async () => await observationStatus({ env: f.env, deckDir: f.store.deckDir }) as { source: string; status: string }[];
+  const settled = (await statuses()).find(s => s.status === 'processed')!;
+  expect(settled).toBeTruthy();
+  for (let i = 0; i < 26; i++) await f.hook('UserPromptSubmit', { turn_id: `pending_${i}`, prompt: 'Use PostgreSQL.' });
+  if (change === 'late callback') {
+    await f.hook('UserPromptSubmit', { turn_id: 'settled', prompt: 'Use SQLite instead.' });
+  } else {
+    // Bypass spooling: fairness must detect changed retained evidence independently of scheduling invalidation.
+    const turnDir = path.join(f.env.CONTEXTDECK_HOME, 'observations/events', localHash(f.store.deckDir), settled.source);
+    const file = path.join(turnDir, (await fs.readdir(turnDir)).find(n => n.endsWith('.json'))!);
+    const evidence = JSON.parse(await fs.readFile(file, 'utf8'));
+    evidence.text = 'Changed retained evidence.';
+    await fs.writeFile(file, JSON.stringify(evidence));
+  }
+  expect((await statuses()).find(s => s.source === settled.source)?.status).toBe('processed');
+  // Four globally rotated slots guarantee all 27 stable records a turn in seven scans,
+  // even though every incomplete record remains active indefinitely.
+  const observations = path.join(f.env.CONTEXTDECK_HOME, 'observations');
+  const keys = (await fs.readdir(path.join(observations, 'events', localHash(f.store.deckDir)))).sort();
+  const progressFile = path.join(observations, 'progress', `${localHash(f.store.deckDir)}.json`);
+  for (let scan = 0; scan < Math.ceil(27 / 4); scan++) {
+    const { last } = JSON.parse(await fs.readFile(progressFile, 'utf8'));
+    const found = keys.findIndex(key => key > last), start = found < 0 ? 0 : found;
+    const rotated = [...keys.slice(start), ...keys.slice(0, start)];
+    const result = await processObservedCaptureQueue(f.store, { env: f.env, transport: empty });
+    expect(Object.values(result).reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(20);
+    expect.soft(JSON.parse(await fs.readFile(progressFile, 'utf8')).last).toBe(rotated[3]);
+  }
+  expect((await statuses()).find(s => s.source === settled.source)?.status).toBe('blocked');
+  expect(await statuses()).toHaveLength(27);
+});
+
 it('isolates turn locks from projects/, skips unchanged idle status/progress rewrites, and prioritizes new turns over settled ones', async () => {
   const f = await fixture(); calls = 0;
   for (let i = 0; i < 22; i++) {

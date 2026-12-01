@@ -90,7 +90,7 @@ it('retains a corrupt record without blocking other sessions and schedules oldes
   expect((await sessionLineageStatus(f.store.deckDir, { env: f.env })).some(s => s.reason.includes('Unreadable retained'))).toBe(true);
 });
 
-it('backs off repeated blocked lineage failures and serializes spool and processor on the same directory lock', async () => {
+it('backs off repeated blocked lineage failures', async () => {
   const f = await fixture(); let calls = 0;
   await spoolSessionLineage(f.binding, 'test', 'failing', { env: f.env });
   const reader = async () => { calls++; throw new Error('unavailable'); };
@@ -104,13 +104,48 @@ it('backs off repeated blocked lineage failures and serializes spool and process
   expect(calls).toBe(2);
   await processSessionLineage(f.store, { env: f.env, reader, now: 185000 });
   expect(calls).toBe(3);
-  // Contention on the same directory lock blocks spool while processor holds it.
+});
+
+it('durably spools a distinct session during metadata reads and serializes two processors', async () => {
+  const f = await fixture(); await f.register('child'); await f.register('parent');
+  await spoolSessionLineage(f.binding, 'test', 'child', { env: f.env });
+  const calls: string[] = [];
   let entered!: () => void, release!: () => void;
   const started = new Promise<void>(r => { entered = r; }), gate = new Promise<void>(r => { release = r; });
-  await spoolSessionLineage(f.binding, 'test', 'contended', { env: f.env });
-  const running = processSessionLineage(f.store, { env: f.env, now: 500000, reader: async () => { entered(); await gate; return f.evidence; } });
+  const options = { env: f.env, now: 1000, reader: async ({ session }: { session: string }) => {
+    calls.push(session);
+    if (session === 'child') { entered(); await gate; return f.evidence; }
+    return { ...f.evidence, thread: metadata(session, { cwd: f.project }), parent: null, relationship: 'root' as const };
+  } };
+  const running = processSessionLineage(f.store, options);
+  let second: Promise<void> | undefined;
   await started;
-  await expect(spoolSessionLineage(f.binding, 'test', 'during-lock', { env: f.env })).rejects.toThrow();
-  release();
-  await running;
+  try {
+    await expect(spoolSessionLineage(f.binding, 'test', 'new-session', { env: f.env })).resolves.toBeUndefined();
+    expect(await sessionLineageStatus(f.store.deckDir, options)).toContainEqual(expect.objectContaining({ session: 'new-session', status: 'pending' }));
+    second = processSessionLineage(f.store, options);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(calls).toEqual(['child']);
+  } finally { release(); await running; await second; }
+  expect(calls).toEqual(['child', 'new-session']);
+  expect(await sessionLineageStatus(f.store.deckDir, options)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ session: 'child', status: 'linked' }),
+    expect.objectContaining({ session: 'new-session' }),
+  ]));
+  expect((await f.store.findSessionByExternalRef(f.ref('child')))?.parentSessionId).toBe((await f.store.findSessionByExternalRef(f.ref('parent')))?.id);
+});
+
+it('does not reconcile or overwrite a lineage record replaced during metadata inspection', async () => {
+  const f = await fixture(); await f.register('child'); await f.register('parent');
+  await spoolSessionLineage(f.binding, 'test', 'child', { env: f.env });
+  const base = path.join(f.env.CONTEXTDECK_HOME, 'session-lineage');
+  const dir = path.join(base, (await fs.readdir(base))[0]);
+  const file = path.join(dir, (await fs.readdir(dir)).find(n => n.endsWith('.json'))!);
+  const original = JSON.parse(await fs.readFile(file, 'utf8'));
+  const replacement = JSON.stringify({ ...original, status: 'obsolete', reason: 'Newer queue state', retryAt: 999999 });
+  await processSessionLineage(f.store, { env: f.env, reader: async () => {
+    await fs.writeFile(file, replacement); return f.evidence;
+  } });
+  expect((await f.store.findSessionByExternalRef(f.ref('child')))?.parentSessionId).toBeNull();
+  expect(await fs.readFile(file, 'utf8')).toBe(replacement);
 });
