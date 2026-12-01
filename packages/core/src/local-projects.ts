@@ -14,6 +14,9 @@ export const CaptureProfileSchema = z.object({
   id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
   transcriptRoot: z.string().min(1),
   accountHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  // Public hooks are observations, independent of the protected native execution lane.
+  // This enrollment does not attest that every submitted prompt came from a human.
+  observation: z.object({ contract: z.enum(['codex-hooks-v1', 'cursor-hooks-v1', 'claude-hooks-v1']) }).strict().optional(),
   native: z.object({ enrollmentId: z.string().uuid(), epoch: z.string().uuid(), profileRoot: z.string(), binary: z.string(), model: z.string(), reasoning: z.string(), hooksHash: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict().optional(),
 }).strict();
 export const LocalProjectSchema = z.object({
@@ -76,8 +79,14 @@ export async function saveLocalProject(input: Omit<LocalProject, 'revision'>, op
   const deckDir = assertCanonicalOwnedDirectory(await fsp.realpath(input.deckDir));
   if (input.zeroFootprint && (deckDir === projectRoot || deckDir.startsWith(projectRoot + path.sep))) throw new SecurityError('Zero-footprint workspace must be outside the project.');
   for (const profile of input.profiles) assertCanonicalOwnedDirectory(profile.transcriptRoot);
+  for (const profile of input.profiles) {
+    const contract = { codex: 'codex-hooks-v1', cursor: 'cursor-hooks-v1', 'claude-code': 'claude-hooks-v1' }[profile.harness];
+    if (profile.observation && (profile.observation.contract !== contract || profile.native)) throw new SecurityError('Observation contract must match the harness and cannot replace a protected native enrollment.');
+  }
   const record = LocalProjectSchema.parse({ ...input, projectRoot, deckDir, revision: crypto.randomUUID() });
   return withLocalProjectLock(projectRoot, options, async () => {
+  const previous = readLocalProject(projectRoot, options);
+  if (record.profiles.some(p => p.observation && previous?.profiles.some(old => old.id === p.id && old.native))) throw new SecurityError('Use a separate observation profile ID; protected native enrollment cannot be replaced.');
   const file = mappingPath(projectRoot, options);
   await fsp.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   assertCanonicalOwnedDirectory(path.dirname(file));

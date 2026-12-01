@@ -31,7 +31,7 @@ export function generatedCaptureHooks(harness: string, profile: string, captureO
       (hooks[event] ??= []).push(harness === 'cursor' ? { command } : { hooks: [{ type: 'command', command, timeout: 2 }] });
     }
   };
-  add('capture-hook', harness === 'cursor' ? ['beforeSubmitPrompt', 'stop'] : ['UserPromptSubmit', 'Stop']);
+  add('capture-hook', harness === 'cursor' ? ['beforeSubmitPrompt', 'afterAgentResponse', 'stop'] : ['UserPromptSubmit', 'Stop']);
   if (!captureOnly) add('scoped-hook', harness === 'cursor' ? ['sessionStart', 'postToolUse', 'sessionEnd'] : ['SessionStart', 'UserPromptSubmit', 'SessionEnd']);
   return { ...(harness === 'cursor' ? { version: 1 } : {}), hooks };
 }
@@ -52,6 +52,7 @@ export async function setupCaptureHooks(projectRoot: string, harness: string, pr
   const raw = await fs.readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return '{}'; throw error; });
   const data = JSON.parse(raw);
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new SecurityError('Invalid user hooks document.');
+  if (harness === 'cursor' && data.version !== undefined && data.version !== 1) throw new SecurityError('Unsupported Cursor hooks version. Expected version 1; existing configuration was preserved.');
   data.hooks ??= {};
   for (const event of Object.keys(generated.hooks)) {
     const current = data.hooks[event] ?? [];

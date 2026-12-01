@@ -45,7 +45,7 @@ export interface SemanticCaptureTransport {
   reasoning: string;
   extract(request: { prompt: string; inputHash: string; signal?: AbortSignal }): Promise<unknown>;
 }
-export async function extractAndCommitSemanticCapture(store: ContextDeckStore, board: string, batch: CaptureBatch, transport: SemanticCaptureTransport, options: { signal?: AbortSignal; revalidate?: () => Promise<void> } = {}) {
+export async function extractAndCommitSemanticCapture(store: ContextDeckStore, board: string, batch: CaptureBatch, transport: SemanticCaptureTransport, options: { signal?: AbortSignal; revalidate?: () => Promise<void>; commitGuard?: (commit: () => ReturnType<ContextDeckStore['commitSemanticCapture']>) => ReturnType<ContextDeckStore['commitSemanticCapture']> } = {}) {
   if (!transport.model.trim() || !transport.reasoning.trim()) throw new ValidationError('Select a semantic capture model and reasoning explicitly.');
   options.signal?.throwIfAborted();
   const consumed = await store.semanticCaptureConsumedCount(board, batch.stream);
@@ -53,11 +53,12 @@ export async function extractAndCommitSemanticCapture(store: ContextDeckStore, b
   const inputHash = semanticInputHash(input);
   const output = await transport.extract({ prompt: semanticCapturePrompt(input), inputHash, signal: options.signal });
   options.signal?.throwIfAborted();
-  return store.commitSemanticCapture(board, batch, { input, inputHash, extractorVersion: transport.extractorVersion, selection: { model: transport.model, reasoning: transport.reasoning }, output }, async () => {
+  const commit = () => store.commitSemanticCapture(board, batch, { input, inputHash, extractorVersion: transport.extractorVersion, selection: { model: transport.model, reasoning: transport.reasoning }, output }, async () => {
     options.signal?.throwIfAborted();
     await options.revalidate?.();
     options.signal?.throwIfAborted();
   });
+  return options.commitGuard ? options.commitGuard(commit) : commit();
 }
 
 /** Construct outside the transaction. Only normalized enrolled observations belong here;

@@ -38,3 +38,22 @@ it('recognizes exactly the legacy native profile and its delivery upgrade, while
     }
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
+
+it('installs and removes Cursor response observation while preserving unrelated hooks and rejecting incompatible schema', async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'cursor-observation-')));
+  try {
+    vi.stubEnv('HOME', root); vi.stubEnv('CONTEXTDECK_HOME', path.join(root, 'home')); vi.stubEnv('CURSOR_CONFIG_DIR', path.join(root, 'cursor'));
+    const repo = path.join(root, 'repo'), deck = path.join(root, 'deck'), profile = path.join(root, 'cursor');
+    for (const dir of [repo, deck, profile]) await fs.mkdir(dir, { mode: 0o700 });
+    await saveLocalProject({ projectRoot: repo, deckDir: deck, board: 'main', zeroFootprint: true, profiles: [{ harness: 'cursor', id: 'observed', transcriptRoot: profile, observation: { contract: 'cursor-hooks-v1' } }] });
+    const file = path.join(profile, 'hooks.json'); const foreign = { command: 'echo preserved' };
+    await fs.writeFile(file, JSON.stringify({ version: 1, hooks: { afterAgentResponse: [foreign] } }));
+    await setupCaptureHooks(repo, 'cursor', 'observed');
+    expect(JSON.parse(await fs.readFile(file, 'utf8')).hooks.afterAgentResponse).toHaveLength(2);
+    await setupCaptureHooks(repo, 'cursor', 'observed', true);
+    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual({ version: 1, hooks: { afterAgentResponse: [foreign] } });
+    const incompatible = JSON.stringify({ version: 2, hooks: {} }); await fs.writeFile(file, incompatible);
+    await expect(setupCaptureHooks(repo, 'cursor', 'observed')).rejects.toThrow('Unsupported Cursor');
+    expect(await fs.readFile(file, 'utf8')).toBe(incompatible); expect(await fs.readdir(repo)).toEqual([]);
+  } finally { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); }
+});

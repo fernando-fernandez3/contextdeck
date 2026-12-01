@@ -93,7 +93,7 @@ All `cdeck setup <target>` commands merge idempotently into existing project fil
 | **Claude Code** | `cdeck setup claude-code` | Stdio MCP (`.mcp.json`), startup Context Pack (`SessionStart`), per-prompt drift digest (`UserPromptSubmit`), auto-idle (`SessionEnd`) | Requires `cdeck` on `PATH` |
 | **Codex CLI** | `cdeck setup codex` (+ `agents-md`) | Project MCP (`.codex/config.toml`), startup Context Pack (`SessionStart`), per-prompt drift digest (`UserPromptSubmit`), auto-idle (`SessionEnd`) | Requires `cdeck` on `PATH`. **Run `/hooks` inside Codex CLI to review and trust `.codex/hooks.json`** (ContextDeck never modifies `~/.codex/config.toml`) |
 | **Cursor** | `cdeck setup cursor` | Stdio MCP (`.cursor/mcp.json`), startup Context Pack (`sessionStart`), throttled post-tool drift digest (`postToolUse`, max once per 60s), auto-idle (`sessionEnd`), always-apply rule | **No prompt-submit injection** — Cursor's `beforeSubmitPrompt` hook cannot inject additional context; mid-session drift push runs via `postToolUse` |
-| **Grok Bot** | `cdeck setup grok` | Project MCP (`.grok/config.toml`) + `AGENTS.md` protocol | **No lifecycle hooks** — syncs via MCP tools guided by `AGENTS.md` |
+| **Grok Build** | `cdeck setup grok` | Project MCP (`.grok/config.toml`) + `AGENTS.md` protocol | ContextDeck currently installs MCP-guided sync; Grok Build lifecycle capture is not yet implemented |
 | **Gemini / Antigravity** | `cdeck setup antigravity [--apply]` | Stdio MCP (`agy mcp add contextdeck cdeck mcp`) + `AGENTS.md` protocol | **No lifecycle hooks** — syncs via MCP tools guided by `AGENTS.md` |
 | **Web Chats** (Grok Web, ChatGPT, Claude Web) | _(none)_ | — | Use **Copy Context Pack** and **Paste Update** in the header (or `cdeck brief --pack`) |
 
@@ -121,7 +121,7 @@ cdeck setup cursor --uninstall
 ```
 Merges `.cursor/mcp.json`, `.cursor/hooks.json` (`sessionStart`, throttled `postToolUse`, `sessionEnd`), and `.cursor/rules/contextdeck.mdc`. Because Cursor's `beforeSubmitPrompt` hook cannot inject additional context, live drift digests are delivered via `postToolUse` (at most once every 60 seconds per session).
 
-### Grok Bot, Antigravity, and `AGENTS.md`
+### Grok Build, Antigravity, and `AGENTS.md`
 ```bash
 cdeck setup grok
 cdeck setup antigravity --apply

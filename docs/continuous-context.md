@@ -1,6 +1,6 @@
 # Continuous context
 
-Native capture has a narrowly enrolled Linux x86_64 Codex 0.164.0 path. It uses the official interactive TUI, native hook trust, a protected dedicated profile, the normal queue processor and the existing store journal. Independent implementation review is required before shipping this path. Other native adapters remain unsupported; portable human ingest remains available. The existing workspace setting **Automatically accept captured decisions** defaults to ON. Turning it OFF makes new evidenced commitments proposed. Turning it ON does not accept existing proposals.
+Native capture has a narrowly enrolled Linux x86_64 Codex 0.164.0 path. It uses the official interactive TUI, native hook trust, a protected dedicated profile, the normal queue processor and the existing store journal. Independent implementation review is required before shipping this path. Public Codex, Cursor and Claude hook observations can also be enrolled separately as described below; their generic payloads do not attest human authorship. Portable human ingest remains available. The existing workspace setting **Automatically accept captured decisions** defaults to ON. Turning it OFF makes new evidenced commitments proposed. Turning it ON does not accept existing proposals.
 
 Start without changing project files:
 
@@ -9,7 +9,7 @@ cdeck init --dir /absolute/project --zero-footprint my-project
 cdeck serve --dir /absolute/project
 ```
 
-This starts the shared board, not automatic capture. Follow **Protected Codex enrollment** below for the supported native path, or use explicit portable ingest. Claude/Cursor native capture is unsupported; hook setup alone does not enable it.
+This starts the shared board, not automatic capture. Follow **Protected Codex enrollment** below for the supported native path, or use explicit portable ingest. Hook setup alone does not enable automatic decision extraction.
 
 The profile root must be a canonical owned directory. Use separate bindings for each local clone, linked worktree and account profile. Nested repositories do not inherit an ancestor binding. Global hooks ignore unmapped or ambiguous multiroot projects. User setup merges owned entries only. Uninstall those entries with `cdeck capture setup claude-code personal --uninstall --dir /absolute/project`.
 
@@ -34,6 +34,24 @@ cdeck capture retry
 ```
 
 Capture receipts, cursor state, decisions and question records use the existing workspace transaction journal. Replacement or truncation of source history conflicts instead of resetting identity. Late sources and witnesses retry with bounded exponential backoff without another Stop. Twelve unsuccessful attempts produce a visible blocked status with explicit retry. Hook-native prompts avoid dependence on final transcript flushing; a bounded source header supports long sessions. All processed prompts, including nondecisions, retire from the spool; durable receipts and discovery registrations are separate.
+
+## Public hook observation enrollment
+
+Enroll the ordinary client profile separately from a protected Codex profile:
+
+```sh
+cdeck capture bind-profile codex observed /absolute/user-profile --observe --dir /absolute/project
+cdeck capture setup codex observed --dir /absolute/project
+cdeck capture status
+```
+
+Use `cursor` or `claude-code` for their respective adapters. The profile directory is an explicitly selected local routing boundary; this path does not read its transcripts. Hooks record only bounded prompt/response/terminal fields from the public contract. Review and trust installed hooks using the host's normal interface. Existing logins and protected enrollment remain separate, and a protected profile ID cannot be replaced by `--observe`.
+
+The versioned adapters require Codex `turn_id`, Cursor `generation_id`, or Claude `prompt_id` plus native session identity. Cursor also observes `afterAgentResponse` and requires a successful terminal status. Missing stable fields and contradictory callbacks produce actionable diagnostics. Exact callbacks deduplicate; cancellation, background activity and continuation cannot masquerade as completed human turns. See the official [Codex hook contract](https://learn.chatgpt.com/docs/hooks), [Cursor hook contract](https://cursor.com/docs/hooks) and [Claude hook contract](https://code.claude.com/docs/en/hooks).
+
+Observations remain private, scoped by board and turn, with up to 1,000 retained turns per workspace and eight witnesses per turn. Processing advances through at most 20 turns per pass. Retention is intentionally bounded and does not automatically delete evidence. A full directory stops new observations with a diagnostic. Export/review and managed retention cleanup are not implemented yet; do not remove evidence or change profile IDs to reset consumption history. `capture retry` retries blocked processing without deleting witnesses or board receipts.
+
+**This is observation support, not completed automatic native capture.** The production semantic transport is still unavailable. The worker retains observations pending transport setup; it does not silently consume them through the old grammar. Internal semantic integration can produce proposals from unknown-origin prompts, but cannot promote them to human commitments. Per-turn observation preserves no proven cross-turn ordering, so contextual approval needs a separate evidenced chronology adapter. Native callback and host-consumption verification remain acceptance gates.
 
 ## Artifact review and refresh
 
@@ -98,7 +116,7 @@ Daemon installation is an explicit action. Linux uses a user systemd unit; macOS
 
 ## Semantic extraction integration
 
-Core exposes `extractAndCommitSemanticCapture` for a selected subscription transport and `commitSemanticCapture` for validated extraction receipts. This is an internal integration seam; the CLI capture worker still uses its existing grammar until a portable transport and ordinary-session observation adapter are connected and verified. Installing this version alone does not enable semantic capture.
+Core exposes `extractAndCommitSemanticCapture` for a selected subscription transport and `commitSemanticCapture` for validated extraction receipts. This is an internal integration seam; the protected native lane still uses its existing grammar, while the ordinary observation queue retains work pending a verified portable transport. Installing this version alone does not enable semantic capture.
 
 Extraction runs outside the store lock over normalized source messages and accepted decisions. The strict result permits only decisions/questions, intent, content, topical tags, exact evidence quotes and observed replacement/conflict references. It cannot supply roles, origin, authority, commands or runner settings. Entire anchor messages are retained as evidence; approval needs the preceding assistant proposal. Unknown-origin input and ambiguous intent remain proposals. Each prior decision has one complete replacement. The transaction rechecks source integrity, accepted context, replacement versions and the current automatic-accept setting before journaling entities and the receipt together.
 

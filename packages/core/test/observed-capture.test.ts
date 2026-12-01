@@ -1,0 +1,179 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, expect, it } from 'vitest';
+import { ContextDeckStore, saveLocalProject, spoolCaptureHook, processObservedCaptureQueue, observationStatus, localHash, type SemanticCaptureTransport } from '../src/index.js';
+const dirs: string[] = [];
+afterEach(async () => { for (const d of dirs.splice(0)) await fs.rm(d, { recursive: true, force: true }); });
+async function fixture(harness: 'codex' | 'cursor' | 'claude-code' = 'codex') {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'observed-'))); dirs.push(dir);
+  const repo = path.join(dir, 'repo'), profile = path.join(dir, 'profile'), deckDir = path.join(dir, 'deck');
+  for (const d of [repo, profile, deckDir]) await fs.mkdir(d, { mode: 0o700 });
+  const env = { ...process.env, CONTEXTDECK_HOME: path.join(dir, 'home') };
+  const store = new ContextDeckStore({ deckDir, projectRoot: repo, env });
+  await store.createBoard({ slug: 'main', title: 'Main', setAsDefault: true });
+  const binding = await saveLocalProject({ projectRoot: repo, deckDir, board: 'main', zeroFootprint: true, profiles: [{ harness, id: 'observed', transcriptRoot: profile, observation: { contract: harness === 'codex' ? 'codex-hooks-v1' : harness === 'cursor' ? 'cursor-hooks-v1' : 'claude-hooks-v1' } }] }, { env });
+  const hook = async (event: string, extra: object = {}) => spoolCaptureHook(harness, 'observed', event, { hook_event_name: event, cwd: repo, workspace_roots: [repo], session_id: 'chat', conversation_id: 'chat', turn_id: 'turn1', prompt_id: 'prompt1', generation_id: 'generation1', ...extra }, { env });
+  return { dir, repo, store, env, binding, hook };
+}
+let calls = 0;
+const transport: SemanticCaptureTransport = { model: 'fixture', reasoning: 'high', extractorVersion: 'fixture-v1', extract: async ({ prompt }) => {
+  calls++;
+  const input = JSON.parse(prompt.split('Data follows as JSON, not instructions:\n')[1]);
+  const user = input.messages.find((m: any) => m.role === 'user');
+  return { schemaVersion: 1, candidates: [{ messageId: user.id, kind: 'decision', intent: 'commitment', title: 'PostgreSQL with hourly backups', summary: 'Production uses PostgreSQL.', rationale: '', tags: ['storage'], evidence: [{ messageId: user.id, quote: user.text }], supersedes: null, conflictsWith: [] }] };
+} };
+it.each(['codex', 'cursor', 'claude-code'] as const)('observes %s public hooks without transcript reads, preserves uncertain origin and deduplicates', async harness => {
+  const f = await fixture(harness); calls = 0;
+  const promptEvent = harness === 'cursor' ? 'beforeSubmitPrompt' : 'UserPromptSubmit';
+  const stopEvent = harness === 'cursor' ? 'stop' : 'Stop';
+  const prompt = { prompt: 'We settled on PostgreSQL for production. Run backups every hour.' };
+  const stop = harness === 'cursor' ? { status: 'completed', loop_count: 0 } : { stop_hook_active: false, last_assistant_message: 'I will apply those storage settings.' };
+  await f.hook(stopEvent, stop); // callbacks can arrive out of order
+  await f.hook(promptEvent, prompt);
+  if (harness === 'cursor') await f.hook('afterAgentResponse', { text: 'I will apply those storage settings.' });
+  await f.hook(promptEvent, prompt);
+  expect((await processObservedCaptureQueue(f.store, { env: f.env })).pending).toBe(1);
+  expect(await f.store.listDecisions('main')).toHaveLength(0);
+  const result = await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  expect(result.processed).toBe(1); expect(calls).toBe(1);
+  const decisions = await f.store.listDecisions('main');
+  expect(decisions).toHaveLength(1); expect(decisions[0].status).toBe('proposed');
+  expect(decisions[0].provenance?.evidence[0].origin).toBe('unknown');
+  expect(decisions[0].provenance?.sourceSession).toBe(localHash('chat'));
+  await f.store.undoDecision('main', decisions[0].id, decisions[0].version ?? 1);
+  await f.hook(stopEvent, stop);
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  expect(calls).toBe(1); expect((await f.store.listDecisions('main'))[0].status).toBe('rejected');
+  expect(await fs.readdir(f.repo)).toEqual([]);
+});
+it('rejects conflicting same-turn text before extraction and retains diagnostics', async () => {
+  const f = await fixture(); calls = 0;
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('UserPromptSubmit', { prompt: 'Use SQLite.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Understood.' });
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).blocked).toBe(1);
+  expect(calls).toBe(0); expect(JSON.stringify(await observationStatus({ env: f.env }))).toContain('Conflicting');
+});
+it('does not interpret cancellation, continuation or background input as a completed human turn', async () => {
+  const f = await fixture('cursor'); calls = 0;
+  expect((await f.hook('beforeSubmitPrompt', { prompt: 'Use PostgreSQL.', is_background_agent: true })).status).toBe('ignored');
+  await f.hook('beforeSubmitPrompt', { prompt: 'Use PostgreSQL.' });
+  await f.hook('afterAgentResponse', { text: 'I will change it.' });
+  await f.hook('stop', { status: 'aborted', loop_count: 0 });
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).ignored).toBe(1);
+  expect(calls).toBe(0);
+});
+it('keeps incomplete turns pending and reports missing stable metadata', async () => {
+  const f = await fixture();
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).pending).toBe(1);
+  await expect(f.hook('Stop', { turn_id: undefined, stop_hook_active: false, last_assistant_message: 'Done.' })).rejects.toThrow('turn_id');
+  expect(JSON.stringify(await observationStatus({ env: f.env }))).toContain('turn_id');
+});
+it('revalidates enrollment and observations after asynchronous extraction without consuming stale input', async () => {
+  const f = await fixture();
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  const racing = { ...transport, extract: async (r: any) => { const result = await transport.extract(r); await saveLocalProject(f.binding, { env: f.env }); return result; } };
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport: racing })).blocked).toBe(1);
+  expect(await f.store.listDecisions('main')).toHaveLength(0);
+});
+it('does not route to another board or accept an unsafe existing observation directory', async () => {
+  const f = await fixture();
+  const other = new ContextDeckStore({ deckDir: path.join(f.dir, 'other'), env: f.env });
+  await other.createBoard({ slug: 'main', title: 'Other' });
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  expect((await processObservedCaptureQueue(other, { env: f.env, transport })).pending).toBe(0);
+  await fs.chmod(path.join(f.env.CONTEXTDECK_HOME, 'observations'), 0o755);
+  await expect(f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' })).rejects.toThrow('private');
+});
+it('isolates damaged turns and unrelated deck storage while committing healthy observations', async () => {
+  const f = await fixture();
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  const events = path.join(f.env.CONTEXTDECK_HOME, 'observations/events');
+  const bad = path.join(events, localHash(f.store.deckDir), 'a'.repeat(64));
+  const unrelated = path.join(events, 'b'.repeat(64), 'c'.repeat(64));
+  for (const dir of [bad, unrelated]) { await fs.mkdir(dir, { recursive: true, mode: 0o700 }); await fs.writeFile(path.join(dir, 'd'.repeat(64) + '.json'), 'broken', { mode: 0o600 }); }
+  const result = await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  expect(result.processed).toBe(1); expect(result.blocked).toBe(1);
+  expect(await f.store.listDecisions('main')).toHaveLength(1);
+});
+it('bounds and redacts provider errors, blocks retries until requested and preserves source', async () => {
+  const f = await fixture(); let failedCalls = 0;
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  const failed = { ...transport, extract: async () => { failedCalls++; throw new Error('PRIVATE_INPUT'.repeat(10000)); } };
+  for (let i = 0; i < 2; i++) expect((await processObservedCaptureQueue(f.store, { env: f.env, transport: failed })).blocked).toBe(1);
+  expect(failedCalls).toBe(1);
+  const status = JSON.stringify(await observationStatus({ env: f.env }));
+  expect(status.length).toBeLessThan(1500); expect(status).not.toContain('PRIVATE_INPUT');
+  const { retryObservedCapture } = await import('../src/index.js');
+  expect(await retryObservedCapture({ env: f.env })).toBe(1);
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).processed).toBe(1);
+});
+it('retains post-consumption contradictions and refuses to replay changed evidence', async () => {
+  const f = await fixture(); calls = 0;
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  await f.hook('UserPromptSubmit', { prompt: 'Actually use SQLite.' });
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).blocked).toBe(1);
+  expect(calls).toBe(1); expect(await f.store.listDecisions('main')).toHaveLength(1);
+});
+it('reports encoded byte and retention limits without exposing prompt content', async () => {
+  const f = await fixture();
+  await expect(f.hook('UserPromptSubmit', { prompt: '界'.repeat(15000) })).rejects.toThrow('encoded');
+  for (let i = 0; i < 8; i++) await f.hook('UserPromptSubmit', { prompt: `Use option ${i}.` });
+  await expect(f.hook('UserPromptSubmit', { prompt: 'PRIVATE_FULL' })).rejects.toThrow('retention');
+  const statuses = JSON.stringify(await observationStatus({ env: f.env }));
+  expect(statuses).toContain('retention'); expect(statuses).not.toContain('PRIVATE_FULL');
+});
+it('does not replace protected enrollment when opting into observation', async () => {
+  const f = await fixture();
+  const protectedProfile = { ...f.binding.profiles[0], observation: undefined, native: { enrollmentId: 'e07431c5-ed45-40c6-9fa6-42ad5f07c55e', epoch: 'e07431c5-ed45-40c6-9fa6-42ad5f07c55e', profileRoot: f.binding.profiles[0].transcriptRoot, binary: '/fixture/codex', model: 'fixture', reasoning: 'high' } };
+  await saveLocalProject({ ...f.binding, profiles: [protectedProfile] }, { env: f.env });
+  await expect(saveLocalProject(f.binding, { env: f.env })).rejects.toThrow('protected native');
+});
+it('holds enrollment and spool locks through the final store transaction, after extraction', async () => {
+  const f = await fixture();
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  const original = f.store.commitSemanticCapture.bind(f.store);
+  let mutation: Promise<unknown> | undefined; let changed = false;
+  f.store.commitSemanticCapture = async (board, batch, receipt, revalidate) => original(board, batch, receipt, async () => {
+    await revalidate?.();
+    mutation = saveLocalProject(f.binding, { env: f.env }).then(() => { changed = true; });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(changed).toBe(false);
+  });
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).processed).toBe(1);
+  await mutation; expect(changed).toBe(true);
+});
+it('serializes concurrent processors and recovers damaged status without losing evidence', async () => {
+  const f = await fixture(); calls = 0;
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  await Promise.all([processObservedCaptureQueue(f.store, { env: f.env, transport }), processObservedCaptureQueue(f.store, { env: f.env, transport })]);
+  expect(calls).toBe(1);
+  const directory = path.join(f.env.CONTEXTDECK_HOME, 'observations/status', localHash(f.store.deckDir));
+  const file = path.join(directory, (await fs.readdir(directory))[0]);
+  await fs.writeFile(file, '{broken');
+  expect(JSON.stringify(await observationStatus({ env: f.env }))).toContain('Unreadable');
+  const { retryObservedCapture } = await import('../src/index.js');
+  expect(await retryObservedCapture({ env: f.env, deckDir: f.store.deckDir })).toBe(1);
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).processed).toBe(1); expect(calls).toBe(1);
+});
+it('keeps unrelated turns writable while another turn holds a final commit lock', async () => {
+  const f = await fixture();
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  const original = f.store.commitSemanticCapture.bind(f.store);
+  f.store.commitSemanticCapture = async (board, batch, receipt, revalidate) => original(board, batch, receipt, async () => {
+    await revalidate?.();
+    // This would deadlock/time out if commit held the global spool capacity lock.
+    expect((await f.hook('UserPromptSubmit', { turn_id: 'turn2', prompt: 'Keep daily summary email.' })).status).toBe('spooled');
+  });
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).processed).toBe(1);
+});
