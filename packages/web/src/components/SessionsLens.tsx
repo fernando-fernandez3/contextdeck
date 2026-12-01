@@ -16,6 +16,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   ClipboardCopy,
@@ -27,6 +28,7 @@ import {
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Terminal,
   Trash2,
   X,
   Zap,
@@ -228,16 +230,32 @@ export function SessionsLens({
   const [captureAcceptance, setCaptureAcceptance] = useState(snapshot.config.automaticallyAcceptCapturedDecisions ?? true);
   const [savingCaptureSetting, setSavingCaptureSetting] = useState(false);
   useEffect(() => { setCaptureAcceptance(snapshot.config.automaticallyAcceptCapturedDecisions ?? true); }, [snapshot.config.automaticallyAcceptCapturedDecisions]);
-  const [syncFeedback, setSyncFeedback] = useState<{ kind: 'ok' | 'error'; message: string } | null>(
-    null,
-  );
+  type SyncFeedback =
+    | { kind: 'ok'; message: string }
+    | { kind: 'error'; message: string }
+    | {
+        kind: 'partial';
+        mirrorMessage: string;
+        cliTitle: string;
+        cliReason: string;
+        setupCommand?: string;
+        setupHint?: string;
+      };
+  const [syncFeedback, setSyncFeedback] = useState<SyncFeedback | null>(null);
   const [copiedDelta, setCopiedDelta] = useState(false);
+  const [copiedSetupCmd, setCopiedSetupCmd] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
     setSelectedId(snapshot.sessions[0]?.id ?? null);
     setConfirmDelete(false);
+    setSyncFeedback(null);
   }, [snapshot.config.slug]);
+
+  useEffect(() => {
+    setSyncFeedback(null);
+    setCopiedSetupCmd(false);
+  }, [selectedId]);
 
   const filteredSessions = useMemo(() => {
     if (filter === 'open') {
@@ -413,12 +431,55 @@ export function SessionsLens({
     if (!selectedSession) return;
     setCliSyncing(true);
     setSyncFeedback(null);
+    setCopiedSetupCmd(false);
     try {
       const { job } = await api.cliSyncSession(snapshot.config.slug, selectedSession.id);
-      setSyncFeedback({
-        kind: job.status === 'error' ? 'error' : 'ok',
-        message: job.error || job.summary || `Sync finished (${job.status}).`,
-      });
+      const rawMsg = job.error || job.summary || `Sync finished (${job.status}).`;
+      const mirrorMatch = rawMsg.match(
+        /^Refreshed LIVE_CONTEXT\.md mirror only \(([^)]+)\):\s*(.+)$/i,
+      );
+      if (job.status === 'error') {
+        setSyncFeedback({ kind: 'error', message: rawMsg });
+      } else if (mirrorMatch) {
+        const cursorNote = mirrorMatch[1];
+        const reason = mirrorMatch[2].trim();
+        const lower = reason.toLowerCase();
+        const slug = snapshot.config.slug;
+        const harness = selectedSession.harness;
+        let setupCommand: string | undefined;
+        let setupHint: string | undefined;
+
+        if (
+          lower.includes('runners.yaml') ||
+          lower.includes('runner trust') ||
+          lower.includes('disabled')
+        ) {
+          if (harness === 'claude-code' || harness === 'codex') {
+            const defaultModel = harness === 'codex' ? 'gpt-6.2-astra' : 'claude-sonnet-4-5';
+            setupCommand = `cdeck runner configure ${harness} session_sync --model ${defaultModel} --enable && cdeck runner trust && cdeck board bind ${slug} "$(pwd)"`;
+            setupHint =
+              'Paste in your terminal once to opt in this machine (browser tabs cannot self-approve host CLI execution).';
+          } else {
+            setupCommand = `cdeck runner status && cdeck board bind ${slug} "$(pwd)"`;
+            setupHint =
+              'Run in your terminal to check runner trust and bind this board. Direct read-only CLI resume supports Codex and Claude Code; other harnesses read LIVE_CONTEXT.md.';
+          }
+        } else if (lower.includes('not bound') || lower.includes('board bind')) {
+          setupCommand = `cdeck board bind ${slug} "$(pwd)"`;
+          setupHint = 'Run once inside this project folder in your terminal to bind the board.';
+        }
+
+        setSyncFeedback({
+          kind: 'partial',
+          mirrorMessage: 'LIVE_CONTEXT.md mirror refreshed',
+          cliTitle: `CLI session not synced (${cursorNote})`,
+          cliReason: reason,
+          setupCommand,
+          setupHint,
+        });
+      } else {
+        setSyncFeedback({ kind: 'ok', message: rawMsg });
+      }
       onRefresh();
     } catch (err) {
       setSyncFeedback({
@@ -427,6 +488,16 @@ export function SessionsLens({
       });
     } finally {
       setCliSyncing(false);
+    }
+  };
+
+  const handleCopySetupCommand = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedSetupCmd(true);
+      setTimeout(() => setCopiedSetupCmd(false), 2000);
+    } catch {
+      // Clipboard denied; user can still select the command text directly
     }
   };
 
@@ -759,10 +830,71 @@ export function SessionsLens({
                         )}
                       </button>
                     )}
-                    {syncFeedback && (
+                    {syncFeedback && syncFeedback.kind === 'partial' && (
+                      <div role="status" className="space-y-1.5">
+                        {/* Bubble 1 (Green): Mirror succeeded */}
+                        <div
+                          className="text-[11px] leading-snug rounded-md px-2.5 py-1.5 border flex items-center gap-1.5"
+                          style={{
+                            color: 'var(--ok)',
+                            borderColor: 'var(--ok-border)',
+                            background: 'var(--ok-soft)',
+                          }}
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span className="font-medium">{syncFeedback.mirrorMessage}</span>
+                        </div>
+
+                        {/* Bubble 2 (Amber): Local CLI runner skipped + quick setup command */}
+                        <div
+                          className="text-[11px] leading-snug rounded-md px-2.5 py-2 border space-y-1.5"
+                          style={{
+                            color: 'var(--warn)',
+                            borderColor: 'var(--warn-border)',
+                            background: 'var(--warn-soft)',
+                          }}
+                        >
+                          <div className="flex items-start gap-1.5 font-medium">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span>{syncFeedback.cliTitle}</span>
+                          </div>
+                          <p className="text-[11px] opacity-90">{syncFeedback.cliReason}</p>
+                          {syncFeedback.setupCommand && (
+                            <div className="pt-1 space-y-1.5">
+                              <pre className="rounded bg-[var(--surface)]/80 border border-[var(--border)] px-2 py-1.5 text-[10px] font-mono text-[var(--ink)] overflow-x-auto whitespace-pre-wrap break-words select-all">
+                                {syncFeedback.setupCommand}
+                              </pre>
+                              <div className="flex items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopySetupCommand(syncFeedback.setupCommand!)}
+                                  className="cd-btn-secondary inline-flex items-center gap-1.5 px-2 py-1 rounded text-[10px] font-medium"
+                                >
+                                  {copiedSetupCmd ? (
+                                    <>
+                                      <Check className="w-3 h-3 text-[var(--ok)]" /> Copied command
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Terminal className="w-3 h-3" /> Copy terminal setup
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                              {syncFeedback.setupHint && (
+                                <p className="text-[10px] text-[var(--ink-2)] leading-relaxed">
+                                  {syncFeedback.setupHint}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    {syncFeedback && syncFeedback.kind !== 'partial' && (
                       <div
                         role={syncFeedback.kind === 'error' ? 'alert' : 'status'}
-                        className="text-[11px] leading-snug rounded-md px-2 py-1 border"
+                        className="text-[11px] leading-snug rounded-md px-2.5 py-1.5 border"
                         style={
                           syncFeedback.kind === 'error'
                             ? {
