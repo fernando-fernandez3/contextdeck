@@ -4,7 +4,12 @@ const os = require('node:os');
 const path = require('node:path');
 
 if (!process.env.CONTEXTDECK_TEST_ROOT) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cdeck-test-isolation-'));
+  const { scratchBase, browserCache } = require('./test-isolation-paths.cjs');
+  const home = os.homedir();
+  process.env.PLAYWRIGHT_BROWSERS_PATH = browserCache(process.env, process.platform, home);
+  const base = scratchBase(fs.realpathSync(os.tmpdir()), home);
+  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(base), 'cdeck-test-isolation-'));
   const bin = path.join(root, 'bin');
   fs.mkdirSync(bin, { mode: 0o700 });
   fs.symlinkSync(process.execPath, path.join(bin, 'node'));
