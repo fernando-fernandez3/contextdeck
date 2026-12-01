@@ -82,7 +82,7 @@ function SectionDepthStepper({
     <Tooltip
       title={`${label} Depth (${DEPTH_META[depth].label})`}
       content={DEPTH_META[depth].desc}
-      impact="Use − / + to zoom just this section, or ⌘. / ⌘, for the whole board."
+      impact="Use − / + to zoom just this section, or [ / ] for the whole board."
     >
       <div
         data-cd-ignore="true"
@@ -500,8 +500,8 @@ export function BoardLens({
 
         {/* Global Semantic Depth Switcher */}
         <Tooltip
-          title="Semantic Depth Zoom (⌘. / ⌘,)"
-          content="Glance = surface summary. Detail = full explanations & decisions. Deep = raw Markdown, Mermaid source & Kanban."
+          title="Semantic Depth Zoom ([ / ])"
+          content="Press ] to zoom in, [ to zoom out (or ⌘⇧. / ⌘⇧,). Glance = surface summary. Detail = full explanations & decisions. Deep = raw Markdown, Mermaid source & Kanban."
           placement="bottom"
         >
           <div
@@ -527,7 +527,7 @@ export function BoardLens({
               </button>
             ))}
             <kbd className="hidden sm:inline-block font-mono text-[10px] px-1.5 py-0.5 mr-1 rounded bg-[var(--surface-2)] text-[var(--muted)]">
-              ⌘.
+              [ ]
             </kbd>
           </div>
         </Tooltip>

@@ -252,7 +252,7 @@ export function App() {
   }, [moreMenuOpen]);
 
   // Global keyboard shortcuts:
-  // Cmd/Ctrl+K palette | Cmd+. / ] zoom depth IN | Cmd+, / [ zoom depth OUT
+  // Cmd/Ctrl+K palette | ] / [ (or Cmd+Shift+. / Cmd+Shift+,) zoom depth IN / OUT
   // 1 Board | 2 Sessions | 3 Reference Material Sheet | 4 Catch up | A Annotate Region
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -270,13 +270,13 @@ export function App() {
         return;
       }
 
-      if ((e.metaKey || e.ctrlKey) && e.key === '.') {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.code === 'Period') {
         e.preventDefault();
         setGlobalDepth((d) => Math.min(3, d + 1) as DepthLevel);
         return;
       }
 
-      if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.code === 'Comma') {
         e.preventDefault();
         setGlobalDepth((d) => Math.max(1, d - 1) as DepthLevel);
         return;
