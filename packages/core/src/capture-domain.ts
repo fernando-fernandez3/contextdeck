@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import crypto from 'node:crypto';
+import { ENTITY_ID_REGEX } from './ids.js';
 const localHash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
 
 export const EvidenceSchema = z.object({
@@ -11,6 +12,7 @@ export const EvidenceSchema = z.object({
 }).strict();
 export const CaptureProvenanceSchema = z.object({
   harness: z.string().max(40), profile: z.string().max(80), sourceSession: z.string().max(160),
+  sessionId: z.string().regex(ENTITY_ID_REGEX).optional(),
   branch: z.string().max(160), parserVersion: z.string().max(80), extractorVersion: z.string().max(80),
   messageKey: z.string().regex(/^[a-f0-9]{64}$/), evidence: z.array(EvidenceSchema).min(1).max(4),
   settingsRevision: z.number().int().min(1),
@@ -127,6 +129,8 @@ export type OpenQuestion = z.infer<typeof OpenQuestionSchema>;
 export interface CaptureBatch {
   stream: string; sourceIdentity: string; parserVersion: string; harness: string; profile: string;
   session: string; messages: CaptureMessage[];
+  /** Adapter-owned canonical session link; never supplied by extraction output. */
+  sessionExternalRef?: string;
   /** Native adapter supplies only terminal, fully witnessed ranges. No later reclassification. */
   finalizedNative?: boolean;
   nativeState?: import('./native-parser.js').NativeState;

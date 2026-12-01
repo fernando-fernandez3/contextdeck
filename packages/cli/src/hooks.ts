@@ -12,6 +12,7 @@ import {
   resolveWorkspace,
   findLocalProject,
   localHash,
+  enrolledSessionExternalRef,
   readLocalProject,
   buildSessionDriftDigest,
   checkEventRevisionCoverage,
@@ -572,7 +573,7 @@ export async function runHookCli(
 
     if (options.profile && (externalSessionId.length > 160 || /[\r\n]/.test(externalSessionId))) throw new Error('Unsupported native session identifier.');
     const externalRef = enrollment
-      ? `${rawHarness}:enrolled:${localHash(JSON.stringify([enrollment.projectRoot, enrollment.deckDir, enrollment.board, enrollment.revision, options.profile, externalSessionId]))}`
+      ? enrolledSessionExternalRef(enrollment, rawHarness, options.profile!, externalSessionId)
       : `${rawHarness}:${externalSessionId}`;
     const now = new Date();
     const defaultTitle = formatDefaultHookSessionTitle(rawHarness, now);

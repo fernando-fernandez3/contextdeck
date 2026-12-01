@@ -6167,7 +6167,8 @@ export class ContextDeckStore {
       await revalidate();
       const cursorPath = await this.safeBoardFilePath(tx.slug, 'captures', `cursor_${streamKey}.json`);
       const raw = await readFileStrict(cursorPath);
-      const previous = raw ? JSON.parse(raw) as { sourceIdentity: string; hashes: string[]; decisionIds: string[]; handledIds?: string[]; finalizedNative?: boolean; semantic?: boolean; nativeState?: CaptureBatch['nativeState'] } : null;
+      const previous = raw ? JSON.parse(raw) as { sourceIdentity: string; sessionExternalRef?: string; hashes: string[]; decisionIds: string[]; handledIds?: string[]; finalizedNative?: boolean; semantic?: boolean; nativeState?: CaptureBatch['nativeState'] } : null;
+      if (previous?.sessionExternalRef && previous.sessionExternalRef !== batch.sessionExternalRef) throw new ConflictError('Capture session identity changed.');
       if (previous && Boolean(previous.finalizedNative) !== Boolean(batch.finalizedNative)) throw new ConflictError('Capture receipt mode cannot change.');
       if (previous && Boolean(previous.semantic) !== Boolean(semantic)) throw new ConflictError('Capture extraction mode cannot change for an existing stream.');
       if (previous && (previous.sourceIdentity !== batch.sourceIdentity || previous.hashes.length > hashes.length || previous.hashes.some((hash, index) => hashes[index] !== hash))) {
@@ -6180,18 +6181,32 @@ export class ContextDeckStore {
       if (consumed === hashes.length && previous && !pendingCandidates.length && JSON.stringify(previous.nativeState) === JSON.stringify(batch.nativeState)) return { decisions: [], questions: [], replay: true };
       const existing = await this.listDecisions(tx.slug);
       if (semantic && JSON.stringify(semanticCaptureInput(batch, existing, semantic.input.startIndex).decisions) !== JSON.stringify(semantic.input.decisions)) throw new ConflictError('Semantic accepted context changed. Re-extract against current decisions.');
+      // Resolve under the same transaction as capture publication. Capturing a
+      // message does not acknowledge delivered context or replace session metadata.
+      let captureSessionId: string | undefined;
+      if (batch.sessionExternalRef) {
+        if (batch.sessionExternalRef !== `${batch.harness}:enrolled:${batch.sessionExternalRef.split(':').at(-1)}` || !/^[a-f0-9]{64}$/.test(batch.sessionExternalRef.split(':').at(-1)!)) throw new ValidationError('Invalid enrolled capture session identity.');
+        const session = await this.findSessionByExternalRef(batch.sessionExternalRef, batch.harness);
+        if (session && session.board !== tx.slug) throw new ConflictError('Captured session belongs to another board. Restore its binding before retrying.');
+        captureSessionId = session?.id ?? (await this.registerSessionUnlocked(tx, {
+          title: `${batch.harness} captured session`, harness: batch.harness,
+          externalRef: batch.sessionExternalRef, lastSyncedRevision: 0,
+        })).id;
+      }
+      const captureActor = captureSessionId ? { ...tx.actor, sessionId: captureSessionId } : tx.actor;
       const decisions: Decision[] = []; const questions: OpenQuestion[] = [];
       for (const candidate of pendingCandidates) {
         const messageKey = crypto.createHash('sha256').update(`${batch.stream}:${candidate.candidateKey ?? candidate.messageId}`).digest('hex');
         const provenance: CaptureProvenance = {
           harness: batch.harness, profile: batch.profile, sourceSession: crypto.createHash('sha256').update(batch.session).digest('hex'),
+          ...(captureSessionId ? { sessionId: captureSessionId } : {}),
           branch: batch.messages.find(m => m.id === candidate.messageId)!.branch, parserVersion: batch.parserVersion, extractorVersion: semantic?.extractorVersion ?? 'commitment-grammar-v2', messageKey,
           evidence: candidate.evidence, settingsRevision: tx.initialConfig.revision,
         };
         if (candidate.kind === 'question') {
           const question = OpenQuestionSchema.parse({ id: `question_${messageKey.slice(0, 32)}`, title: candidate.title, version: 1, provenance });
           tx.stageFile(await this.safeBoardFilePath(tx.slug, 'questions', `${question.id}.json`), JSON.stringify(question) + '\n', { noClobber: true });
-          tx.addEvent({ kind: 'question.captured', entityId: question.id, summary: question.title });
+          tx.addEvent({ kind: 'question.captured', entityId: question.id, summary: question.title, actor: captureActor });
           questions.push(question); continue;
         }
         const normalizedTitle = (title: string) => title.toLowerCase().replace(/^(use|adopt|choose) /, '').replace(/[.!]$/, '');
@@ -6207,12 +6222,12 @@ export class ContextDeckStore {
           ...(candidate.summary !== undefined ? { summary: candidate.summary, rationale: candidate.rationale } : {}),
           status: candidate.authority && tx.initialConfig.automaticallyAcceptCapturedDecisions && !conflicts.length && (!candidate.replacesTitle || target) ? 'accepted' : 'proposed',
           ...(target?.status === 'accepted' ? { supersedes: target.id, expectedSupersedesVersion: target.version ?? 1 } : {}),
-        }, undefined, existing, { provenance, ...(conflicts.length ? { conflictsWith: conflicts } : {}) });
+        }, captureActor, existing, { provenance, ...(conflicts.length ? { conflictsWith: conflicts } : {}) });
         decisions.push(decision);
       }
-      const receipt = { sourceIdentity: batch.sourceIdentity, hashes, ...(batch.finalizedNative ? { finalizedNative: true, nativeState: batch.nativeState } : {}), ...(semantic ? { semantic: true, inputHash: semantic.inputHash, extractorVersion: semantic.extractorVersion, selection: semantic.selection } : {}), handledIds: finalized ? batch.messages.map(m => m.id) : [...handledIds, ...pendingCandidates.map(c => c.messageId)], decisionIds: [...(previous?.decisionIds ?? []), ...decisions.map(d => d.id)] };
+      const receipt = { sourceIdentity: batch.sourceIdentity, ...(batch.sessionExternalRef ? { sessionExternalRef: batch.sessionExternalRef } : {}), hashes, ...(batch.finalizedNative ? { finalizedNative: true, nativeState: batch.nativeState } : {}), ...(semantic ? { semantic: true, inputHash: semantic.inputHash, extractorVersion: semantic.extractorVersion, selection: semantic.selection } : {}), handledIds: finalized ? batch.messages.map(m => m.id) : [...handledIds, ...pendingCandidates.map(c => c.messageId)], decisionIds: [...(previous?.decisionIds ?? []), ...decisions.map(d => d.id)] };
       tx.stageFile(cursorPath, JSON.stringify(receipt) + '\n');
-      tx.addEvent({ kind: 'capture.received', summary: `Captured ${decisions.length} decisions and ${questions.length} questions`, details: { streamKey, from: consumed, to: hashes.length, parserVersion: batch.parserVersion, decisionIds: decisions.map(d => d.id), questionIds: questions.map(q => q.id) } });
+      tx.addEvent({ kind: 'capture.received', actor: captureActor, summary: `Captured ${decisions.length} decisions and ${questions.length} questions`, details: { streamKey, from: consumed, to: hashes.length, parserVersion: batch.parserVersion, decisionIds: decisions.map(d => d.id), questionIds: questions.map(q => q.id) } });
       return { decisions, questions, replay: false };
     });
   }

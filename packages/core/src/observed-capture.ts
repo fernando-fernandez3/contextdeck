@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { z } from 'zod';
-import { assertCanonicalOwnedDirectory, localHash, readLocalProject, withLocalProjectLock, type LocalProject } from './local-projects.js';
+import { assertCanonicalOwnedDirectory, enrolledSessionExternalRef, localHash, readLocalProject, withLocalProjectLock, type LocalProject } from './local-projects.js';
 import { resolveContextDeckHome, type ResolveWorkspaceOptions } from './workspace.js';
 import { SecurityError, ValidationError, ConflictError } from './errors.js';
 import { extractAndCommitSemanticCapture, type SemanticCaptureTransport } from './semantic-capture.js';
@@ -183,6 +183,7 @@ function batchFor(entries: StoredObservation[]): { state: 'pending' | 'ignored' 
   // A future native chronology adapter must supply an evidenced antecedent explicitly.
   const stream = `observed-v1:${turnKey(value)}`;
   return { state: 'complete', batch: { stream, sourceIdentity: sourceKey(value), harness: value.harness, profile: value.profile, session: value.session, parserVersion: value.contract,
+    sessionExternalRef: enrolledSessionExternalRef({ ...value, revision: value.bindingRevision }, value.harness, value.profile, value.session),
     messages: [
       { id: localHash(`${value.turn}:user`), role: 'user', origin: 'unknown', text: prompt.text!, branch: value.session, ...metadata },
       { id: localHash(`${value.turn}:assistant`), role: 'assistant', origin: 'assistant', text: response?.text ?? stop.text!, branch: value.session, ...metadata },

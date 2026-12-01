@@ -144,7 +144,7 @@ export function DecisionDrawer({
           )}
 
           {(decision.conflictsWith?.length ?? 0) > 0 && <div className="cd-well rounded-xl p-3.5 text-xs space-y-2"><p>Conflicts with accepted decisions</p>{decision.conflictsWith!.map(id => <button key={id} className="block underline break-all" onClick={() => onSelectDecision(id)}>{id}</button>)}</div>}
-          {decision.provenance && <div className="cd-well rounded-xl p-3.5 text-xs break-all"><p>Captured from {decision.provenance.harness}</p><p>Source session: {decision.provenance.sourceSession}</p>{decision.provenance.evidence.map(ref => <p key={ref.messageId}>Evidence: {ref.role} / {ref.origin} / {ref.messageId}</p>)}</div>}
+          {decision.provenance && <div className="cd-well rounded-xl p-3.5 text-xs break-all"><p>Captured from {decision.provenance.harness}</p><p>Source session: {decision.provenance.sourceSession}</p>{decision.provenance.sessionId && <p>Board session: {snapshot.sessions.find(s => s.id === decision.provenance!.sessionId)?.title ?? decision.provenance.sessionId}</p>}{decision.provenance.evidence.map(ref => <p key={ref.messageId}>Evidence: {ref.role} / {ref.origin} / {ref.messageId}</p>)}</div>}
 
           {decision.rationale && (
             <div className="space-y-1.5">

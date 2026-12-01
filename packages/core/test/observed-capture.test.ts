@@ -177,3 +177,66 @@ it('keeps unrelated turns writable while another turn holds a final commit lock'
   });
   expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).processed).toBe(1);
 });
+
+
+it('links capture to the delivered session while preserving its title, ancestry and delivery cursor', async () => {
+  const f = await fixture();
+  const externalRef = `codex:enrolled:${localHash(JSON.stringify([f.binding.projectRoot, f.binding.deckDir, f.binding.board, f.binding.revision, 'observed', 'chat']))}`;
+  const parent = await f.store.registerSession('main', { title: 'Architecture parent', harness: 'codex' });
+  const session = await f.store.registerSession('main', { id: 'existing_custom_session', title: 'My existing session', harness: 'codex', externalRef, parentSessionId: parent.id });
+  const before = await f.store.readSessionCursor(session.id);
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).processed).toBe(1);
+  const [decision] = await f.store.listDecisions('main');
+  expect(decision.sessionId).toBe(session.id);
+  expect(decision.provenance).toMatchObject({ sessionId: session.id, sourceSession: localHash('chat') });
+  expect(await f.store.getSession(session.id)).toMatchObject({ title: 'My existing session', parentSessionId: parent.id });
+  expect(await f.store.readSessionCursor(session.id)).toEqual(before);
+  expect(await f.store.listSessions('main')).toHaveLength(2);
+});
+it('registers an undelivered capture session transactionally, reuses it on later turns and never acknowledges context', async () => {
+  const f = await fixture();
+  for (const turn_id of ['first', 'second']) {
+    await f.hook('UserPromptSubmit', { turn_id, prompt: `Keep ${turn_id} report.` });
+    await f.hook('Stop', { turn_id, stop_hook_active: false, last_assistant_message: 'Done.' });
+    await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  }
+  const sessions = await f.store.listSessions('main');
+  expect(sessions).toHaveLength(1); expect(sessions[0].lastSyncedRevision).toBe(0);
+  expect((await f.store.listDecisions('main')).map(d => d.sessionId)).toEqual([sessions[0].id, sessions[0].id]);
+  const revision = (await f.store.readBoardConfig('main')).revision;
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  expect((await f.store.readBoardConfig('main')).revision).toBe(revision);
+});
+it('rejects a session moved to another board during extraction without consuming the capture', async () => {
+  const f = await fixture();
+  const externalRef = `codex:enrolled:${localHash(JSON.stringify([f.binding.projectRoot, f.binding.deckDir, f.binding.board, f.binding.revision, 'observed', 'chat']))}`;
+  const session = await f.store.registerSession('main', { title: 'Moved', harness: 'codex', externalRef });
+  await f.store.createBoard({ slug: 'other', title: 'Other' });
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  const racing = { ...transport, extract: async (r: any) => { const out = await transport.extract(r); await f.store.rebindSession(session.id, 'other'); return out; } };
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport: racing })).blocked).toBe(1);
+  expect(await f.store.listDecisions('main')).toEqual([]);
+});
+it('keeps identical native session IDs in distinct enrolled projects separate and attributes questions', async () => {
+  const f = await fixture();
+  const repo2 = path.join(f.dir, 'repo2'); await fs.mkdir(repo2);
+  await saveLocalProject({ ...f.binding, projectRoot: repo2 }, { env: f.env });
+  for (const cwd of [f.repo, repo2]) {
+    await f.hook('UserPromptSubmit', { cwd, prompt: 'Which backup interval meets the recovery goal?' });
+    await f.hook('Stop', { cwd, stop_hook_active: false, last_assistant_message: 'We should measure recovery first.' });
+  }
+  const questions: SemanticCaptureTransport = { ...transport, extract: async ({ prompt }) => {
+    const input = JSON.parse(prompt.split('Data follows as JSON, not instructions:\n')[1]);
+    const user = input.messages[0];
+    return { schemaVersion: 1, candidates: [{ messageId: user.id, kind: 'question', intent: 'question', title: user.text, summary: '', rationale: '', tags: [], evidence: [{ messageId: user.id, quote: user.text }], supersedes: null, conflictsWith: [] }] };
+  } };
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport: questions })).processed).toBe(2);
+  const sessions = await f.store.listSessions('main'); expect(sessions).toHaveLength(2);
+  const captured = await f.store.listOpenQuestions('main'); expect(captured).toHaveLength(2);
+  expect(new Set(captured.map(q => q.provenance.sessionId))).toEqual(new Set(sessions.map(s => s.id)));
+  expect(captured.every(q => q.provenance.evidence[0].origin === 'unknown')).toBe(true);
+  expect(sessions.every(s => s.lastSyncedRevision === 0)).toBe(true);
+});

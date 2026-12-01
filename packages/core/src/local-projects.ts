@@ -27,6 +27,12 @@ export const LocalProjectSchema = z.object({
 export type LocalProject = z.infer<typeof LocalProjectSchema>;
 export const localHash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
 
+/** Shared capture/delivery identity. Keep the existing enrolled-hook format so
+ * updates reuse live sessions. Enrollment revision separates deliberate rebindings. */
+export function enrolledSessionExternalRef(binding: Pick<LocalProject, 'projectRoot' | 'deckDir' | 'board' | 'revision'>, harness: string, profile: string, session: string): string {
+  return `${harness}:enrolled:${localHash(JSON.stringify([binding.projectRoot, binding.deckDir, binding.board, binding.revision, profile, session]))}`;
+}
+
 function mappingPath(projectRoot: string, options: ResolveWorkspaceOptions): string {
   return path.join(resolveContextDeckHome(options), 'projects', `${localHash(projectRoot)}.json`);
 }
