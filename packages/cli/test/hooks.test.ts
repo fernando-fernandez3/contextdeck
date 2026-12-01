@@ -1791,3 +1791,22 @@ describe('enrolled user-local context delivery', () => {
   });
 
 });
+
+it('queues metadata for an already-current enrolled thread without trusting hook parent claims or running a reader', async () => {
+  const root = await makeTempDir('cdeck-lineage-hook-'), repo = path.join(root, 'project'), deck = path.join(root, 'deck');
+  await fs.mkdir(repo); await fs.mkdir(deck);
+  const env = { CONTEXTDECK_HOME: path.join(root, 'home') };
+  const store = new ContextDeckStore({ deckDir: deck, projectRoot: repo }); await store.createBoard({ title: 'Lineage', slug: 'main' });
+  const binding = { projectRoot: repo, deckDir: deck, board: 'main', zeroFootprint: true, profiles: [{ harness: 'codex' as const, id: 'one', transcriptRoot: root, observation: { contract: 'codex-hooks-v1' as const, history: { contract: 'codex-app-server-v2' as const, binary: '/nonexistent/codex', codexHome: root } } }] };
+  await saveLocalProject(binding, { env });
+  const invoke = (session = 'native-child') => runCliWithStdin(['scoped-hook', 'codex', 'one', 'UserPromptSubmit'], { cwd: repo, env, stdin: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: repo, session_id: session, parent_thread_id: 'untrusted-parent', prompt: 'private prompt excluded' }) });
+  const first = await invoke(); expect(first.code).toBe(0); expect(first.stdout).toContain('Your ContextDeck session id');
+  const lineage = path.join(env.CONTEXTDECK_HOME, 'session-lineage'), dirs = await fs.readdir(lineage);
+  const dir = path.join(lineage, dirs[0]); const files = await fs.readdir(dir); expect(files).toHaveLength(1);
+  const request = await fs.readFile(path.join(dir, files[0]), 'utf8'); expect(request).not.toContain('untrusted-parent'); expect(request).not.toContain('private prompt');
+  await fs.unlink(path.join(dir, files[0]));
+  const current = await invoke(); expect(current.stdout).toBe(''); expect(await fs.readdir(dir)).toHaveLength(1);
+  await fs.mkdir(dir + '.lock');
+  try { const contended = await invoke('second-child'); expect(contended.stdout).toContain('Your ContextDeck session id'); expect(contended.elapsedMs).toBeLessThan(2000); } finally { await fs.rm(dir + '.lock', { recursive: true }); }
+  expect((await store.listSessions('main'))[0].parentSessionId).toBeNull(); expect(await fs.readdir(repo)).toEqual([]);
+});

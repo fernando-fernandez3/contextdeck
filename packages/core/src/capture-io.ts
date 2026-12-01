@@ -13,6 +13,7 @@ import { nativeInitialState, parseNativeRecords, finalizeNativeTurns } from './n
 import { readNativeIncrement } from './native-reader.js';
 import { verifyNativeExecutable } from './native-policy.js';
 import { spoolObservedHook, processObservedCaptureQueue } from './observed-capture.js';
+import { processSessionLineage } from './session-lineage.js';
 
 const HookEventSchema = z.object({
   bindingRevision: z.string(), projectRoot: z.string(), deckDir: z.string(), board: z.string(),
@@ -120,7 +121,10 @@ export async function spoolCaptureHook(harness: string, profileId: string, event
 /** Native Claude hooks carry prompt_id through Stop. Transcript text is never used to
  * identify a human turn. The source header independently corroborates project/session.
  * Other serializers remain unsupported until their origin contract can be verified. */
-export async function processCaptureQueue(store: ContextDeckStore, options: ResolveWorkspaceOptions & { nowMs?: number; signal?: AbortSignal } = {}): Promise<{ processed: number; blocked: number; observationError?: string }> {
+export async function processCaptureQueue(store: ContextDeckStore, options: ResolveWorkspaceOptions & { nowMs?: number; signal?: AbortSignal } = {}): Promise<{ processed: number; blocked: number; observationError?: string; lineageError?: string }> {
+  // Metadata routing is independent of subscription consent and semantic receipts.
+  let lineageError: string | undefined;
+  await processSessionLineage(store, options).catch(() => { options.signal?.throwIfAborted(); lineageError = 'Session lineage storage is unavailable. Check capture status --dir and private directory permissions.'; });
   let observationError: string | undefined;
   const observed = await processObservedCaptureQueue(store, options).catch(() => {
     options.signal?.throwIfAborted();
@@ -246,7 +250,7 @@ export async function processCaptureQueue(store: ContextDeckStore, options: Reso
       await atomicWriteFile(statusFile, JSON.stringify({ status: terminal ? 'blocked' : 'pending', attempts, nextAt: now + Math.min(30_000, 250 * 2 ** attempts), reason: error instanceof Error ? error.message : 'Capture failed', at: now }) + '\n', 0o600);
     }
   }
-  return { processed, blocked, ...(observationError ? { observationError } : {}) };
+  return { processed, blocked, ...(observationError ? { observationError } : {}), ...(lineageError ? { lineageError } : {}) };
 }
 
 export async function discoverCaptureSessions(projectRoot: string, options: ResolveWorkspaceOptions = {}) {

@@ -102,6 +102,11 @@ export class CodexHistorySession {
 /** Owner-selected native reader; existing login remains in its original Codex home.
  * This observes history only and does not authorize a semantic generation transport. */
 export async function readCodexHistory(input: CodexHistoryRequest & { binary: string; codexHome: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv }): Promise<CodexHistoryPair> {
+  return runCodexReadOnlySession(input, new CodexHistorySession(input));
+}
+
+/** Shared finite read-only RPC process. Callers supply no generation methods. */
+export async function runCodexReadOnlySession<T>(input: { projectRoot: string; binary: string; codexHome: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv }, session: { initial: string; accept(chunk: string, send: (line: string | null) => void): void; result(): T }): Promise<T> {
   input.signal?.throwIfAborted();
   if (!path.isAbsolute(input.binary) || !path.isAbsolute(input.codexHome) || process.platform === 'win32') throw new ValidationError('Codex history needs an absolute installed executable and canonical Codex home on macOS or Linux.');
   assertCanonicalOwnedDirectory(input.codexHome); assertCanonicalOwnedDirectory(input.projectRoot);
@@ -110,7 +115,7 @@ export async function readCodexHistory(input: CodexHistoryRequest & { binary: st
   const envSource = input.env ?? process.env;
   const env = { HOME: envSource.HOME, PATH: envSource.PATH, CODEX_HOME: input.codexHome,
     ...(envSource.CONTEXTDECK_TEST_ROOT ? { CONTEXTDECK_TEST_ROOT: envSource.CONTEXTDECK_TEST_ROOT, NODE_OPTIONS: envSource.NODE_OPTIONS } : {}) };
-  const session = new CodexHistorySession(input); let problem: Error | undefined;
+  let problem: Error | undefined;
   const result = await executeSupervisedCommand({ argv: [binary, 'app-server', '--listen', 'stdio://'], cwd: input.codexHome, env,
     timeoutMs: 30000, maxCaptureBytes: 4 * 1024 * 1024, signal: input.signal, parentDeathGuard: true, keepStdinOpen: true, stdin: session.initial,
     onStdout: (chunk, send) => { try { session.accept(chunk, send); } catch (error) { problem = error instanceof ValidationError ? error : failure(); throw problem; } },

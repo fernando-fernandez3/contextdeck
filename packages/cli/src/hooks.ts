@@ -13,6 +13,7 @@ import {
   findLocalProject,
   localHash,
   enrolledSessionExternalRef,
+  spoolSessionLineage,
   readLocalProject,
   buildSessionDriftDigest,
   checkEventRevisionCoverage,
@@ -601,7 +602,10 @@ export async function runHookCli(
         board: enrollment.board, maxWaitMs: remainingForLock, deferCursorCommit: true, onCorruptSession,
       });
       if (deadlineTriggered) return;
-      if (eventAction === 'sync' && session.lastSyncedRevision >= snapshot.config.revision) return;
+      const spoolLineage = async () => {
+        if (rawHarness === 'codex' && !deadlineTriggered) await spoolSessionLineage(enrollment, options.profile!, externalSessionId, { env }).catch(() => appendHookLog(resolvedDeckDir, rawHarness, rawEvent, 'Session lineage queue unavailable; retrying at the next supported hook.'));
+      };
+      if (eventAction === 'sync' && session.lastSyncedRevision >= snapshot.config.revision) { await spoolLineage(); return; }
       const sessionLine = `Your ContextDeck session id is ${session.id}; pass sessionId on ContextDeck tool calls (board: ${boardSlug}).`;
       const budget = Math.max(500, HOOK_PACK_MAX_CHARS - sessionLine.length - 300);
       let content = generateContextPack(snapshot, { includeUpdateProtocol: false, fullDecisionContent: true, maxChars: budget });
@@ -645,6 +649,7 @@ export async function runHookCli(
       if (await writeHookPayload(formatHookOutput(rawHarness, rawEvent, `${content}\n\n${sessionLine}`)) && acknowledge) {
         await store.commitHookDelivery(pendingAck, { maxWaitMs: Math.max(50, Math.min(HOOK_LOCK_WAIT_MS, deadlineAt - Date.now())) });
       }
+      await spoolLineage();
       return;
     }
 

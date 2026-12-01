@@ -24,6 +24,8 @@ export { SubscriptionError } from './subscription-http.js';
 export * from './capture-io.js';
 export * from './observed-capture.js';
 export * from './codex-history.js';
+export * from './codex-lineage.js';
+export * from './session-lineage.js';
 export * from './native-policy.js';
 export * from './native-config.js';
 export * from './native-runner.js';

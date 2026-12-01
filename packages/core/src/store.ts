@@ -5339,6 +5339,35 @@ export class ContextDeckStore {
     return this.mutate(targetBoard, actor, (tx) => this.registerSessionUnlocked(tx, input));
   }
 
+  /** Reconcile observed native ancestry without registering sessions or moving cursors. */
+  public async reconcileSessionLineage(board: string, input: { childRef: string; parentRef: string | null; relationship: 'root' | 'fork' | 'subagent' }): Promise<'linked' | 'root' | 'pending'> {
+    return this.mutate(board, { type: 'agent', harness: 'codex' }, async tx => {
+      if (!input.childRef.startsWith('codex:enrolled:') || (input.parentRef !== null && !input.parentRef.startsWith('codex:enrolled:')) || (input.relationship === 'root') !== (input.parentRef === null)) throw new ValidationError('Invalid enrolled lineage references.');
+      const sessions = await this.listAllRawSessions();
+      const child = sessions.find(s => s.harness === 'codex' && s.externalRef === input.childRef);
+      const parent = input.parentRef ? sessions.find(s => s.harness === 'codex' && s.externalRef === input.parentRef) : null;
+      if (!child || (input.parentRef && !parent)) return 'pending';
+      if (child.board !== tx.slug || (parent && parent.board !== tx.slug)) throw new ConflictError('Lineage sessions no longer belong to the enrolled board.');
+      if (!parent) {
+        if (child.parentSessionId) throw new ConflictError('Observed root conflicts with an existing parent link.');
+        return 'root';
+      }
+      if (child.parentSessionId && child.parentSessionId !== parent.id) throw new ConflictError('Observed ancestry conflicts with the existing parent link. Review it without overwriting.');
+      const seen = new Set([child.id]);
+      let ancestor: typeof parent | undefined = parent;
+      while (ancestor) {
+        if (seen.has(ancestor.id)) throw new ConflictError('Observed ancestry would create a session cycle.');
+        seen.add(ancestor.id);
+        if (!ancestor.parentSessionId) break;
+        ancestor = sessions.find(s => s.id === ancestor!.parentSessionId);
+        if (!ancestor || ancestor.board !== tx.slug) throw new ConflictError('Existing ancestry is missing or crosses boards.');
+      }
+      if (child.parentSessionId === parent.id) return 'linked';
+      await this.updateSessionUnlocked(tx, child.id, { parentSessionId: parent.id, branchReason: input.relationship === 'fork' ? 'Codex fork from verified enrolled thread' : 'Codex subagent of verified enrolled thread' });
+      return 'linked';
+    });
+  }
+
   public async updateSession(
     boardSlug: string | undefined,
     sessionId: string,

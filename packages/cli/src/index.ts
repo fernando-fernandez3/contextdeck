@@ -17,7 +17,7 @@ import {
   findLocalProject,
   spoolCaptureHook,
   processCaptureQueue, retryAbandonedCapture,
-  observationStatus, retryObservedCapture, archiveObservedCapture,
+  observationStatus, retryObservedCapture, archiveObservedCapture, sessionLineageStatus,
   SubscriptionAccounts, subscriptionModels, configureSubscriptionCapture, subscriptionCaptureStatus,
   exportPortableSnapshot,
   exportCursorCanvas,
@@ -234,7 +234,7 @@ capture.command('setup <harness> <profile>').option('--dir <path>').option('--un
 capture.command('status').option('--dir <path>').action(async opts => {
   const directory = path.join(resolveContextDeckHome(), 'capture-spool');
   const files = await fs.readdir(directory).catch(() => []);
-  console.log(JSON.stringify({ observations: await observationStatus(opts.dir ? { deckDir: resolveStore(opts.dir).store.deckDir } : {}), observationSupport: 'Opt-in public hooks retain unknown user origin; a verified semantic transport is still required. Optional Codex public history supplies witnessed preceding context; other hooks do not establish cross-turn chronology.', nativeCapture: { 'claude-code': 'unsupported: source-account identity unverified', codex: 'supported only via enrolled protected fresh TUI: pinned Codex 0.164.0 Linux x86_64; unsupported history and steering fail closed', cursor: 'unsupported: native transcript serialization/account contract unverified' }, portableIngest: 'supported', abandoned: (await fs.readdir(path.join(resolveContextDeckHome(), 'capture-abandoned')).catch(() => [])).filter(f => f.endsWith('.json')).length, pending: files.filter(f => f.endsWith('.json')).length, blocked: await Promise.all(files.filter(f => f.endsWith('.status')).map(async f => JSON.parse(await fs.readFile(path.join(directory, f), 'utf8')))) }, null, 2));
+  console.log(JSON.stringify({ lineage: opts.dir ? await sessionLineageStatus(resolveStore(opts.dir).store.deckDir) : [], observations: await observationStatus(opts.dir ? { deckDir: resolveStore(opts.dir).store.deckDir } : {}), observationSupport: 'Opt-in public hooks retain unknown user origin; a verified semantic transport is still required. Optional Codex public history supplies witnessed preceding context; other hooks do not establish cross-turn chronology.', nativeCapture: { 'claude-code': 'unsupported: source-account identity unverified', codex: 'supported only via enrolled protected fresh TUI: pinned Codex 0.164.0 Linux x86_64; unsupported history and steering fail closed', cursor: 'unsupported: native transcript serialization/account contract unverified' }, portableIngest: 'supported', abandoned: (await fs.readdir(path.join(resolveContextDeckHome(), 'capture-abandoned')).catch(() => [])).filter(f => f.endsWith('.json')).length, pending: files.filter(f => f.endsWith('.json')).length, blocked: await Promise.all(files.filter(f => f.endsWith('.status')).map(async f => JSON.parse(await fs.readFile(path.join(directory, f), 'utf8')))) }, null, 2));
 });
 capture.command('retry').description('Explicitly retry blocked capture ranges').option('--dir <path>').action(async opts => {
   const directory = path.join(resolveContextDeckHome(), 'capture-spool');
