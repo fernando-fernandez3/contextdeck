@@ -17,6 +17,7 @@ export * from './demo.js';
 export * from './decision-domain.js';
 export * from './local-projects.js';
 export * from './capture-domain.js';
+export * from './semantic-capture.js';
 export * from './capture-io.js';
 export * from './native-policy.js';
 export * from './native-config.js';

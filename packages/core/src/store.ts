@@ -1,4 +1,5 @@
 import { explicitDecisionTopic, capturedChoicesConflict } from './capture-domain.js';
+import { semanticCaptureInput, validateSemanticCapture, type SemanticCaptureReceipt } from './semantic-capture.js';
 import { artifactDecisionReferences, evaluateArtifactCoverage, type CoverageNotice } from './coverage.js';
 import { extractCaptureCandidates, OpenQuestionSchema, type CaptureBatch, type CaptureProvenance, type OpenQuestion } from './capture-domain.js';
 import { readLocalProject } from './local-projects.js';
@@ -6134,33 +6135,54 @@ export class ContextDeckStore {
 
   /** Commit normalized, verified messages, entities and receipt under the existing journal lock.
    * The caller must be the trusted parser or direct human ingest adapter, never model output. */
-  public async commitCapture(boardSlug: string | undefined, batch: CaptureBatch, revalidate: () => Promise<void> = async () => {}): Promise<{ decisions: Decision[]; questions: OpenQuestion[]; replay: boolean }> {
+  public async commitSemanticCapture(boardSlug: string | undefined, batch: CaptureBatch, receipt: SemanticCaptureReceipt, revalidate: () => Promise<void> = async () => {}): Promise<{ decisions: Decision[]; questions: OpenQuestion[]; replay: boolean }> {
+    semanticCaptureInput(batch, [], receipt.input.startIndex); // Enforce range/identity limits before entering the lock.
+    return this.commitCapture(boardSlug, batch, revalidate, receipt);
+  }
+
+  /** Read only a progress hint; the transaction rechecks the full source prefix. */
+  public async semanticCaptureConsumedCount(boardSlug: string, stream: string): Promise<number> {
+    const key = crypto.createHash('sha256').update(stream).digest('hex');
+    const raw = await readFileStrict(await this.safeBoardFilePath(boardSlug, 'captures', `cursor_${key}.json`));
+    if (!raw) return 0;
+    const receipt = JSON.parse(raw);
+    if (!receipt.semantic || !Array.isArray(receipt.hashes)) throw new ConflictError('An existing stream cannot change to semantic extraction.');
+    return receipt.hashes.length;
+  }
+
+  public async commitCapture(boardSlug: string | undefined, batch: CaptureBatch, revalidate: () => Promise<void> = async () => {}, semantic?: SemanticCaptureReceipt): Promise<{ decisions: Decision[]; questions: OpenQuestion[]; replay: boolean }> {
+    batch = structuredClone(batch);
+    if (semantic) { semantic = structuredClone(semantic); semanticCaptureInput(batch, [], semantic.input.startIndex); }
     if (batch.messages.length > 20000) throw new ValidationError('Capture range is too large.');
     const streamKey = crypto.createHash('sha256').update(batch.stream).digest('hex');
-    const candidates = extractCaptureCandidates(batch.messages);
-    const hashes = batch.messages.map(m => crypto.createHash('sha256').update(JSON.stringify(batch.finalizedNative
+    const candidates = semantic ? validateSemanticCapture(batch, semantic) : extractCaptureCandidates(batch.messages);
+    const finalized = batch.finalizedNative || Boolean(semantic);
+    const hashes = batch.messages.map(m => crypto.createHash('sha256').update(JSON.stringify(finalized
       ? [m.id, m.role, m.text, m.branch, m.origin, m.turnId, m.promptId, m.generationId]
       : [m.id, m.role, m.text, m.branch])).digest('hex'));
     return this.mutate(boardSlug, { type: 'system', harness: 'capture' }, async tx => {
       await revalidate();
       const cursorPath = await this.safeBoardFilePath(tx.slug, 'captures', `cursor_${streamKey}.json`);
       const raw = await readFileStrict(cursorPath);
-      const previous = raw ? JSON.parse(raw) as { sourceIdentity: string; hashes: string[]; decisionIds: string[]; handledIds?: string[]; finalizedNative?: boolean; nativeState?: CaptureBatch['nativeState'] } : null;
+      const previous = raw ? JSON.parse(raw) as { sourceIdentity: string; hashes: string[]; decisionIds: string[]; handledIds?: string[]; finalizedNative?: boolean; semantic?: boolean; nativeState?: CaptureBatch['nativeState'] } : null;
       if (previous && Boolean(previous.finalizedNative) !== Boolean(batch.finalizedNative)) throw new ConflictError('Capture receipt mode cannot change.');
+      if (previous && Boolean(previous.semantic) !== Boolean(semantic)) throw new ConflictError('Capture extraction mode cannot change for an existing stream.');
       if (previous && (previous.sourceIdentity !== batch.sourceIdentity || previous.hashes.length > hashes.length || previous.hashes.some((hash, index) => hashes[index] !== hash))) {
         throw new ConflictError('Capture source was replaced, truncated or rewritten. Cursor not advanced.');
       }
       const consumed = previous?.hashes.length ?? 0;
+      if (semantic && semantic.input.startIndex > consumed) throw new ConflictError('Semantic source window skips unconsumed messages.');
       const handledIds = previous?.handledIds ?? [];
       const pendingCandidates = candidates.filter(c => !handledIds.includes(c.messageId));
       if (consumed === hashes.length && previous && !pendingCandidates.length && JSON.stringify(previous.nativeState) === JSON.stringify(batch.nativeState)) return { decisions: [], questions: [], replay: true };
       const existing = await this.listDecisions(tx.slug);
+      if (semantic && JSON.stringify(semanticCaptureInput(batch, existing, semantic.input.startIndex).decisions) !== JSON.stringify(semantic.input.decisions)) throw new ConflictError('Semantic accepted context changed. Re-extract against current decisions.');
       const decisions: Decision[] = []; const questions: OpenQuestion[] = [];
       for (const candidate of pendingCandidates) {
-        const messageKey = crypto.createHash('sha256').update(`${batch.stream}:${candidate.messageId}`).digest('hex');
+        const messageKey = crypto.createHash('sha256').update(`${batch.stream}:${candidate.candidateKey ?? candidate.messageId}`).digest('hex');
         const provenance: CaptureProvenance = {
           harness: batch.harness, profile: batch.profile, sourceSession: crypto.createHash('sha256').update(batch.session).digest('hex'),
-          branch: batch.messages.find(m => m.id === candidate.messageId)!.branch, parserVersion: batch.parserVersion, extractorVersion: 'commitment-grammar-v2', messageKey,
+          branch: batch.messages.find(m => m.id === candidate.messageId)!.branch, parserVersion: batch.parserVersion, extractorVersion: semantic?.extractorVersion ?? 'commitment-grammar-v2', messageKey,
           evidence: candidate.evidence, settingsRevision: tx.initialConfig.revision,
         };
         if (candidate.kind === 'question') {
@@ -6170,19 +6192,22 @@ export class ContextDeckStore {
           questions.push(question); continue;
         }
         const normalizedTitle = (title: string) => title.toLowerCase().replace(/^(use|adopt|choose) /, '').replace(/[.!]$/, '');
-        const target = candidate.replacesTitle ? existing.find(d => normalizedTitle(d.title) === normalizedTitle(candidate.replacesTitle!)) : undefined;
+        const target = candidate.supersedes ? existing.find(d => d.id === candidate.supersedes!.id) : candidate.replacesTitle ? existing.find(d => normalizedTitle(d.title) === normalizedTitle(candidate.replacesTitle!)) : undefined;
+        if (candidate.supersedes && (!target || target.status !== 'accepted' || (target.version ?? 1) !== candidate.supersedes.version)) throw new ConflictError('Semantic supersession target changed. Re-extract against current accepted context.');
         const topic = explicitDecisionTopic(candidate.title);
         const sameTopicConflicts = topic ? existing.filter(d => d.status === 'accepted' && explicitDecisionTopic(d.title)?.topic === topic.topic && capturedChoicesConflict(explicitDecisionTopic(d.title)!.choice, topic.choice)).map(d => d.id) : [];
-        const conflicts = candidate.replacesTitle && (!target || target.status !== 'accepted') ? existing.filter(d => d.status === 'accepted').map(d => d.id) : candidate.replacesTitle ? [] : sameTopicConflicts;
+        const inferredConflicts = candidate.replacesTitle && (!target || target.status !== 'accepted') ? existing.filter(d => d.status === 'accepted').map(d => d.id) : candidate.replacesTitle || candidate.supersedes ? [] : sameTopicConflicts;
+        const conflicts = [...new Set([...inferredConflicts, ...(candidate.conflictsWith ?? [])])];
         const decision = await this.recordDecisionUnlocked(tx, {
           id: `dec_capture_${messageKey.slice(0, 32)}`, title: candidate.title,
-          ...(topic ? { tags: [topic.topic] } : {}),
+          ...(candidate.tags ? { tags: candidate.tags } : topic ? { tags: [topic.topic] } : {}),
+          ...(candidate.summary !== undefined ? { summary: candidate.summary, rationale: candidate.rationale } : {}),
           status: candidate.authority && tx.initialConfig.automaticallyAcceptCapturedDecisions && !conflicts.length && (!candidate.replacesTitle || target) ? 'accepted' : 'proposed',
           ...(target?.status === 'accepted' ? { supersedes: target.id, expectedSupersedesVersion: target.version ?? 1 } : {}),
         }, undefined, existing, { provenance, ...(conflicts.length ? { conflictsWith: conflicts } : {}) });
         decisions.push(decision);
       }
-      const receipt = { sourceIdentity: batch.sourceIdentity, hashes, ...(batch.finalizedNative ? { finalizedNative: true, nativeState: batch.nativeState } : {}), handledIds: batch.finalizedNative ? batch.messages.map(m => m.id) : [...handledIds, ...pendingCandidates.map(c => c.messageId)], decisionIds: [...(previous?.decisionIds ?? []), ...decisions.map(d => d.id)] };
+      const receipt = { sourceIdentity: batch.sourceIdentity, hashes, ...(batch.finalizedNative ? { finalizedNative: true, nativeState: batch.nativeState } : {}), ...(semantic ? { semantic: true, inputHash: semantic.inputHash, extractorVersion: semantic.extractorVersion, selection: semantic.selection } : {}), handledIds: finalized ? batch.messages.map(m => m.id) : [...handledIds, ...pendingCandidates.map(c => c.messageId)], decisionIds: [...(previous?.decisionIds ?? []), ...decisions.map(d => d.id)] };
       tx.stageFile(cursorPath, JSON.stringify(receipt) + '\n');
       tx.addEvent({ kind: 'capture.received', summary: `Captured ${decisions.length} decisions and ${questions.length} questions`, details: { streamKey, from: consumed, to: hashes.length, parserVersion: batch.parserVersion, decisionIds: decisions.map(d => d.id), questionIds: questions.map(q => q.id) } });
       return { decisions, questions, replay: false };

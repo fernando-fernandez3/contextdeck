@@ -24,6 +24,9 @@ export interface CaptureMessage {
 export interface CaptureCandidate {
   title: string; kind: 'decision' | 'question'; evidence: z.infer<typeof EvidenceSchema>[];
   messageId: string; authority: boolean; replacesTitle?: string;
+  candidateKey?: string; summary?: string; rationale?: string; tags?: string[];
+  supersedes?: { id: string; version: number };
+  conflictsWith?: string[];
 }
 const evidence = (m: CaptureMessage) => ({ messageId: m.id, sha256: localHash(m.text), start: 0, end: m.text.length, role: m.role, origin: m.origin, branch: m.branch, ...(m.promptId ? { promptId: m.promptId } : {}), ...(m.turnId ? { turnId: m.turnId } : {}), ...(m.generationId ? { generationId: m.generationId } : {}) });
 
