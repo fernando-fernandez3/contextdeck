@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { atomicWriteFile, findLocalProject, withLocalProjectLock, SecurityError } from '@contextdeck/core';
+import { atomicWriteFile, assertCanonicalOwnedDirectory, findLocalProject, withLocalProjectLock, SecurityError } from '@contextdeck/core';
 
 const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 // Parse only the single-quoted argv emitted by this installer, including escaped quotes.
@@ -39,6 +39,7 @@ export function generatedCaptureHooks(harness: string, profile: string, captureO
 export async function setupCaptureHooks(projectRoot: string, harness: string, profile: string, uninstall = false): Promise<string> {
   const binding = findLocalProject(projectRoot);
   if (!binding?.profiles.some(p => p.harness === harness && p.id === profile)) throw new SecurityError('Bind the capture profile before installing hooks.');
+  if (harness === 'grok-build') return setupGrokLifecycleHooks(projectRoot, profile, uninstall);
   const home = process.env.HOME;
   if (!home) throw new SecurityError('Explicit user HOME is required.');
   const generated = generatedCaptureHooks(harness, profile);
@@ -71,5 +72,37 @@ export async function setupCaptureHooks(projectRoot: string, harness: string, pr
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   await atomicWriteFile(file, JSON.stringify(data, null, 2) + '\n', 0o600);
   return file;
+  });
+}
+
+/** Dedicated user hook file; no inferred MCP cwd or context-output contract. */
+async function setupGrokLifecycleHooks(projectRoot: string, profileId: string, uninstall: boolean): Promise<string> {
+  const binding = findLocalProject(projectRoot)!;
+  const profile = binding.profiles.find(p => p.harness === 'grok-build' && p.id === profileId);
+  if (!profile?.lifecycle || !process.env.HOME) throw new SecurityError('Bind a Grok Build lifecycle profile first.');
+  const root = path.join(process.env.HOME, '.grok');
+  if (profile.transcriptRoot !== root || (process.env.GROK_HOME && path.resolve(process.env.GROK_HOME) !== root)) throw new SecurityError('Only the documented ~/.grok/hooks location is verified. GROK_HOME hook-directory semantics require native verification; configuration was preserved.');
+  assertCanonicalOwnedDirectory(root);
+  if (binding.zeroFootprint && (root === binding.projectRoot || root.startsWith(binding.projectRoot + path.sep))) throw new SecurityError('User hook directory must be outside the zero-footprint project.');
+  const dir = path.join(root, 'hooks'), file = path.join(dir, `contextdeck-${profileId}.json`);
+  const events = ['SessionStart', 'UserPromptSubmit'];
+  const cli = fileURLToPath(new URL('./index.js', import.meta.url));
+  const hooks = Object.fromEntries(events.map(event => [event, [{ hooks: [{ type: 'command', command: [process.execPath, cli, 'lifecycle-hook', 'grok-build', profileId, event].map(quote).join(' '), timeout: 2 }] }]]));
+  return withLocalProjectLock(root, {}, async () => {
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 }); assertCanonicalOwnedDirectory(dir);
+    const stat = await fs.lstat(file).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
+    if (stat) {
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 32768 || (process.getuid && stat.uid !== process.getuid())) throw new SecurityError('Unsafe existing lifecycle hooks file.');
+      const old = JSON.parse(await fs.readFile(file, 'utf8'));
+      const owned = old && Object.keys(old).join() === 'hooks' && old.hooks && Object.keys(old.hooks).length === 2 && events.every(event => {
+        const entries = old.hooks[event], h = entries?.[0]?.hooks?.[0];
+        const args = typeof h?.command === 'string' ? installedHookArgs(h.command) : null;
+        return Array.isArray(entries) && entries.length === 1 && Object.keys(entries[0]).join() === 'hooks' && entries[0].hooks.length === 1 && h.type === 'command' && h.timeout === 2 && Object.keys(h).length === 3 && args?.length === 6 && path.isAbsolute(args[0]) && path.isAbsolute(args[1]) && path.basename(args[1]) === 'index.js' && args.slice(2).join('\0') === ['lifecycle-hook', 'grok-build', profileId, event].join('\0');
+      });
+      if (!owned) throw new SecurityError('Lifecycle hook file has unowned content; preserve it and choose another profile ID.');
+    }
+    if (uninstall) { if (stat) await fs.unlink(file); }
+    else await atomicWriteFile(file, JSON.stringify({ hooks }, null, 2) + '\n', 0o600);
+    return file;
   });
 }

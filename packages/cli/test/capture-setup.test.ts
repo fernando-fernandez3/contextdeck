@@ -57,3 +57,17 @@ it('installs and removes Cursor response observation while preserving unrelated 
     expect(await fs.readFile(file, 'utf8')).toBe(incompatible); expect(await fs.readdir(repo)).toEqual([]);
   } finally { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); }
 });
+
+it('installs only owned Grok lifecycle hooks and preserves other files, edited entries and unsupported home overrides', async () => {
+ const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'grok-setup-')));
+ try {
+  vi.stubEnv('HOME',root);vi.stubEnv('CONTEXTDECK_HOME',path.join(root,'home'));vi.stubEnv('GROK_HOME','');
+  const project=path.join(root,'project'),deck=path.join(root,'deck'),profile=path.join(root,'.grok');for(const dir of [project,deck,profile])await fs.mkdir(dir,{mode:0o700});
+  await saveLocalProject({projectRoot:project,deckDir:deck,board:'main',zeroFootprint:true,profiles:[{harness:'grok-build',id:'local',transcriptRoot:profile,lifecycle:{contract:'grok-build-hooks-v1'}}]});
+  const file=await setupCaptureHooks(project,'grok-build','local');const first=await fs.readFile(file,'utf8');expect(Object.keys(JSON.parse(first).hooks)).toEqual(['SessionStart','UserPromptSubmit']);expect(first).toContain('lifecycle-hook');expect(first).not.toContain('capture-hook');
+  const foreign=path.join(profile,'hooks','other.json');await fs.writeFile(foreign,'preserve');await setupCaptureHooks(project,'grok-build','local');expect(await fs.readFile(file,'utf8')).toBe(first);
+  await setupCaptureHooks(project,'grok-build','local',true);expect(await fs.readFile(foreign,'utf8')).toBe('preserve');expect(await fs.readdir(project)).toEqual([]);
+  await fs.writeFile(file,'{"custom":true}');await expect(setupCaptureHooks(project,'grok-build','local',true)).rejects.toThrow('unowned');expect(await fs.readFile(file,'utf8')).toBe('{"custom":true}');
+  vi.stubEnv('GROK_HOME',path.join(root,'other'));await expect(setupCaptureHooks(project,'grok-build','local')).rejects.toThrow('semantics');
+ }finally{vi.unstubAllEnvs();await fs.rm(root,{recursive:true,force:true});}
+});

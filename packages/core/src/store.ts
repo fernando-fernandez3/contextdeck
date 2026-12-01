@@ -5339,6 +5339,23 @@ export class ContextDeckStore {
     return this.mutate(targetBoard, actor, (tx) => this.registerSessionUnlocked(tx, input));
   }
 
+  /** Lifecycle presence never establishes delivery or human-input authority. */
+  public async observeSessionLifecycle(board: string, input: { harness: string; externalRef: string; title: string }): Promise<void> {
+    await this.mutate(board, { type: 'agent', harness: input.harness }, async tx => {
+      const sessions = await this.listAllRawSessions();
+      const existing = sessions.find(s => s.externalRef === input.externalRef && s.harness === input.harness);
+      if (!existing) {
+        const registration = { ...input, source: 'discovered' as const, lastSyncedRevision: 0 };
+        await this.registerSessionUnlocked(tx, registration);
+        return;
+      }
+      if (existing.board !== tx.slug) throw new ConflictError('Lifecycle session was rebound to another board. Re-enroll explicitly before routing here.');
+      if (existing.status === 'idle' || existing.status === 'paused') await this.updateSessionUnlocked(tx, existing.id, { status: 'active' });
+      const cursor = await this.readSessionCursor(existing.id);
+      tx.onAfterCommit(() => this.writeSessionCursor({ sessionId: existing.id, syncedRevisions: cursor?.syncedRevisions ?? {}, lastActiveAt: nowIso(), ...(cursor?.lastCursorInjectAt ? { lastCursorInjectAt: cursor.lastCursorInjectAt } : {}) }));
+    });
+  }
+
   /** Reconcile observed native ancestry without registering sessions or moving cursors. */
   public async reconcileSessionLineage(board: string, input: { childRef: string; parentRef: string | null; relationship: 'root' | 'fork' | 'subagent' }): Promise<'linked' | 'root' | 'pending'> {
     return this.mutate(board, { type: 'agent', harness: 'codex' }, async tx => {

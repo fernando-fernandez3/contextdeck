@@ -10,10 +10,11 @@ import { atomicWriteFile } from './txn.js';
 import { BoardSlugSchema } from './schemas.js';
 
 export const CaptureProfileSchema = z.object({
-  harness: z.enum(['claude-code', 'codex', 'cursor']),
+  harness: z.enum(['claude-code', 'codex', 'cursor', 'grok-build']),
   id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
   transcriptRoot: z.string().min(1),
   accountHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  lifecycle: z.object({ contract: z.literal('grok-build-hooks-v1') }).strict().optional(),
   // Public hooks are observations, independent of the protected native execution lane.
   // This enrollment does not attest that every submitted prompt came from a human.
   observation: z.object({
@@ -89,7 +90,8 @@ export async function saveLocalProject(input: Omit<LocalProject, 'revision'>, op
   if (input.zeroFootprint && (deckDir === projectRoot || deckDir.startsWith(projectRoot + path.sep))) throw new SecurityError('Zero-footprint workspace must be outside the project.');
   for (const profile of input.profiles) assertCanonicalOwnedDirectory(profile.transcriptRoot);
   for (const profile of input.profiles) {
-    const contract = { codex: 'codex-hooks-v1', cursor: 'cursor-hooks-v1', 'claude-code': 'claude-hooks-v1' }[profile.harness];
+    const contract = { codex: 'codex-hooks-v1', cursor: 'cursor-hooks-v1', 'claude-code': 'claude-hooks-v1', 'grok-build': undefined }[profile.harness];
+    if (profile.harness === 'grok-build' ? !profile.lifecycle || profile.observation || profile.native || profile.accountHash : profile.lifecycle) throw new SecurityError('Grok Build requires lifecycle-only enrollment; capture and account attestation are unsupported.');
     if (profile.observation && (profile.observation.contract !== contract || profile.native)) throw new SecurityError('Observation contract must match the harness and cannot replace a protected native enrollment.');
     if (profile.observation?.history) {
       if (profile.harness !== 'codex' || !path.isAbsolute(profile.observation.history.binary)) throw new SecurityError('Public history requires an explicitly selected absolute Codex executable.');

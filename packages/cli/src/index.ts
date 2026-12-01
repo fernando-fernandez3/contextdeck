@@ -17,7 +17,7 @@ import {
   findLocalProject,
   spoolCaptureHook,
   processCaptureQueue, retryAbandonedCapture,
-  observationStatus, retryObservedCapture, archiveObservedCapture, sessionLineageStatus,
+  observationStatus, retryObservedCapture, archiveObservedCapture, sessionLineageStatus, observeGrokLifecycle,
   SubscriptionAccounts, subscriptionModels, configureSubscriptionCapture, subscriptionCaptureStatus,
   exportPortableSnapshot,
   exportCursorCanvas,
@@ -138,6 +138,16 @@ program.command('capture-hook <harness> <profile> <event>').description('Spool a
 program.command('scoped-hook <harness> <profile> <event>').description('Deliver context for an enrolled user-local profile').action(async (harness, profile, event) => {
   await runHookCli(harness, event, process.env, { profile, exitOnHardDeadline: true });
 });
+program.command('lifecycle-hook <harness> <profile> <event>').description('Observe session activity without acknowledging context delivery').action(async (harness, profile, event) => {
+  if (harness !== 'grok-build') return;
+  let raw = ''; const deadline = setTimeout(() => process.exit(0), 1500); deadline.unref();
+  const timer = setTimeout(() => process.stdin.destroy(), 750); timer.unref();
+  try {
+    for await (const chunk of process.stdin) { raw += chunk.toString(); if (Buffer.byteLength(raw) > 32768) throw new Error('Lifecycle payload exceeds limit.'); }
+    await observeGrokLifecycle(profile, event, JSON.parse(raw));
+  } catch { process.stderr.write('[ContextDeck] Grok Build lifecycle observation unavailable. Check enrollment and the installed hook schema; context delivery was not acknowledged.\n'); }
+  finally { clearTimeout(timer); clearTimeout(deadline); }
+});
 program.command('export').description('Export a read-only board snapshot').option('--dir <path>').option('--board <slug>').option('--output <path>').option('--format <format>', 'html or cursor-canvas', 'html').option('--watch', 'Regenerate managed Canvas source when the board changes').option('--capabilities').action(async opts => {
   if (opts.capabilities) { console.log(JSON.stringify(EXTERNAL_SURFACES, null, 2)); return; }
   if (!['html', 'cursor-canvas'].includes(opts.format)) throw new ValidationError('Choose html or cursor-canvas.');
@@ -193,6 +203,14 @@ daemon.command('run').option('--dir <path>').option('--port <port>', 'Loopback p
   } finally { if (srv) await srv.close(); await release(); process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop); }
 });
 const capture = program.command('capture').description('Capture human decisions and inspect pending input');
+capture.command('bind-lifecycle <harness> <id> <profileRoot>').requiredOption('--dir <path>').description('Enroll Grok Build session activity only; no decision capture or context injection').action(async (harness, id, profileRoot, opts) => {
+  if (harness !== 'grok-build') throw new ValidationError('Only the documented Grok Build lifecycle contract is supported here.');
+  const { resolved } = resolveStore(opts.dir);
+  if (!resolved.projectRoot) throw new ValidationError('Lifecycle enrollment needs an explicit project root.');
+  const prior = readLocalProject(resolved.projectRoot), existing = prior?.profiles.find(p => p.id === id);
+  if (existing && !existing.lifecycle) throw new ValidationError('Choose a separate lifecycle profile ID; existing capture enrollment is preserved.');
+  console.log(JSON.stringify(await saveLocalProject({ projectRoot: resolved.projectRoot, deckDir: resolved.deckDir, board: resolved.defaultBoard ?? 'main', zeroFootprint: prior?.zeroFootprint ?? false, profiles: [...(prior?.profiles ?? []).filter(p => p.id !== id), { harness: 'grok-build', id, transcriptRoot: await fs.realpath(profileRoot), lifecycle: { contract: 'grok-build-hooks-v1' } }] })));
+});
 const subscription = capture.command('subscription').description('Select app-owned ChatGPT subscription capture; native source logins remain separate');
 subscription.command('login <account>').description('Continue with ChatGPT using normal browser authorization').action(async account => {
   const controller = new AbortController(), stop = () => controller.abort();
@@ -234,7 +252,7 @@ capture.command('setup <harness> <profile>').option('--dir <path>').option('--un
 capture.command('status').option('--dir <path>').action(async opts => {
   const directory = path.join(resolveContextDeckHome(), 'capture-spool');
   const files = await fs.readdir(directory).catch(() => []);
-  console.log(JSON.stringify({ lineage: opts.dir ? await sessionLineageStatus(resolveStore(opts.dir).store.deckDir) : [], observations: await observationStatus(opts.dir ? { deckDir: resolveStore(opts.dir).store.deckDir } : {}), observationSupport: 'Opt-in public hooks retain unknown user origin; a verified semantic transport is still required. Optional Codex public history supplies witnessed preceding context; other hooks do not establish cross-turn chronology.', nativeCapture: { 'claude-code': 'unsupported: source-account identity unverified', codex: 'supported only via enrolled protected fresh TUI: pinned Codex 0.164.0 Linux x86_64; unsupported history and steering fail closed', cursor: 'unsupported: native transcript serialization/account contract unverified' }, portableIngest: 'supported', abandoned: (await fs.readdir(path.join(resolveContextDeckHome(), 'capture-abandoned')).catch(() => [])).filter(f => f.endsWith('.json')).length, pending: files.filter(f => f.endsWith('.json')).length, blocked: await Promise.all(files.filter(f => f.endsWith('.status')).map(async f => JSON.parse(await fs.readFile(path.join(directory, f), 'utf8')))) }, null, 2));
+  console.log(JSON.stringify({ lifecycleSupport: { 'grok-build': { contract: 'grok-build-hooks-v1', registration: 'documented interface; native compatibility unverified', capture: 'unsupported', delivery: 'unsupported', lineage: 'unsupported' } }, lineage: opts.dir ? await sessionLineageStatus(resolveStore(opts.dir).store.deckDir) : [], observations: await observationStatus(opts.dir ? { deckDir: resolveStore(opts.dir).store.deckDir } : {}), observationSupport: 'Opt-in public hooks retain unknown user origin; a verified semantic transport is still required. Optional Codex public history supplies witnessed preceding context; other hooks do not establish cross-turn chronology.', nativeCapture: { 'claude-code': 'unsupported: source-account identity unverified', codex: 'supported only via enrolled protected fresh TUI: pinned Codex 0.164.0 Linux x86_64; unsupported history and steering fail closed', cursor: 'unsupported: native transcript serialization/account contract unverified' }, portableIngest: 'supported', abandoned: (await fs.readdir(path.join(resolveContextDeckHome(), 'capture-abandoned')).catch(() => [])).filter(f => f.endsWith('.json')).length, pending: files.filter(f => f.endsWith('.json')).length, blocked: await Promise.all(files.filter(f => f.endsWith('.status')).map(async f => JSON.parse(await fs.readFile(path.join(directory, f), 'utf8')))) }, null, 2));
 });
 capture.command('retry').description('Explicitly retry blocked capture ranges').option('--dir <path>').action(async opts => {
   const directory = path.join(resolveContextDeckHome(), 'capture-spool');

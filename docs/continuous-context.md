@@ -176,3 +176,19 @@ An ordinary Codex observation profile with an explicitly selected public history
 Compatible metadata must expose `id`, `sessionId`, `cwd`, `cliVersion`, `source`, `parentThreadId` and `forkedFromId`. The adapter distinguishes a fork from a spawned subagent, verifies both project roots, and links only sessions already registered under the same project, profile, enrollment revision and board. The shared tree `sessionId` is never substituted for the thread's own identity. Missing parent registrations remain pending; incompatible metadata and conflicting or cyclic links remain blocked. Inspect these states with `cdeck capture status --dir /absolute/project`. Pending or blocked metadata retries after one minute; successful inspection is retained across reopen. Changing the selected reader creates a separate inspection identity.
 
 Ancestry does not establish human authorship or acknowledge board delivery. Unknown observations remain proposals, and the semantic history reader still rejects forked/delegated histories. Cursor and Claude hook parent strings are not used as ancestry evidence. Native callback coverage must be verified separately for each installed host; deterministic payload tests alone do not establish it.
+
+### Grok Build lifecycle registration
+
+The documented Grok Build Terminal UI hooks use `hookEventName`, `sessionId`, `cwd`, and `workspaceRoot`. They do not document context-injection output, prompt/final-message correlation, or parent lineage. The versioned `grok-build-hooks-v1` adapter therefore records session presence only. It neither captures decisions nor acknowledges delivered context; new sessions start at revision zero. Native compatibility remains unverified until an installed Grok Build client emits these callbacks. This is separate from Grok Bot cloud MCP.
+
+For an already enrolled zero-footprint project, create the user profile directory if needed and run:
+
+```sh
+mkdir -p "$HOME/.grok"
+cdeck capture bind-lifecycle grok-build local "$HOME/.grok" --dir /absolute/project
+cdeck capture setup grok-build local --dir /absolute/project
+```
+
+Setup owns only `~/.grok/hooks/contextdeck-local.json`, containing `SessionStart` and `UserPromptSubmit`. It preserves unrelated files and refuses to overwrite edited entries. Remove that file through `capture setup grok-build local --dir /absolute/project --uninstall`. Nondefault `GROK_HOME` is rejected because its hook-directory semantics have not been verified. Use the native client's normal hook inspection/trust flow; no provider request is needed for installation.
+
+Both supplied paths must resolve to the same enrolled canonical project; nested repositories, other profiles, and sessions rebound to a different board are rejected. Prompt text, parent claims and actor claims are discarded. The hook emits no context stdout. Project-scoped `setup grok` MCP remains available separately; user-global MCP routing is still unresolved because inherited cwd and per-board scope need verification. Neither configuration installation nor fixture callbacks establish native host consumption.
