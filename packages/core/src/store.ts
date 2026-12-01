@@ -6156,12 +6156,17 @@ export class ContextDeckStore {
   /** Archive only an already retired stream. This never creates a receipt, advances
    * consumption, or mutates decisions. Keep publication inside the receipt lock. */
   public async withCaptureArchiveGuard<T>(boardSlug: string, batch: CaptureBatch, disposition: 'processed' | 'ignored', publish: () => Promise<T>): Promise<T> {
+    return this.withCaptureReceiptGuard(boardSlug, batch, disposition === 'processed' ? 'consumed' : 'absent', publish);
+  }
+
+  /** Neutral read-only guard for immutable evidence publication as well as archive. */
+  public async withCaptureReceiptGuard<T>(boardSlug: string, batch: CaptureBatch, expected: 'consumed' | 'absent', publish: () => Promise<T>): Promise<T> {
     batch = structuredClone(batch);
     return withWorkspaceLock(this.runtimeDir, async assertActive => {
       const key = crypto.createHash('sha256').update(batch.stream).digest('hex');
       const raw = await readFileStrict(await this.safeBoardFilePath(boardSlug, 'captures', `cursor_${key}.json`));
-      if (disposition === 'ignored') {
-        if (raw !== null) throw new ConflictError('Ignored observation has a capture receipt. Review its retained evidence.');
+      if (expected === 'absent') {
+        if (raw !== null) throw new ConflictError('Observation already has a capture receipt. Review its retained evidence.');
       } else {
         if (!raw) throw new ConflictError('Completed observation has no capture receipt. Retained evidence cannot be archived.');
         const previous = JSON.parse(raw);

@@ -20,6 +20,7 @@ export * from './capture-domain.js';
 export * from './semantic-capture.js';
 export * from './capture-io.js';
 export * from './observed-capture.js';
+export * from './codex-history.js';
 export * from './native-policy.js';
 export * from './native-config.js';
 export * from './native-runner.js';

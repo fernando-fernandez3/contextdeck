@@ -55,7 +55,18 @@ Run `cdeck capture archive --dir /absolute/project` to free active capacity by r
 
 Archived witnesses are kept indefinitely; this frees queue capacity, not disk space. Exact late callbacks remain deduplicated without recreating active work. A different late callback is retained for review (within the original eight-witness bound) and cannot change an archived disposition. This also applies when an ignored stop arrives before its prompt or response. Archive publication interrupted after moving evidence is recovered by rerunning the command. No automatic deletion or archive compaction is provided; do not delete evidence or change profile IDs to reset consumption history.
 
-**This is observation support, not completed automatic native capture.** The production semantic transport is still unavailable. The worker retains observations pending transport setup; it does not silently consume them through the old grammar. Internal semantic integration can produce proposals from unknown-origin prompts, but cannot promote them to human commitments. Per-turn observation preserves no proven cross-turn ordering, so contextual approval needs a separate evidenced chronology adapter. Native callback and host-consumption verification remain acceptance gates.
+For ordinary Codex CLI sessions, optionally select the installed executable and its existing Codex home when enrolling:
+
+```sh
+cdeck capture bind-profile codex observed /absolute/user-profile --observe --dir /absolute/project \
+  --history-binary /absolute/codex --codex-home /absolute/codex-home
+```
+
+Adding history to the same enrolled profile preserves its binding and all earlier receipts. Changing project/profile/account routing still requires deliberate re-enrollment. The Codex home is selected separately from the routing profile; credentials are neither copied nor replaced. The processor uses only public initialization, metadata and turn-history reads, without starting/resuming a conversation or asking a model to generate anything. It checks the returned home, project and session, reads up to 400 turns in ascending order twice, and requires matching prompt/final hooks for both the current turn and its immediate predecessor. The combined response bound is 4 MiB and the process deadline is 30 seconds.
+
+New completed turns retain immutable preceding context before extraction. Existing consumed turns keep their original two-message representation. Missing, changed or ambiguous history stays blocked without a grammar fallback. This initial contract covers root CLI threads with completed single-text turns and final answers; attachments, forks, steering, delegated turns and compaction boundaries need additional support. Cursor and Claude observations still lack a verified cross-turn history adapter. Frozen context remains in the private archive with the source witnesses, including after undo.
+
+**This is observation support, not completed automatic native capture.** The production semantic transport is still unavailable. The worker retains observations pending transport setup; it does not silently consume them through the old grammar. Internal semantic integration can produce proposals, including evidenced contextual approvals, from unknown-origin prompts, but cannot promote them to human commitments. Native callback and host-consumption verification remain acceptance gates.
 
 ## Artifact review and refresh
 

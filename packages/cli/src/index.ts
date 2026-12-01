@@ -12,7 +12,7 @@ import {
   ensureContextDeckGitignore,
   generateContextPack,
   initGlobalWorkspacePointer,
-  saveLocalProject,
+  saveLocalProject, configureObservationHistory,
   readLocalProject,
   findLocalProject,
   spoolCaptureHook,
@@ -208,7 +208,7 @@ capture.command('setup <harness> <profile>').option('--dir <path>').option('--un
 capture.command('status').option('--dir <path>').action(async opts => {
   const directory = path.join(resolveContextDeckHome(), 'capture-spool');
   const files = await fs.readdir(directory).catch(() => []);
-  console.log(JSON.stringify({ observations: await observationStatus(opts.dir ? { deckDir: resolveStore(opts.dir).store.deckDir } : {}), observationSupport: 'Opt-in public hooks retain unknown user origin; a verified semantic transport is still required. Contextual approval across turns is not established.', nativeCapture: { 'claude-code': 'unsupported: source-account identity unverified', codex: 'supported only via enrolled protected fresh TUI: pinned Codex 0.164.0 Linux x86_64; unsupported history and steering fail closed', cursor: 'unsupported: native transcript serialization/account contract unverified' }, portableIngest: 'supported', abandoned: (await fs.readdir(path.join(resolveContextDeckHome(), 'capture-abandoned')).catch(() => [])).filter(f => f.endsWith('.json')).length, pending: files.filter(f => f.endsWith('.json')).length, blocked: await Promise.all(files.filter(f => f.endsWith('.status')).map(async f => JSON.parse(await fs.readFile(path.join(directory, f), 'utf8')))) }, null, 2));
+  console.log(JSON.stringify({ observations: await observationStatus(opts.dir ? { deckDir: resolveStore(opts.dir).store.deckDir } : {}), observationSupport: 'Opt-in public hooks retain unknown user origin; a verified semantic transport is still required. Optional Codex public history supplies witnessed preceding context; other hooks do not establish cross-turn chronology.', nativeCapture: { 'claude-code': 'unsupported: source-account identity unverified', codex: 'supported only via enrolled protected fresh TUI: pinned Codex 0.164.0 Linux x86_64; unsupported history and steering fail closed', cursor: 'unsupported: native transcript serialization/account contract unverified' }, portableIngest: 'supported', abandoned: (await fs.readdir(path.join(resolveContextDeckHome(), 'capture-abandoned')).catch(() => [])).filter(f => f.endsWith('.json')).length, pending: files.filter(f => f.endsWith('.json')).length, blocked: await Promise.all(files.filter(f => f.endsWith('.status')).map(async f => JSON.parse(await fs.readFile(path.join(directory, f), 'utf8')))) }, null, 2));
 });
 capture.command('retry').description('Explicitly retry blocked capture ranges').option('--dir <path>').action(async opts => {
   const directory = path.join(resolveContextDeckHome(), 'capture-spool');
@@ -222,14 +222,21 @@ capture.command('archive').description('Retain completed observations outside th
 capture.command('process').option('--dir <path>').action(async opts => {
   const { store } = resolveStore(opts.dir); console.log(JSON.stringify({ ...await processCaptureQueue(store), observations: await observationStatus({ deckDir: store.deckDir }) }));
 });
-capture.command('bind-profile <harness> <id> <transcriptRoot>').option('--dir <path>').option('--observe', 'Enroll public hook observations without transcript reads or human-origin attestation').option('--account-hash <sha256>', 'Bind a SHA-256 account identifier without storing the address').action(async (harness, id, transcriptRoot, opts) => {
+capture.command('bind-profile <harness> <id> <transcriptRoot>').option('--dir <path>').option('--observe', 'Enroll public hook observations without transcript reads or human-origin attestation').option('--history-binary <path>', 'Read ordered Codex public history without generation').option('--codex-home <path>', 'Existing Codex home explicitly selected for history reads').option('--account-hash <sha256>', 'Bind a SHA-256 account identifier without storing the address').action(async (harness, id, transcriptRoot, opts) => {
   const { resolved } = resolveStore(opts.dir);
   if (!resolved.projectRoot) throw new ValidationError('Capture needs an explicit canonical project root.');
   const prior = readLocalProject(resolved.projectRoot);
   if (opts.observe && prior?.profiles.some(p => p.id === id && p.native)) throw new ValidationError('Use a separate observation profile ID. A protected native enrollment cannot be replaced by --observe.');
   const contract = ({ codex: 'codex-hooks-v1', cursor: 'cursor-hooks-v1', 'claude-code': 'claude-hooks-v1' } as const)[harness as 'codex' | 'cursor' | 'claude-code'];
   if (opts.observe && !contract) throw new ValidationError('No verified public observation contract for this harness.');
-  const profile = { harness, id, transcriptRoot: await fs.realpath(transcriptRoot), ...(opts.accountHash ? { accountHash: opts.accountHash } : {}), ...(opts.observe ? { observation: { contract } } : {}) };
+  if ((opts.historyBinary || opts.codexHome) && (!opts.observe || harness !== 'codex' || !opts.historyBinary || !opts.codexHome)) throw new ValidationError('History inspection requires Codex --observe, --history-binary and --codex-home together.');
+  const history = opts.historyBinary ? { contract: 'codex-app-server-v2' as const, binary: await fs.realpath(opts.historyBinary), codexHome: await fs.realpath(opts.codexHome) } : undefined;
+  const profile = { harness, id, transcriptRoot: await fs.realpath(transcriptRoot), ...(opts.accountHash ? { accountHash: opts.accountHash } : {}), ...(opts.observe ? { observation: { contract, ...(history ? { history } : {}) } } : {}) };
+  const existing = prior?.profiles.find(p => p.id === id);
+  if (history && prior && existing && existing.harness === harness && existing.transcriptRoot === profile.transcriptRoot && existing.accountHash === profile.accountHash && existing.observation?.contract === contract) {
+    console.log(JSON.stringify(await configureObservationHistory(resolved.projectRoot, id, history, { expectedRevision: prior.revision })));
+    return;
+  }
   console.log(JSON.stringify(await saveLocalProject({ projectRoot: resolved.projectRoot, deckDir: resolved.deckDir, board: resolved.defaultBoard ?? 'main', zeroFootprint: prior?.zeroFootprint ?? false, profiles: [...(prior?.profiles ?? []).filter(p => p.id !== id), profile] })));
 });
 

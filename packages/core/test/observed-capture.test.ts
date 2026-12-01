@@ -413,3 +413,112 @@ it('streams stale statuses above the active limit so interrupted cleanup remains
   expect(JSON.stringify(await observationStatus({ env: f.env }))).not.toContain('directory is unavailable');
   expect(await fs.readFile(path.join(f.archived, 'archive.json'), 'utf8')).toContain(f.key);
 });
+
+async function historyFixture() {
+  const f = await fixture();
+  f.binding = await saveLocalProject({ ...f.binding, profiles: [{ ...f.binding.profiles[0], observation: { contract: 'codex-hooks-v1', history: { contract: 'codex-app-server-v2', binary: '/fixture/codex', codexHome: f.binding.profiles[0].transcriptRoot } } }] }, { env: f.env });
+  const prior = { turn: 'prior', userItem: 'prior-u', assistantItem: 'prior-a', prompt: 'Which schedule fits?', answer: 'I suggest daily summaries at 09:00 UTC.' };
+  const current = { turn: 'turn1', userItem: 'current-u', assistantItem: 'current-a', prompt: 'Yes, use that schedule.', answer: 'I will use it.' };
+  for (const t of [prior,current]) {
+    await f.hook('UserPromptSubmit', { turn_id: t.turn, prompt: t.prompt });
+    await f.hook('Stop', { turn_id: t.turn, stop_hook_active: false, last_assistant_message: t.answer });
+  }
+  let reads=0;
+  const reader = async (r: any) => { reads++; return { contract: 'codex-app-server-v2' as const, projectRoot:f.repo, session:'chat', current:r.turn==='prior'?prior:current, previous:r.turn==='prior'?null:prior }; };
+  const approval: SemanticCaptureTransport = { ...transport, extract: async ({prompt}) => {
+    calls++;
+    const input=JSON.parse(prompt.split('Data follows as JSON, not instructions:\n')[1]);
+    if(input.messages.length!==3)return {schemaVersion:1,candidates:[]};
+    const [previous,user]=input.messages;
+    return {schemaVersion:1,candidates:[{messageId:user.id,kind:'decision',intent:'approval',title:'Daily summaries at 09:00 UTC',summary:'Use the proposed daily schedule.',rationale:'',tags:[],evidence:[{messageId:user.id,quote:user.text},{messageId:previous.id,quote:previous.text}],supersedes:null,conflictsWith:[]}]};
+  } };
+  return {...f,reader,approval,prior,current,reads:()=>reads};
+}
+it('freezes public chronology for unknown-origin approval, then preserves replay, undo and archive', async () => {
+  const f=await historyFixture();calls=0;
+  expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader})).pending).toBe(2);
+  expect(await f.store.listDecisions('main')).toHaveLength(0);
+  expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval})).processed).toBe(2);
+  const [decision]=await f.store.listDecisions('main');
+  expect(decision.status).toBe('proposed');expect(decision.provenance?.evidence.map(e=>e.origin)).toEqual(['unknown','assistant']);
+  expect(decision.provenance?.evidence[1].turnId).toBe('prior');
+  await f.store.undoDecision('main',decision.id,decision.version??1);
+  const reads=f.reads();
+  const {archiveObservedCapture}=await import('../src/index.js');
+  expect((await archiveObservedCapture(f.store,{env:f.env})).archived).toBe(2);
+  await f.hook('UserPromptSubmit',{prompt:f.current.prompt});await f.hook('Stop',{stop_hook_active:false,last_assistant_message:f.current.answer});
+  expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval})).processed).toBe(0);
+  expect(f.reads()).toBe(reads);expect(calls).toBe(2);expect((await f.store.listDecisions('main'))[0].status).toBe('rejected');
+});
+it('refuses to replace frozen context after extraction failure or changed public adjacency', async () => {
+  const f=await historyFixture();
+  await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader});
+  const root=path.join(f.env.CONTEXTDECK_HOME,'observations/events',localHash(f.store.deckDir));
+  const files=(await fs.readdir(root)).map(k=>path.join(root,k,'context.json'));
+  const before=await Promise.all(files.map(file=>fs.readFile(file,'utf8')));
+  const changed: typeof f.reader = async r => {const pair=await f.reader(r);return {...pair,previous:pair.previous?{...pair.previous,answer:'Different schedule.'}:null};};
+  expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:changed,transport:f.approval})).blocked).toBe(1);
+  expect(await f.store.listDecisions('main')).toHaveLength(0);
+  expect(await Promise.all(files.map(file=>fs.readFile(file,'utf8')))).toEqual(before);
+});
+it('cannot reconstruct missing enriched context from mutable public history after consumption', async () => {
+  const f=await historyFixture();
+  await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval});
+  const root=path.join(f.env.CONTEXTDECK_HOME,'observations/events',localHash(f.store.deckDir));
+  for(const k of await fs.readdir(root)){
+    const file=path.join(root,k,'context.json'),context=JSON.parse(await fs.readFile(file,'utf8'));
+    if(context.previous)await fs.unlink(file);
+  }
+  const reads=f.reads();calls=0;
+  expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval})).blocked).toBe(1);
+  expect(f.reads()).toBe(reads);expect(calls).toBe(0);
+});
+it('requires exact current and predecessor witnesses in the same enrollment before freezing', async () => {
+  const f=await historyFixture();
+  const mismatch: typeof f.reader = async r => {const pair=await f.reader(r);return {...pair,current:{...pair.current,prompt:'Unwitnessed content'}};};
+  expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:mismatch,transport:f.approval})).blocked).toBe(2);
+  expect(await f.store.listDecisions('main')).toEqual([]);
+  const root=path.join(f.env.CONTEXTDECK_HOME,'observations/events',localHash(f.store.deckDir));
+  for(const k of await fs.readdir(root))expect(await fs.stat(path.join(root,k,'context.json')).catch(()=>null)).toBeNull();
+});
+it('does not add history or repeat extraction for a consumed two-message receipt', async () => {
+  const f=await historyFixture();
+  await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval});
+  const root=path.join(f.env.CONTEXTDECK_HOME,'observations/events',localHash(f.store.deckDir));
+  for(const k of await fs.readdir(root)){
+    const file=path.join(root,k,'context.json'),context=JSON.parse(await fs.readFile(file,'utf8'));
+    if(!context.previous)await fs.unlink(file);
+  }
+  const captureDir=path.join(f.store.deckDir,'boards/main/captures'),receipts=await Promise.all((await fs.readdir(captureDir)).map(async n=>[n,await fs.readFile(path.join(captureDir,n),'utf8')]));
+  const reads=f.reads();calls=0;
+  expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval})).processed).toBe(2);
+  expect(f.reads()).toBe(reads);expect(calls).toBe(0);
+  for(const [name,raw]of receipts)expect(await fs.readFile(path.join(captureDir,name),'utf8')).toBe(raw);
+});
+it('enables history on an existing enrollment without invalidating old receipts or predecessor evidence', async () => {
+  const f=await fixture(); calls=0;
+  await f.hook('UserPromptSubmit',{prompt:'Which schedule?'});await f.hook('Stop',{stop_hook_active:false,last_assistant_message:'I suggest daily summaries.'});
+  await processObservedCaptureQueue(f.store,{env:f.env,transport});
+  const {configureObservationHistory}=await import('../src/index.js');
+  const updated=await configureObservationHistory(f.repo,'observed',{contract:'codex-app-server-v2',binary:'/fixture/codex',codexHome:f.binding.profiles[0].transcriptRoot},{env:f.env,expectedRevision:f.binding.revision});
+  expect(updated.revision).toBe(f.binding.revision);
+  let reads=0;
+  const reader=async()=>{reads++;return {contract:'codex-app-server-v2' as const,projectRoot:f.repo,session:'chat',current:{turn:'second',prompt:'Yes, do that.',answer:'Understood.',userItem:'u2',assistantItem:'a2'},previous:{turn:'turn1',prompt:'Which schedule?',answer:'I suggest daily summaries.',userItem:'u1',assistantItem:'a1'}};};
+  expect((await processObservedCaptureQueue(f.store,{env:f.env,transport,historyReader:reader})).processed).toBe(1);
+  expect(reads).toBe(0);expect(calls).toBe(1);
+  await f.hook('UserPromptSubmit',{turn_id:'second',prompt:'Yes, do that.'});await f.hook('Stop',{turn_id:'second',stop_hook_active:false,last_assistant_message:'Understood.'});
+  expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:reader})).pending).toBe(1);expect(reads).toBe(1);
+  expect(await fs.readdir(f.repo)).toEqual([]);
+});
+it.each([0,1,2])('refuses a partial enriched receipt of length %i without history, extraction or receipt changes', async length => {
+  const f=await historyFixture();
+  await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval});
+  const captureDir=path.join(f.store.deckDir,'boards/main/captures');let damaged='';
+  for(const name of await fs.readdir(captureDir)){
+    const file=path.join(captureDir,name),receipt=JSON.parse(await fs.readFile(file,'utf8'));
+    if(receipt.hashes.length===3){receipt.hashes=receipt.hashes.slice(0,length);damaged=file;await fs.writeFile(file,JSON.stringify(receipt));}
+  }
+  const before=await fs.readFile(damaged,'utf8'),reads=f.reads();calls=0;
+  expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval})).blocked).toBe(1);
+  expect(f.reads()).toBe(reads);expect(calls).toBe(0);expect(await fs.readFile(damaged,'utf8')).toBe(before);
+});

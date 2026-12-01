@@ -9,6 +9,7 @@ import { SecurityError, ValidationError, ConflictError } from './errors.js';
 import { extractAndCommitSemanticCapture, type SemanticCaptureTransport } from './semantic-capture.js';
 import type { ContextDeckStore } from './store.js';
 import type { CaptureBatch } from './capture-domain.js';
+import { readCodexHistory, CodexHistoryPairSchema, type CodexHistoryPair } from './codex-history.js';
 
 const Id = z.string().regex(/^[A-Za-z0-9_-]{1,160}$/);
 const ObservationSchema = z.object({
@@ -22,6 +23,14 @@ type Observation = z.infer<typeof ObservationSchema>;
 type StoredObservation = { id: string; value: Observation };
 const filename = /^[a-f0-9]{64}\.json$/;
 const turnPattern = /^[a-f0-9]{64}$/;
+const Hash = z.string().regex(turnPattern);
+const HistoryContextSchema = z.object({
+  version: z.literal(1), contract: z.literal('codex-app-server-v2'), session: Id,
+  bindingRevision: z.string().uuid(), source: Hash, hookHash: Hash, pairHash: Hash,
+  currentTurn: Id, currentUserItem: Id, currentAssistantItem: Id,
+  previous: z.object({ turn: Id, assistantItem: Id, answer: z.string().min(1).max(16000), hookHash: Hash }).strict().nullable(),
+}).strict();
+type HistoryContext = z.infer<typeof HistoryContextSchema>;
 const ArchiveSchema = z.object({
   version: z.literal(1), source: z.string().regex(turnPattern), deckDir: z.string(), board: z.string(),
   status: z.enum(['processed', 'ignored']), evidenceHash: z.string().regex(turnPattern), at: z.string().datetime(),
@@ -186,12 +195,50 @@ async function readTurn(directory: string, key: string, deckDir: string): Promis
 async function readArchive(directory: string, key: string, deckDir: string) {
   await privateDir(directory);
   const manifest = ArchiveSchema.parse(JSON.parse(await readPrivate(path.join(directory, 'archive.json'))));
-  const entries = await readTurn(directory, key, deckDir);
-  if (!entries.length || manifest.source !== key || manifest.deckDir !== deckDir || entries.some(e => e.value.board !== manifest.board) || manifest.evidenceHash !== evidenceHash(entries)) throw new SecurityError('Archived observation evidence does not match its manifest. Review retained files.');
-  const normalized = batchFor(entries);
+  const { entries, normalized, digest } = await readObservedState(directory, key, deckDir);
+  if (!entries.length || manifest.source !== key || manifest.deckDir !== deckDir || entries.some(e => e.value.board !== manifest.board) || manifest.evidenceHash !== digest) throw new SecurityError('Archived observation evidence does not match its manifest. Review retained files.');
   if (normalized.state !== (manifest.status === 'processed' ? 'complete' : 'ignored')) throw new SecurityError('Archived observation disposition does not match its witnesses.');
   return { manifest, entries, normalized };
 }
+
+/** Frozen context is part of evidence identity everywhere, including archives. */
+async function readObservedState(directory: string, key: string, deckDir: string) {
+  const entries = await readTurn(directory, key, deckDir), hookHash = evidenceHash(entries);
+  const normalized: ReturnType<typeof batchFor> = entries.length ? batchFor(entries) : { state: 'pending' };
+  const raw = await readPrivate(path.join(directory, 'context.json')).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
+  let context: HistoryContext | undefined;
+  if (raw !== null) {
+    context = HistoryContextSchema.parse(JSON.parse(raw));
+    const value = entries[0]?.value;
+    if (!value || value.harness !== 'codex' || normalized.state !== 'complete' || !normalized.batch || context.hookHash !== hookHash || context.source !== sourceKey(value) || context.session !== value.session || context.bindingRevision !== value.bindingRevision || context.currentTurn !== value.turn || context.previous?.turn === value.turn) throw new SecurityError('Frozen history context no longer matches its hook witnesses. Retained source was not consumed.');
+    if (context.previous) normalized.batch.messages.unshift({ id: localHash(JSON.stringify(['codex-history-v1', value.session, context.previous.turn, context.previous.assistantItem])), role: 'assistant', origin: 'assistant', text: context.previous.answer, branch: value.session, turnId: context.previous.turn });
+    normalized.batch.parserVersion = 'codex-hooks-history-v1';
+  }
+  return { entries, normalized, context, digest: raw === null ? hookHash : localHash(JSON.stringify([hookHash, localHash(raw)])) };
+}
+
+async function predecessorEntries(root: string, value: Observation, turn: string): Promise<StoredObservation[]> {
+  const key = turnKey({ ...value, turn });
+  const active = path.join(root, 'events', localHash(value.deckDir), key), archived = archivePath(root, value.deckDir, key);
+  if (await fs.lstat(archived).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; })) {
+    if ((await names(path.join(archived, 'late'), 8)).length) throw new ConflictError('Preceding archived turn has late conflicting evidence. Review it before extracting approval.');
+    if (await fs.lstat(active).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; })) throw new ConflictError('Preceding turn exists in both active and archived storage.');
+    return (await readArchive(archived, key, value.deckDir)).entries;
+  }
+  if (!await fs.lstat(active).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; })) throw new ValidationError('Preceding Codex turn has no retained hooks in this enrolled project. History cannot establish its project scope.');
+  return readTurn(active, key, value.deckDir);
+}
+function assertHistoryMessages(entries: StoredObservation[], turn: CodexHistoryPair['current']) {
+  const normalized = batchFor(entries), batch = normalized.batch;
+  if (normalized.state !== 'complete' || !batch || entries[0].value.turn !== turn.turn || batch.messages[0].text !== turn.prompt || batch.messages[1].text !== turn.answer) throw new ConflictError('Codex public history differs from exact prompt or final hook witnesses. Retain this turn for review.');
+}
+async function verifyPredecessor(root: string, value: Observation, context: HistoryContext, options: ResolveWorkspaceOptions) {
+  if (!context.previous) return;
+  const entries = await predecessorEntries(root, value, context.previous.turn);
+  for (const entry of entries) verifyBinding(entry.value, options);
+  if (evidenceHash(entries) !== context.previous.hookHash || entries.some(e => e.value.bindingRevision !== value.bindingRevision) || batchFor(entries).state !== 'complete') throw new ConflictError('Preceding turn witnesses changed after history was frozen. Review retained context.');
+}
+function pairIdentity(pair: CodexHistoryPair): string { return localHash(JSON.stringify(pair)); }
 function verifyBinding(value: Observation, options: ResolveWorkspaceOptions): void {
   const binding = readLocalProject(value.projectRoot, options);
   const profile = binding?.profiles.find(p => p.id === value.profile && p.harness === value.harness);
@@ -261,12 +308,14 @@ export async function archiveObservedCapture(store: ContextDeckStore, options: R
         const initial = await readTurn(active, key, store.deckDir);
         if (!initial.length) { result.skipped++; continue; }
         await withLocalProjectLock(initial[0].value.projectRoot, options, () => withLocalProjectLock(active, options, async () => {
-          const entries = await readTurn(active, key, store.deckDir), digest = evidenceHash(entries);
+          const entries = await readTurn(active, key, store.deckDir);
           for (const entry of entries) verifyBinding(entry.value, options);
           const saved = await readPrivate(statusFile).then(raw => JSON.parse(raw)).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
           if (!saved || !['processed', 'ignored'].includes(saved.status)) { result.skipped++; return; }
+          const { normalized, context, digest } = await readObservedState(active, key, store.deckDir);
           if (saved.source !== key || saved.evidenceHash !== digest) throw new ConflictError('Observation status does not match retained evidence. Process or review this turn first.');
-          const normalized = batchFor(entries), value = entries[0].value;
+          const value = entries[0].value;
+          if (context) await verifyPredecessor(root, value, context, options);
           if (normalized.state !== (saved.status === 'processed' ? 'complete' : 'ignored')) throw new ConflictError('Observation is not eligible for terminal archival.');
           const batch = normalized.batch ?? { stream: `observed-v1:${key}`, sourceIdentity: sourceKey(value), harness: value.harness, profile: value.profile, session: value.session, parserVersion: value.contract, messages: [] };
           await store.withCaptureArchiveGuard(value.board, batch, saved.status, () => withLocalProjectLock(root, options, async () => {
@@ -300,7 +349,7 @@ async function syncDirectory(directory: string) {
 
 /** A shared content-only pipeline for observed hooks. No grammar fallback and no
  * receipt is consumed until a selected semantic transport and store commit succeed. */
-type ProcessOptions = ResolveWorkspaceOptions & { transport?: SemanticCaptureTransport; signal?: AbortSignal };
+type ProcessOptions = ResolveWorkspaceOptions & { transport?: SemanticCaptureTransport; signal?: AbortSignal; historyReader?: typeof readCodexHistory };
 export async function processObservedCaptureQueue(store: ContextDeckStore, options: ProcessOptions = {}) {
   const root = home(options); await privateDir(root);
   // Serialize processors, not hook writers. No duplicate subscription request or
@@ -330,37 +379,69 @@ async function processObservedUnlocked(store: ContextDeckStore, options: Process
       await writePrivate(statusFile, JSON.stringify({ status: state, reason, source: key, evidenceHash: digest, at: new Date().toISOString() }), 0o600);
     };
     try {
-      const entries = await readTurn(turnDir, key, store.deckDir);
+      let state = await readObservedState(turnDir, key, store.deckDir);
+      const { entries } = state;
       if (!entries.length) continue;
-      digest = localHash(JSON.stringify(entries.map(e => e.id).sort()));
+      digest = state.digest;
       const prior = await fs.lstat(statusFile).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
       const saved = prior ? JSON.parse(await readPrivate(statusFile)) : null;
       if (saved?.status === 'blocked' && saved.evidenceHash === digest) { result.blocked++; continue; }
       for (const e of entries) verifyBinding(e.value, options);
-      const normalized = batchFor(entries);
+      const normalized = state.normalized;
       if (normalized.state === 'ignored') { await status('ignored', 'Cancelled, failed or continued turn retained without decision extraction.'); continue; }
       if (normalized.state === 'pending') { await status('pending', 'Waiting for correlated prompt, final response and terminal hook.'); continue; }
-      const batch = normalized.batch!;
+      let batch = normalized.batch!, context = state.context;
+      const value = entries[0].value;
       const revalidate = async () => {
         options.signal?.throwIfAborted();
         for (const e of entries) verifyBinding(e.value, options);
-        const current = await readTurn(turnDir, key, store.deckDir);
-        if (localHash(JSON.stringify(current.map(e => e.id).sort())) !== digest) throw new SecurityError('Observation evidence changed during extraction. Retry after reviewing the retained turn.');
+        const current = await readObservedState(turnDir, key, store.deckDir);
+        if (current.digest !== digest) throw new SecurityError('Observation evidence changed during extraction. Retry after reviewing the retained turn.');
+        if (context) await verifyPredecessor(root, value, context, options);
       };
-      const commitGuard = <T>(commit: () => Promise<T>) => withLocalProjectLock(entries[0].value.projectRoot, options, () => withLocalProjectLock(turnDir, options, commit));
+      const commitGuard = <T>(commit: () => Promise<T>) => withLocalProjectLock(value.projectRoot, options, () => withLocalProjectLock(turnDir, options, () => context?.previous
+        ? withLocalProjectLock(path.join(boardEvents, turnKey({ ...value, turn: context.previous.turn })), options, commit) : commit()));
       const consumed = await store.semanticCaptureConsumedCount(entries[0].value.board, batch.stream);
-      if (consumed === batch.messages.length && saved?.status === 'processed' && saved.evidenceHash === digest) { result.processed++; continue; }
       if (consumed > 0) {
-        // Store revalidates the full committed prefix even after crash/restart/undo.
-        const { semanticCaptureInput, semanticInputHash } = await import('./semantic-capture.js');
-        const input = semanticCaptureInput(batch, []);
-        await commitGuard(() => store.commitSemanticCapture(entries[0].value.board, batch, { input, inputHash: semanticInputHash(input), extractorVersion: 'observation-replay-v1', output: { schemaVersion: 1, candidates: [] } }, revalidate));
+        // An observed turn is immutable. Partial receipts must never be extended
+        // by a replay pretending to be an empty semantic extraction.
+        await commitGuard(() => store.withCaptureReceiptGuard(value.board, batch, 'consumed', revalidate));
         await status('processed', 'Already committed; evidence and receipt agree.'); continue;
+      }
+      await commitGuard(() => store.withCaptureReceiptGuard(value.board, batch, 'absent', revalidate));
+      const history = readLocalProject(value.projectRoot, options)?.profiles.find(p => p.id === value.profile)?.observation?.history;
+      const inspectHistory = async () => {
+        if (!history) throw new SecurityError('Frozen history requires its explicitly enrolled Codex reader.');
+        const pair = CodexHistoryPairSchema.parse(await (options.historyReader ?? readCodexHistory)({ binary: history.binary, codexHome: history.codexHome, projectRoot: value.projectRoot, session: value.session, turn: value.turn, signal: options.signal, env: options.env }));
+        if (pair.session !== value.session || pair.projectRoot !== value.projectRoot) throw new SecurityError('Public history source does not match the enrolled project and session.');
+        assertHistoryMessages(entries, pair.current);
+        return pair;
+      };
+      if (history && !context) {
+        const pair = await inspectHistory();
+        let previous: HistoryContext['previous'] = null;
+        if (pair.previous) {
+          if (pair.previous.turn === value.turn) throw new SecurityError('History cannot precede itself.');
+          const priorEntries = await predecessorEntries(root, value, pair.previous.turn);
+          assertHistoryMessages(priorEntries, pair.previous);
+          previous = { turn: pair.previous.turn, assistantItem: pair.previous.assistantItem, answer: pair.previous.answer, hookHash: evidenceHash(priorEntries) };
+        }
+        context = HistoryContextSchema.parse({ version: 1, contract: 'codex-app-server-v2', session: value.session, source: sourceKey(value), bindingRevision: value.bindingRevision, hookHash: evidenceHash(entries), pairHash: pairIdentity(pair), currentTurn: value.turn, currentUserItem: pair.current.userItem, currentAssistantItem: pair.current.assistantItem, previous });
+        await commitGuard(() => store.withCaptureReceiptGuard(value.board, batch, 'absent', async () => {
+          await revalidate();
+          if (await fs.lstat(path.join(turnDir, 'context.json')).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; })) throw new ConflictError('History context was already frozen. Retry without replacing it.');
+          await writePrivate(path.join(turnDir, 'context.json'), JSON.stringify(context));
+        }));
+        state = await readObservedState(turnDir, key, store.deckDir);
+        digest = state.digest; batch = state.normalized.batch!;
       }
       if (!options.transport) { await status('pending', 'Select and verify a subscription semantic transport. Observations are retained; no decisions consumed.'); continue; }
       const selectedTransport = options.transport;
       const safeTransport: SemanticCaptureTransport = { ...selectedTransport, extract: async request => {
-        try { return await selectedTransport.extract(request); } catch { throw new Error('Selected transport failed.'); }
+        let output: unknown;
+        try { output = await selectedTransport.extract(request); } catch { throw new Error('Selected transport failed.'); }
+        if (context && pairIdentity(await inspectHistory()) !== context.pairHash) throw new ConflictError('Public history changed after context was frozen. Retained context cannot be replaced or consumed.');
+        return output;
       } };
       await extractAndCommitSemanticCapture(store, entries[0].value.board, batch, safeTransport, { signal: options.signal, revalidate, commitGuard });
       await status('processed', 'Committed with source origin preserved. Generic hook observations cannot attest human authorship.');
