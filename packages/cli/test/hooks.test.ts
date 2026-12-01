@@ -1737,6 +1737,11 @@ describe('enrolled user-local context delivery', () => {
     const retry = await invoke(); expect(retry.stdout).toContain('A newly committed keyboard layout');
     expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(before + 1);
     const ambiguous = await invoke([repo, root]); expect(ambiguous.stdout).toContain('context is unavailable'); expect(ambiguous.stdout).not.toContain('keyboard');
+    // Unrelated multi-root and empty Cursor workspaces must remain silent.
+    const unrelatedA = path.join(root, 'unrelated-a'), unrelatedB = path.join(root, 'unrelated-b');
+    await fs.mkdir(unrelatedA); await fs.mkdir(unrelatedB);
+    expect((await invoke([])).stdout).toBe('');
+    expect((await invoke([unrelatedA, unrelatedB])).stdout).toBe('');
     const logBefore = await fs.readFile(path.join(deck, '.runtime', 'hooks.log'), 'utf8').catch(() => '');
     const invalid = await runCliWithStdin(['scoped-hook', 'cursor', 'one', 'postToolUse'], { cwd: repo, env: { ...env, CONTEXTDECK_DIR: deck }, stdin: '{invalid' });
     expect(invalid.stdout).toContain('context is unavailable');
@@ -1788,6 +1793,36 @@ describe('enrolled user-local context delivery', () => {
     expect((await invoke()).stdout).toContain('NOT been acknowledged');
     expect((await invoke('SessionStart')).stdout).toContain('NOT been acknowledged');
     expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(observed);
+  });
+
+  it('silently acknowledges self-authored revisions without emitting empty update banners', async () => {
+    const root = await makeTempDir('cdeck-self-authored-'); const repo = path.join(root, 'project'), deck = path.join(root, 'deck');
+    for (const dir of [repo, deck]) await fs.mkdir(dir);
+    const env = { CONTEXTDECK_HOME: path.join(root, 'home') };
+    const store = new ContextDeckStore({ deckDir: deck, projectRoot: repo });
+    await store.createBoard({ title: 'Self authored board', slug: 'main' });
+    await saveLocalProject({ projectRoot: repo, deckDir: deck, board: 'main', zeroFootprint: true, profiles: [{ harness: 'codex', id: 'one', transcriptRoot: root }] }, { env });
+    const invoke = (event = 'UserPromptSubmit') => runCliWithStdin(['scoped-hook', 'codex', 'one', event], {
+      cwd: repo, env, stdin: JSON.stringify({ hook_event_name: event, cwd: repo, session_id: 'self-session' }),
+    });
+    const initial = await invoke();
+    const id = initial.stdout.match(/session id is (sess_[A-Za-z0-9_-]+)/)![1];
+    // Record 10 decisions authored by this same session (more than the 8-revision visible page limit).
+    for (let i = 0; i < 10; i++) {
+      await store.recordDecision('main', { title: `Self decision ${i}`, sessionId: id }, { type: 'agent', harness: 'codex', sessionId: id });
+    }
+    const afterSelf = await invoke();
+    expect(afterSelf.code).toBe(0);
+    expect(afterSelf.stdout).toBe('');
+    expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe((await store.readBoardConfig('main')).revision);
+    // Next peer decision after more self-authored revisions is still delivered immediately.
+    for (let i = 0; i < 9; i++) {
+      await store.recordDecision('main', { title: `More self ${i}`, sessionId: id }, { type: 'agent', harness: 'codex', sessionId: id });
+    }
+    await store.recordDecision('main', { title: 'Peer architecture change' });
+    const afterPeer = await invoke();
+    expect(afterPeer.stdout).toContain('Peer architecture change');
+    expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe((await store.readBoardConfig('main')).revision);
   });
 
 });
