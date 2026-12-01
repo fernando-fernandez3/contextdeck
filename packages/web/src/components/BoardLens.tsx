@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
+  ChevronDown,
   Code2,
   Edit3,
   Eye,
@@ -22,6 +23,7 @@ import {
 } from 'lucide-react';
 import type {
   Annotation,
+  BoardConfig,
   BoardSnapshot,
   DepthLevel,
   MediaArtifact,
@@ -29,6 +31,7 @@ import type {
 } from '../types';
 import type { ThemeId, ThemeMode } from '../theme';
 import { ApiError, api } from '../api';
+import { buildBoardTreeOptions } from '../board-tree';
 import { isSafeHttpsUrl } from '../security';
 import { DEPTH_META, deriveDepthSectionsFromMarkdown } from '../utils/depth';
 import { MermaidViewport } from './DecisionsCanvasLens';
@@ -46,10 +49,12 @@ export type MediaJumpTarget =
   | { kind: 'qa'; id: string };
 
 interface BoardLensProps {
+  boards?: BoardConfig[];
   snapshot: BoardSnapshot;
   theme: ThemeMode;
   themeId: ThemeId;
   globalDepth: DepthLevel;
+  onSelectBoard?: (slug: string) => void;
   onChangeGlobalDepth: (depth: DepthLevel) => void;
   onRefresh: () => void;
   onInspectDecision: (decisionId: string) => void;
@@ -118,16 +123,19 @@ interface HoverPreviewState {
 }
 
 export function BoardLens({
+  boards = [],
   snapshot,
   theme,
   themeId,
   globalDepth,
+  onSelectBoard,
   onChangeGlobalDepth,
   onRefresh,
   onInspectDecision,
   onOpenReference,
   onOpenNote,
 }: BoardLensProps) {
+  const boardOptions = useMemo(() => buildBoardTreeOptions(boards), [boards]);
   // Per-section depth overrides reset whenever globalDepth changes
   const [sectionDepths, setSectionDepths] = useState<Record<string, DepthLevel>>({});
   const [expandedBriefSec, setExpandedBriefSec] = useState<Record<string, DepthLevel>>({});
@@ -397,13 +405,40 @@ export function BoardLens({
 
   return (
     <div className="space-y-5">
-      {/* ── SLIM HEADER: Board Title + Sync/Backfill Pill + Global Depth Control ── */}
+      {/* ── SLIM HEADER: Board Switcher Title + Sync/Backfill Pill + Global Depth Control ── */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
         <div className="min-w-0">
           <div className="flex items-center gap-2.5 flex-wrap">
-            <h1 className="text-xl font-bold tracking-tight text-[var(--ink)] truncate">
-              {snapshot.config.title}
-            </h1>
+            {boardOptions.length > 1 && onSelectBoard ? (
+              <>
+                <div className="relative hidden sm:inline-flex items-center max-w-full">
+                  <select
+                    aria-label="Select board"
+                    value={snapshot.config.slug}
+                    onChange={(e) => onSelectBoard(e.target.value)}
+                    className="appearance-none bg-transparent pr-7 py-0.5 text-xl font-bold tracking-tight text-[var(--ink)] cursor-pointer focus:outline-none hover:text-[var(--accent-ink)] transition max-w-[420px] truncate"
+                  >
+                    {boardOptions.map((opt) => (
+                      <option
+                        key={opt.board.slug}
+                        value={opt.board.slug}
+                        className="bg-[var(--surface)] text-[var(--ink)] text-sm"
+                      >
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="w-4 h-4 text-[var(--muted)] pointer-events-none absolute right-1" />
+                </div>
+                <h1 className="sm:hidden text-xl font-bold tracking-tight text-[var(--ink)] truncate">
+                  {snapshot.config.title}
+                </h1>
+              </>
+            ) : (
+              <h1 className="text-xl font-bold tracking-tight text-[var(--ink)] truncate">
+                {snapshot.config.title}
+              </h1>
+            )}
 
             {staleCount > 0 || behindSessionsCount > 0 || runningJobs.length > 0 ? (
               <Tooltip
