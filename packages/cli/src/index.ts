@@ -231,9 +231,9 @@ capture.command('bind-profile <harness> <id> <transcriptRoot>').option('--dir <p
   if (opts.observe && !contract) throw new ValidationError('No verified public observation contract for this harness.');
   if ((opts.historyBinary || opts.codexHome) && (!opts.observe || harness !== 'codex' || !opts.historyBinary || !opts.codexHome)) throw new ValidationError('History inspection requires Codex --observe, --history-binary and --codex-home together.');
   const history = opts.historyBinary ? { contract: 'codex-app-server-v2' as const, binary: await fs.realpath(opts.historyBinary), codexHome: await fs.realpath(opts.codexHome) } : undefined;
-  const profile = { harness, id, transcriptRoot: await fs.realpath(transcriptRoot), ...(opts.accountHash ? { accountHash: opts.accountHash } : {}), ...(opts.observe ? { observation: { contract, ...(history ? { history } : {}) } } : {}) };
+  const profile = { harness, id, transcriptRoot: await fs.realpath(transcriptRoot), ...(opts.accountHash !== undefined ? { accountHash: opts.accountHash } : {}), ...(opts.observe ? { observation: { contract, ...(history ? { history } : {}) } } : {}) };
   const existing = prior?.profiles.find(p => p.id === id);
-  if (history && prior && existing && existing.harness === harness && existing.transcriptRoot === profile.transcriptRoot && existing.accountHash === profile.accountHash && existing.observation?.contract === contract) {
+  if (history && prior && existing && existing.harness === harness && existing.transcriptRoot === profile.transcriptRoot && (opts.accountHash === undefined || existing.accountHash === opts.accountHash) && existing.observation?.contract === contract) {
     console.log(JSON.stringify(await configureObservationHistory(resolved.projectRoot, id, history, { expectedRevision: prior.revision })));
     return;
   }
