@@ -33,6 +33,8 @@ const HOOK_END_LOCK_WAIT_MS = 350;
 const CURSOR_THROTTLE_MS = 60_000; // AC5.4 / D12: at most once per 60 s per session
 const HOOK_PACK_MAX_CHARS = 6_000; // ~1,500 tokens (well under Codex 2,500 token additionalContextLimit)
 const HOOK_DIGEST_MAX_CHARS = 4_000;
+const HOOK_SCAN_MAX_REVISIONS = 128;
+const HOOK_ACK_MARGIN_MS = HOOK_LOCK_WAIT_MS + 200;
 
 type EventAction = 'start' | 'sync' | 'end';
 
@@ -631,7 +633,10 @@ export async function runHookCli(
           let digest = '';
           let visibleRevisions = 0;
           let lastDigestCount = 0;
-          for (const revision of [...new Set(events.map(e => e.revision))].sort((a, b) => a - b)) {
+          // Invisible revisions and repeated edits may never grow the digest.
+          // Bound work independently and leave time to acknowledge the safe prefix.
+          for (const revision of [...new Set(events.map(e => e.revision))].sort((a, b) => a - b).slice(0, HOOK_SCAN_MAX_REVISIONS)) {
+            if (Date.now() >= deadlineAt - HOOK_ACK_MARGIN_MS) break;
             const page = events.filter(e => e.revision <= revision);
             const result = buildSessionDriftDigest({ sessionId: session.id, lastSyncedRevision: session.lastSyncedRevision, currentRevision: revision, events: page, maxLines: page.length + 1 });
             const hasNewVisible = result.digest.length > lastDigestCount;

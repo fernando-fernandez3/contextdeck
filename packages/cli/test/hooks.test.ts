@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ContextDeckStore,
+  BoardEventSchema,
   UNTRUSTED_BOARD_CONTENT_FOOTER,
   UNTRUSTED_BOARD_CONTENT_HEADER,
   withWorkspaceLock,
@@ -1825,6 +1826,46 @@ describe('enrolled user-local context delivery', () => {
     expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe((await store.readBoardConfig('main')).revision);
   });
 
+});
+
+it.each(['self', 'peer'] as const)('bounds scoped-hook work and advances twice through 10000 repeated %s task revisions', async actor => {
+  const root = await makeTempDir('cdeck-hook-scale-'), repo = path.join(root, 'project'), deck = path.join(root, 'deck');
+  await fs.mkdir(repo); await fs.mkdir(deck);
+  const env = { CONTEXTDECK_HOME: path.join(root, 'home') };
+  const store = new ContextDeckStore({ deckDir: deck, projectRoot: repo });
+  await store.createBoard({ title: 'Hook scale fixture', slug: 'main' });
+  await saveLocalProject({ projectRoot: repo, deckDir: deck, board: 'main', zeroFootprint: true, profiles: [{ harness: 'codex', id: 'one', transcriptRoot: root }] }, { env });
+  const invoke = () => runCliWithStdin(['scoped-hook', 'codex', 'one', 'UserPromptSubmit'], {
+    cwd: repo, env, timeoutMs: 15000,
+    stdin: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: repo, session_id: 'scale-session' }),
+  });
+  const initial = await invoke();
+  expect(initial.code).toBe(0);
+  const id = initial.stdout.match(/session id is (sess_[A-Za-z0-9_-]+)/)![1];
+  const before = (await store.readSessionCursor(id))!.syncedRevisions.main;
+  const timestamp = new Date().toISOString();
+  const events = Array.from({ length: 10000 }, (_, i) => BoardEventSchema.parse({
+    id: `evt_scale_${i + 1}`, revision: before + i + 1, timestamp,
+    actor: { type: 'agent', harness: 'codex', sessionId: actor === 'self' ? id : 'sess_peer' },
+    kind: 'task.updated', entityId: 'task_scale', summary: `Task update ${i + 1}`,
+  }));
+  const board = store.boardPath('main');
+  await fs.appendFile(path.join(board, 'events.jsonl'), events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const config = await fs.readFile(path.join(board, 'board.yaml'), 'utf8');
+  await fs.writeFile(path.join(board, 'board.yaml'), config.replace(/revision:\s*\d+/, `revision: ${before + events.length}`));
+  let previous = before;
+  for (let run = 0; run < 2; run++) {
+    const result = await invoke();
+    const cursor = (await store.readSessionCursor(id))!.syncedRevisions.main;
+    expect.soft(result.code).toBe(0);
+    expect.soft(result.elapsedMs).toBeLessThan(2000);
+    expect.soft(result.stderr).toBe('');
+    expect.soft(cursor).toBeGreaterThan(previous);
+    expect.soft(cursor).toBeLessThanOrEqual(before + events.length);
+    if (actor === 'self') expect.soft(result.stdout).toBe('');
+    else expect.soft(result.stdout).toContain(`Task update ${cursor - before}`);
+    previous = cursor;
+  }
 });
 
 it('queues metadata for an already-current enrolled thread without trusting hook parent claims or running a reader', async () => {
