@@ -106,13 +106,15 @@ export async function runWorkerOnce(
     homeDir?: string;
     renewIntervalMs?: number;
     signal?: AbortSignal;
+    /** The daemon has its own single-flight observation loop. */
+    skipCapture?: boolean;
   } = {},
 ): Promise<RunWorkerOnceResult> {
   const env = options.env ?? process.env;
   const workerName = options.workerName ?? `cdeck-worker:${os.hostname()}`;
   const renewIntervalMs = options.renewIntervalMs ?? 5 * 60 * 1000;
 
-  await processCaptureQueue(store, { env, homeDir: options.homeDir });
+  if (!options.skipCapture) await processCaptureQueue(store, { env, homeDir: options.homeDir, signal: options.signal });
 
   // D18: Load and verify trust hash of user-local ~/.contextdeck/worker.yaml ONLY
   const boards = options.boardSlug
@@ -220,7 +222,10 @@ export async function runWorkerOnce(
       };
 
       // H8: Write job.json with wx + 0600 inside a private 0700 mkdtemp directory
-      jobDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cdeck-job-'));
+      // macOS commonly exposes TMPDIR through /var -> /private/var. Handlers
+      // require canonical private output directories, so resolve that alias
+      // before creating the job, rather than weakening their containment check.
+      jobDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'cdeck-job-'));
       if (process.platform !== 'win32') {
         await fs.chmod(jobDir, 0o700);
       }

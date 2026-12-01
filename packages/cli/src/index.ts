@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
+import { setupScopedGrokMcp, removeScopedGrokMcp, scopedMcpStore } from './scoped-mcp.js';
 import {
   ContextDeckStore,
   ValidationError,
@@ -12,12 +13,16 @@ import {
   ensureContextDeckGitignore,
   generateContextPack,
   initGlobalWorkspacePointer,
-  saveLocalProject,
+  saveLocalProject, configureObservationHistory,
   readLocalProject,
   findLocalProject,
   spoolCaptureHook,
   processCaptureQueue, retryAbandonedCapture,
+  observationStatus, retryObservedCapture, archiveObservedCapture, sessionLineageStatus, observeGrokLifecycle,
+  SubscriptionAccounts, subscriptionModels, configureSubscriptionCapture, subscriptionCaptureStatus,
   exportPortableSnapshot,
+  exportCursorCanvas,
+  writeCursorCanvas,
   EXTERNAL_SURFACES,
   manageDaemon,
   acquireSupervisor,
@@ -55,6 +60,7 @@ import { enrollNativeCodex, launchNativeCodex } from './native-codex.js';
 import { runHookCli } from './hooks.js';
 import { HARNESS_TARGETS, setupHarness, type HarnessTarget } from './setup.js';
 import { runWorkerLoop, runWorkerOnce } from './worker.js';
+import { runDaemonLoops } from './daemon-loops.js';
 
 // Fast-path hook execution: avoids Commander error output and lazy-loads server deps,
 // guaranteeing silent exit 0 on unknown harness/event or any runtime failure (C5, D12)
@@ -130,19 +136,48 @@ program.command('capture-hook <harness> <profile> <event>').description('Spool a
   } catch { /* No continuation, stdout prompt, or model invocation from a hook. */ }
   finally { clearTimeout(timer); clearTimeout(deadline); }
 });
-program.command('export').description('Export a portable read-only board snapshot').option('--dir <path>').option('--board <slug>').option('--output <path>').option('--capabilities').action(async opts => {
+program.command('scoped-hook <harness> <profile> <event>').description('Deliver context for an enrolled user-local profile').action(async (harness, profile, event) => {
+  await runHookCli(harness, event, process.env, { profile, exitOnHardDeadline: true });
+});
+program.command('lifecycle-hook <harness> <profile> <event>').description('Observe session activity without acknowledging context delivery').action(async (harness, profile, event) => {
+  if (harness !== 'grok-build') return;
+  let raw = ''; const deadline = setTimeout(() => process.exit(0), 1500); deadline.unref();
+  const timer = setTimeout(() => process.stdin.destroy(), 750); timer.unref();
+  try {
+    for await (const chunk of process.stdin) { raw += chunk.toString(); if (Buffer.byteLength(raw) > 32768) throw new Error('Lifecycle payload exceeds limit.'); }
+    await observeGrokLifecycle(profile, event, JSON.parse(raw));
+  } catch { process.stderr.write('[ContextDeck] Grok Build lifecycle observation unavailable. Check enrollment and the installed hook schema; context delivery was not acknowledged.\n'); }
+  finally { clearTimeout(timer); clearTimeout(deadline); }
+});
+program.command('export').description('Export a read-only board snapshot').option('--dir <path>').option('--board <slug>').option('--output <path>').option('--format <format>', 'html or cursor-canvas', 'html').option('--watch', 'Regenerate managed Canvas source when the board changes').option('--capabilities').action(async opts => {
   if (opts.capabilities) { console.log(JSON.stringify(EXTERNAL_SURFACES, null, 2)); return; }
+  if (!['html', 'cursor-canvas'].includes(opts.format)) throw new ValidationError('Choose html or cursor-canvas.');
+  if (opts.watch && (opts.format !== 'cursor-canvas' || !opts.output)) throw new ValidationError('--watch requires --format cursor-canvas and --output.');
   const { store, resolved } = resolveStore(opts.dir);
-  const html = exportPortableSnapshot(await store.getSnapshot(opts.board));
-  if (!opts.output) { console.log(html); return; }
+  if (!opts.output) { const snapshot = await store.getSnapshot(opts.board); console.log(opts.format === 'html' ? exportPortableSnapshot(snapshot) : exportCursorCanvas(snapshot)); return; }
   const requestedOutput = path.resolve(opts.output);
   const output = path.join(await fs.realpath(path.dirname(requestedOutput)), path.basename(requestedOutput));
   if (resolved.zeroFootprint && resolved.projectRoot && (output === resolved.projectRoot || output.startsWith(resolved.projectRoot + path.sep))) throw new ValidationError('Choose an export destination outside the zero-footprint project.');
-  await fs.writeFile(output, html, { flag: 'wx', mode: 0o600 });
-  console.log(`Exported ${output}`);
+  if (opts.format === 'html') {
+    await fs.writeFile(output, exportPortableSnapshot(await store.getSnapshot(opts.board)), { flag: 'wx', mode: 0o600 });
+    console.log(`Exported ${output}`); return;
+  }
+  const abort = new AbortController();
+  const stop = () => abort.abort();
+  process.once('SIGINT', stop); process.once('SIGTERM', stop);
+  try {
+    do {
+      const snapshot = await store.getSnapshot(opts.board);
+      const status = await writeCursorCanvas(snapshot, output, await fs.realpath(store.deckDir));
+      if (status !== 'unchanged' || !opts.watch) console.log(JSON.stringify({ status, output, board: snapshot.config.slug, revision: snapshot.config.revision }));
+      if (!opts.watch) break;
+      const { setTimeout: delay } = await import('node:timers/promises');
+      await delay(1000, undefined, { signal: abort.signal }).catch(error => { if (!abort.signal.aborted) throw error; });
+    } while (!abort.signal.aborted);
+  } finally { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
 });
 const daemon = program.command('daemon').description('Manage an explicitly installed local user service');
-for (const action of ['install', 'status', 'start', 'stop', 'uninstall'] as const) {
+for (const action of ['install', 'status', 'start', 'restart', 'stop', 'uninstall'] as const) {
   daemon.command(action).option('--dir <path>').option('--port <port>', 'Loopback port', '4310').action(async opts => {
     const { store } = resolveStore(opts.dir);
     console.log(JSON.stringify(await manageDaemon(action, { deckDir: store.deckDir, node: await fs.realpath(process.execPath), entry: await fs.realpath(fileURLToPath(import.meta.url)), home: process.env.HOME ?? os.homedir(), contextHome: resolveContextDeckHome(), port: Number(opts.port) }), null, 2));
@@ -150,20 +185,65 @@ for (const action of ['install', 'status', 'start', 'stop', 'uninstall'] as cons
 }
 daemon.command('run').option('--dir <path>').option('--port <port>', 'Loopback port', '4310').action(async opts => {
   const { store } = resolveStore(opts.dir); const release = await acquireSupervisor(store.deckDir);
-  let stopped = false; let srv: Awaited<ReturnType<typeof import('@contextdeck/server')['startServer']>> | undefined;
+  let srv: Awaited<ReturnType<typeof import('@contextdeck/server')['startServer']>> | undefined;
   const controller = new AbortController();
-  const stop = () => { stopped = true; controller.abort(); }; process.once('SIGTERM', stop); process.once('SIGINT', stop);
+  const stop = () => controller.abort(); process.once('SIGTERM', stop); process.once('SIGINT', stop);
   try {
     const { startServer } = await import('@contextdeck/server');
     srv = await startServer({ deckDir: store.deckDir, projectRoot: store.projectRoot, port: Number(opts.port), host: '127.0.0.1' });
     console.log('ContextDeck user service started on loopback. Use cdeck open for access.');
-    while (!stopped) {
-      try { await runWorkerOnce(store, { signal: controller.signal }); } catch { /* Missing or untrusted handlers never prevent context delivery. */ }
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    }
+    await runDaemonLoops({
+      signal: controller.signal,
+      capture: async signal => { const result = await processCaptureQueue(store, { signal }); if (result.observationError) throw new Error(result.observationError); return result; },
+      refresh: async signal => {
+        const result = await runWorkerOnce(store, { signal, skipCapture: true });
+        if (result.status === 'blocked' || result.status === 'failed') throw new Error(result.message ?? `Refresh job ${result.status}.`);
+      },
+      publishHealth: health => atomicWriteFile(path.join(store.runtimeDir, 'daemon-health.json'), JSON.stringify(health) + '\n', 0o600),
+    });
   } finally { if (srv) await srv.close(); await release(); process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop); }
 });
 const capture = program.command('capture').description('Capture human decisions and inspect pending input');
+capture.command('bind-lifecycle <harness> <id> <profileRoot>').requiredOption('--dir <path>').description('Enroll Grok Build session activity only; no decision capture or context injection').action(async (harness, id, profileRoot, opts) => {
+  if (harness !== 'grok-build') throw new ValidationError('Only the documented Grok Build lifecycle contract is supported here.');
+  const { resolved } = resolveStore(opts.dir);
+  if (!resolved.projectRoot) throw new ValidationError('Lifecycle enrollment needs an explicit project root.');
+  const prior = readLocalProject(resolved.projectRoot), existing = prior?.profiles.find(p => p.id === id);
+  if (existing && !existing.lifecycle) throw new ValidationError('Choose a separate lifecycle profile ID; existing capture enrollment is preserved.');
+  console.log(JSON.stringify(await saveLocalProject({ projectRoot: resolved.projectRoot, deckDir: resolved.deckDir, board: resolved.defaultBoard ?? 'main', zeroFootprint: prior?.zeroFootprint ?? false, profiles: [...(prior?.profiles ?? []).filter(p => p.id !== id), { harness: 'grok-build', id, transcriptRoot: await fs.realpath(profileRoot), lifecycle: { contract: 'grok-build-hooks-v1' } }] })));
+});
+capture.command('setup-grok-mcp <profile>').requiredOption('--dir <path>').description('Install one named user-local Grok MCP registration bound to this enrolled project and board').action(async (profile, opts) => { console.log(JSON.stringify(await setupScopedGrokMcp(opts.dir, profile), null, 2)); });
+capture.command('remove-grok-mcp <name>').description('Remove only an unchanged owned named registration, including after enrollment revocation').action(async name => { console.log(JSON.stringify(await removeScopedGrokMcp(name))); });
+program.command('scoped-mcp <registration>').description('Launch an enrolled board-scoped MCP server from a private user-local registration').action(async registration => {
+  const store = await scopedMcpStore(path.resolve(registration));
+  const { startStdioMcpServer } = await import('@contextdeck/server');
+  await startStdioMcpServer(store, store.scope.board);
+});
+const subscription = capture.command('subscription').description('Select app-owned ChatGPT subscription capture; native source logins remain separate');
+subscription.command('login <account>').description('Continue with ChatGPT using normal browser authorization').action(async account => {
+  const controller = new AbortController(), stop = () => controller.abort();
+  process.once('SIGINT', stop); process.once('SIGTERM', stop);
+  try { console.log(JSON.stringify(await new SubscriptionAccounts().login(account, url => console.log(`Continue with ChatGPT: ${url}\nOpen this link on this computer. The sign-in attempt expires in five minutes.`), controller.signal))); }
+  finally { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
+});
+const subscriptionScope = async (dir: string) => {
+  const { store } = resolveStore(dir);
+  const binding = findLocalProject(path.resolve(dir));
+  if (!binding || binding.deckDir !== store.deckDir) throw new ValidationError('Enroll this project with user-local setup first.');
+  return { projectRoot: binding.projectRoot, deckDir: store.deckDir, board: binding.board, boardId: (await store.getSnapshot(binding.board)).config.id };
+};
+subscription.command('status').option('--dir <path>').action(async opts => console.log(JSON.stringify({ accounts: await new SubscriptionAccounts().status(), selection: opts.dir ? await subscriptionCaptureStatus(await subscriptionScope(opts.dir)) : null, usage: 'https://chatgpt.com/settings/usage' }, null, 2)));
+subscription.command('models <account>').action(async account => console.log(JSON.stringify(await subscriptionModels(new SubscriptionAccounts(), account), null, 2)));
+subscription.command('enable <account>').requiredOption('--dir <path>').requiredOption('--model <model>').requiredOption('--reasoning <effort>').description('Authorize semantic processing of this enrolled project using the selected subscription').action(async (account, opts) => {
+  await configureSubscriptionCapture(await subscriptionScope(opts.dir), { account, model: opts.model, reasoning: opts.reasoning });
+  console.log('Subscription capture enabled for this project. Retained observations use their original source authority. Run capture retry for previously blocked turns.');
+});
+subscription.command('disable').requiredOption('--dir <path>').action(async opts => { await configureSubscriptionCapture(await subscriptionScope(opts.dir), null); console.log('Subscription capture disabled for this project. Retained evidence is preserved.'); });
+subscription.command('resume <account>').description('Explicitly retry after resolving a reported subscription restriction').action(async account => { await new SubscriptionAccounts().resume(account); console.log('Subscription requests resumed. Run capture retry for retained blocked turns.'); });
+subscription.command('logout <account>').action(async account => {
+  const result = await new SubscriptionAccounts().logout(account); console.log(JSON.stringify(result));
+  if (!result.remoteRevocation) console.log('Local tokens cleared. Remote revocation was not confirmed; disconnect ContextDeck in ChatGPT Settings.');
+});
 capture.command('enroll-codex <id> <profileRoot>').requiredOption('--binary <path>').requiredOption('--model <model>').requiredOption('--reasoning <effort>').requiredOption('--dir <path>').description('Enroll a protected dedicated official Codex profile; owner trust does not exempt sandboxed model tools').action(async (id, profileRoot, opts) => {
   await enrollNativeCodex(path.resolve(opts.dir), id, path.resolve(profileRoot), path.resolve(opts.binary), opts.model, opts.reasoning);
   console.log('Enrolled. Launch with capture launch-codex and review the installed hooks using native /hooks.');
@@ -177,24 +257,38 @@ capture.command('setup <harness> <profile>').option('--dir <path>').option('--un
   if (!resolved.projectRoot) throw new ValidationError('Explicit project root required.');
   console.log(await setupCaptureHooks(resolved.projectRoot, harness, profile, Boolean(opts.uninstall)));
 });
-capture.command('status').action(async () => {
+capture.command('status').option('--dir <path>').action(async opts => {
   const directory = path.join(resolveContextDeckHome(), 'capture-spool');
   const files = await fs.readdir(directory).catch(() => []);
-  console.log(JSON.stringify({ nativeCapture: { 'claude-code': 'unsupported: source-account identity unverified', codex: 'supported only via enrolled protected fresh TUI: pinned Codex 0.164.0 Linux x86_64; unsupported history and steering fail closed', cursor: 'unsupported: native transcript serialization/account contract unverified' }, portableIngest: 'supported', abandoned: (await fs.readdir(path.join(resolveContextDeckHome(), 'capture-abandoned')).catch(() => [])).filter(f => f.endsWith('.json')).length, pending: files.filter(f => f.endsWith('.json')).length, blocked: await Promise.all(files.filter(f => f.endsWith('.status')).map(async f => JSON.parse(await fs.readFile(path.join(directory, f), 'utf8')))) }, null, 2));
+  console.log(JSON.stringify({ lifecycleSupport: { 'grok-build': { contract: 'grok-build-hooks-v1', registration: 'documented interface; native compatibility unverified', capture: 'unsupported', delivery: 'unsupported', lineage: 'unsupported' } }, lineage: opts.dir ? await sessionLineageStatus(resolveStore(opts.dir).store.deckDir) : [], observations: await observationStatus(opts.dir ? { deckDir: resolveStore(opts.dir).store.deckDir } : {}), observationSupport: 'Opt-in public hooks retain unknown user origin; a verified semantic transport is still required. Optional Codex public history supplies witnessed preceding context; other hooks do not establish cross-turn chronology.', nativeCapture: { 'claude-code': 'unsupported: source-account identity unverified', codex: 'supported only via enrolled protected fresh TUI: pinned Codex 0.164.0 Linux x86_64; unsupported history and steering fail closed', cursor: 'unsupported: native transcript serialization/account contract unverified' }, portableIngest: 'supported', abandoned: (await fs.readdir(path.join(resolveContextDeckHome(), 'capture-abandoned')).catch(() => [])).filter(f => f.endsWith('.json')).length, pending: files.filter(f => f.endsWith('.json')).length, blocked: await Promise.all(files.filter(f => f.endsWith('.status')).map(async f => JSON.parse(await fs.readFile(path.join(directory, f), 'utf8')))) }, null, 2));
 });
-capture.command('retry').description('Explicitly retry blocked capture ranges').action(async () => {
+capture.command('retry').description('Explicitly retry blocked capture ranges').option('--dir <path>').action(async opts => {
   const directory = path.join(resolveContextDeckHome(), 'capture-spool');
   for (const file of await fs.readdir(directory).catch(() => [])) if (/^[a-f0-9]{64}\.json\.status$/.test(file)) await fs.unlink(path.join(directory, file));
-  console.log(JSON.stringify({ restored: await retryAbandonedCapture() }));
+  console.log(JSON.stringify({ restored: await retryAbandonedCapture(), observationsRestored: await retryObservedCapture(opts.dir ? { deckDir: resolveStore(opts.dir).store.deckDir } : {}) }));
+});
+capture.command('archive').description('Retain completed observations outside the active queue; never delete evidence or receipts').requiredOption('--dir <path>').option('--turn <source-hash>', 'Select the source hash shown by capture status').action(async opts => {
+  const { store } = resolveStore(opts.dir);
+  console.log(JSON.stringify(await archiveObservedCapture(store, { turn: opts.turn })));
 });
 capture.command('process').option('--dir <path>').action(async opts => {
-  const { store } = resolveStore(opts.dir); console.log(JSON.stringify(await processCaptureQueue(store)));
+  const { store } = resolveStore(opts.dir); console.log(JSON.stringify({ ...await processCaptureQueue(store), observations: await observationStatus({ deckDir: store.deckDir }) }));
 });
-capture.command('bind-profile <harness> <id> <transcriptRoot>').option('--dir <path>').option('--account-hash <sha256>', 'Bind a SHA-256 account identifier without storing the address').action(async (harness, id, transcriptRoot, opts) => {
+capture.command('bind-profile <harness> <id> <transcriptRoot>').option('--dir <path>').option('--observe', 'Enroll public hook observations without transcript reads or human-origin attestation').option('--history-binary <path>', 'Read ordered Codex public history without generation').option('--codex-home <path>', 'Existing Codex home explicitly selected for history reads').option('--account-hash <sha256>', 'Bind a SHA-256 account identifier without storing the address').action(async (harness, id, transcriptRoot, opts) => {
   const { resolved } = resolveStore(opts.dir);
   if (!resolved.projectRoot) throw new ValidationError('Capture needs an explicit canonical project root.');
   const prior = readLocalProject(resolved.projectRoot);
-  const profile = { harness, id, transcriptRoot: await fs.realpath(transcriptRoot), ...(opts.accountHash ? { accountHash: opts.accountHash } : {}) };
+  if (opts.observe && prior?.profiles.some(p => p.id === id && p.native)) throw new ValidationError('Use a separate observation profile ID. A protected native enrollment cannot be replaced by --observe.');
+  const contract = ({ codex: 'codex-hooks-v1', cursor: 'cursor-hooks-v1', 'claude-code': 'claude-hooks-v1' } as const)[harness as 'codex' | 'cursor' | 'claude-code'];
+  if (opts.observe && !contract) throw new ValidationError('No verified public observation contract for this harness.');
+  if ((opts.historyBinary || opts.codexHome) && (!opts.observe || harness !== 'codex' || !opts.historyBinary || !opts.codexHome)) throw new ValidationError('History inspection requires Codex --observe, --history-binary and --codex-home together.');
+  const history = opts.historyBinary ? { contract: 'codex-app-server-v2' as const, binary: await fs.realpath(opts.historyBinary), codexHome: await fs.realpath(opts.codexHome) } : undefined;
+  const profile = { harness, id, transcriptRoot: await fs.realpath(transcriptRoot), ...(opts.accountHash !== undefined ? { accountHash: opts.accountHash } : {}), ...(opts.observe ? { observation: { contract, ...(history ? { history } : {}) } } : {}) };
+  const existing = prior?.profiles.find(p => p.id === id);
+  if (history && prior && existing && existing.harness === harness && existing.transcriptRoot === profile.transcriptRoot && (opts.accountHash === undefined || existing.accountHash === opts.accountHash) && existing.observation?.contract === contract) {
+    console.log(JSON.stringify(await configureObservationHistory(resolved.projectRoot, id, history, { expectedRevision: prior.revision })));
+    return;
+  }
   console.log(JSON.stringify(await saveLocalProject({ projectRoot: resolved.projectRoot, deckDir: resolved.deckDir, board: resolved.defaultBoard ?? 'main', zeroFootprint: prior?.zeroFootprint ?? false, profiles: [...(prior?.profiles ?? []).filter(p => p.id !== id), profile] })));
 });
 
@@ -1163,7 +1257,7 @@ workerCmd.command('starter').description('Write packaged starter handler configu
   }
   await fs.mkdir(paths.homeDir, { recursive: true, mode: 0o700 });
   await atomicWriteFile(paths.configPath, JSON.stringify(config, null, 2) + '\n', 0o600);
-  console.log('Starter handlers configured. Review worker.yaml, then run cdeck worker trust. Video needs ffmpeg and a loopback narration server.');
+  console.log('Starter handlers configured. Review worker.yaml, then run cdeck worker trust. Video needs ffmpeg; narration uses macOS speech on Mac or a configured loopback speech server.');
 });
 program.command('starter-handler <kind>').description('Run a packaged handler under an active worker claim').action(async kind => runStarterHandler(kind));
 program.command('starter').description('Create a runnable quiz and queue a local narrated video').option('--dir <path>').option('--board <slug>').action(async opts => {
@@ -1183,7 +1277,7 @@ runnerCmd.command('configure <harness> <mode>').requiredOption('--model <model>'
   const settings = RunnerModelSettingsSchema.parse({ model: opts.model, ...(opts.reasoning ? { reasoning: opts.reasoning } : {}) });
   console.log(JSON.stringify(await configureRunnerMode({ harness: RunnerHarnessIdSchema.parse(harness), mode: RunnerModeSchema.parse(mode), ...settings, enable: Boolean(opts.enable) }), null, 2));
 });
-runnerCmd.command('capabilities').action(() => console.log(JSON.stringify({ codex: { version: '0.164.0', execution: 'disabled', compatibility: 'installed help checked', enforcement: 'native isolation validation required' }, 'claude-code': { execution: 'disabled', compatibility: 'documented flags', native: 'unverified' }, grok: { execution: 'disabled', reason: 'Installed binary and OS sandbox enforcement unverified. MCP and portable transfer remain available.' }, cursor: { discovery: 'bound user-hook evidence', canvas: 'unsupported direct API; use portable export' } }, null, 2)));
+runnerCmd.command('capabilities').action(() => console.log(JSON.stringify({ codex: { version: '0.164.0', execution: 'disabled', compatibility: 'installed help checked', enforcement: 'native isolation validation required' }, 'claude-code': { execution: 'disabled', compatibility: 'documented flags', native: 'unverified' }, grok: { execution: 'disabled', reason: 'Installed binary and OS sandbox enforcement unverified. MCP and portable transfer remain available.' }, cursor: { discovery: 'bound user-hook evidence', canvas: 'public cursor/canvas source projection; native discovery/reveal requires installed vendor support' } }, null, 2)));
 
 runnerCmd
   .command('trust')

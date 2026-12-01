@@ -10,6 +10,14 @@ import {
   generateContextPack,
   neutralizeUntrustedDelimiters,
   resolveWorkspace,
+  findLocalProject,
+  localHash,
+  enrolledSessionExternalRef,
+  spoolSessionLineage,
+  readLocalProject,
+  buildSessionDriftDigest,
+  checkEventRevisionCoverage,
+  type LocalProject,
   type ResolvedWorkspace,
 } from '@contextdeck/core';
 
@@ -355,6 +363,8 @@ function writeStdoutBounded(
 }
 
 export interface RunHookCliOptions {
+  /** User-local enrollment; never fall back to cwd, an env board, or another profile. */
+  profile?: string;
   /** Only enabled by the CLI entrypoint (`cdeck hook`) as a last-resort safeguard after deadline. */
   exitOnHardDeadline?: boolean;
   /** Injectable stdout stream for testing (defaults to `process.stdout`). */
@@ -393,6 +403,7 @@ export async function runHookCli(
   let deadlineTriggered = false;
   let stdoutWritePending = false;
   let stdoutErrorLogged = false;
+  let outputDelivered = false;
 
   const recordStdoutError = (err: Error) => {
     if (stdoutErrorLogged) return;
@@ -407,6 +418,7 @@ export async function runHookCli(
 
   const softTimer = setTimeout(() => {
     deadlineTriggered = true;
+    if (options.profile) process.stderr.write('[ContextDeck] Context delivery timed out; the session may be stale. Retrying at the next supported hook.\n');
     appendHookLogSync(
       resolvedDeckDir,
       rawHarness,
@@ -464,13 +476,15 @@ export async function runHookCli(
         'Hook stdout write timed out; keeping hard deadline timer armed',
       );
     }
-    return writeRes.ok && !deadlineTriggered;
+    const delivered = writeRes.ok && !deadlineTriggered;
+    outputDelivered ||= delivered;
+    return delivered;
   };
 
   try {
     // Best-effort deckDir lookup for logging early stdin errors
     try {
-      const fallbackWs = resolveHookWorkspaceFromCandidates(
+      const fallbackWs = options.profile ? null : resolveHookWorkspaceFromCandidates(
         [{ cwd: process.cwd(), explicitFromPayload: false }],
         env,
       );
@@ -488,6 +502,7 @@ export async function runHookCli(
     );
     const rawStdin = await readBoundedStdin(HOOK_MAX_STDIN_BYTES, stdinTimeout);
     if (deadlineTriggered || !rawStdin.trim()) {
+      if (options.profile && !deadlineTriggered) throw new Error('The delivery hook has no input payload.');
       return;
     }
 
@@ -495,6 +510,7 @@ export async function runHookCli(
     try {
       parsed = JSON.parse(rawStdin);
     } catch (err) {
+      if (options.profile) throw new Error('Invalid delivery hook JSON.');
       await appendHookLog(
         resolvedDeckDir,
         rawHarness,
@@ -505,13 +521,28 @@ export async function runHookCli(
     }
 
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      if (options.profile) throw new Error('Invalid delivery hook payload.');
       await appendHookLog(resolvedDeckDir, rawHarness, rawEvent, 'Hook stdin JSON must be an object');
       return;
     }
     const payload = parsed as Record<string, unknown>;
 
+    let enrollment: LocalProject | null = null;
+    if (options.profile) {
+      if (payload.hook_event_name !== rawEvent) throw new Error('Hook event does not match the installed delivery contract.');
+      const roots = rawHarness === 'cursor' ? payload.workspace_roots : [payload.cwd];
+      if (!Array.isArray(roots) || roots.length !== 1 || typeof roots[0] !== 'string' || !path.isAbsolute(roots[0])) throw new Error('Context delivery needs one explicit enrolled project.');
+      enrollment = findLocalProject(roots[0], { env });
+      const profile = enrollment?.profiles.find(p => p.harness === rawHarness && p.id === options.profile);
+      // User-scoped hooks run for unrelated projects too; those remain silent.
+      if (!enrollment || !profile) return;
+      if (profile.accountHash && (typeof payload.user_email !== 'string' || localHash(payload.user_email) !== profile.accountHash)) throw new Error('Context delivery account scope does not match.');
+    }
     const candidates = extractCandidateCwds(rawHarness, payload, env);
-    const resolvedMatch = resolveHookWorkspaceFromCandidates(candidates, env);
+    const resolvedMatch = enrollment ? {
+      workspace: { deckDir: enrollment.deckDir, projectRoot: enrollment.projectRoot, defaultBoard: enrollment.board, mode: 'global' as const, zeroFootprint: enrollment.zeroFootprint },
+      matchedCwd: enrollment.projectRoot,
+    } : resolveHookWorkspaceFromCandidates(candidates, env);
     if (!resolvedMatch) {
       return;
     }
@@ -525,11 +556,13 @@ export async function runHookCli(
       pointerPath: workspace.pointerPath,
     });
     if (!store.isInitialized()) {
+      if (enrollment) throw new Error('The enrolled board workspace is unavailable.');
       return;
     }
 
     const externalSessionId = extractExternalSessionId(rawHarness, payload);
     if (!externalSessionId) {
+      if (enrollment) throw new Error('The delivery hook has no native session identifier.');
       await appendHookLog(
         resolvedDeckDir,
         rawHarness,
@@ -539,7 +572,10 @@ export async function runHookCli(
       return;
     }
 
-    const externalRef = `${rawHarness}:${externalSessionId}`;
+    if (options.profile && (externalSessionId.length > 160 || /[\r\n]/.test(externalSessionId))) throw new Error('Unsupported native session identifier.');
+    const externalRef = enrollment
+      ? enrolledSessionExternalRef(enrollment, rawHarness, options.profile!, externalSessionId)
+      : `${rawHarness}:${externalSessionId}`;
     const now = new Date();
     const defaultTitle = formatDefaultHookSessionTitle(rawHarness, now);
     const maxLockWait = eventAction === 'end' ? HOOK_END_LOCK_WAIT_MS : HOOK_LOCK_WAIT_MS;
@@ -557,6 +593,65 @@ export async function runHookCli(
         `Skipped corrupt session ${filePath}: ${message}`,
       );
     };
+
+    if (enrollment && eventAction !== 'end') {
+      // Lazy registration makes setup useful to already-open sessions. A complete
+      // current pack also recovers after event-history gaps without inventing a digest.
+      const { session, boardSlug, snapshot, pendingAck, created } = await store.upsertHookSession({
+        externalRef, harness: rawHarness, defaultTitle, cwd: payloadCwd,
+        board: enrollment.board, maxWaitMs: remainingForLock, deferCursorCommit: true, onCorruptSession,
+      });
+      if (deadlineTriggered) return;
+      const spoolLineage = async () => {
+        if (rawHarness === 'codex' && !deadlineTriggered) await spoolSessionLineage(enrollment, options.profile!, externalSessionId, { env }).catch(() => appendHookLog(resolvedDeckDir, rawHarness, rawEvent, 'Session lineage queue unavailable; retrying at the next supported hook.'));
+      };
+      if (eventAction === 'sync' && session.lastSyncedRevision >= snapshot.config.revision) { await spoolLineage(); return; }
+      const sessionLine = `Your ContextDeck session id is ${session.id}; pass sessionId on ContextDeck tool calls (board: ${boardSlug}).`;
+      const budget = Math.max(500, HOOK_PACK_MAX_CHARS - sessionLine.length - 300);
+      let content = generateContextPack(snapshot, { includeUpdateProtocol: false, fullDecisionContent: true, maxChars: budget });
+      let acknowledge = generateContextPack(snapshot, { includeUpdateProtocol: false, fullDecisionContent: true, maxChars: budget + 1_000_000 }).length <= budget;
+      if (eventAction === 'sync' && !created) {
+        const events = await store.readEventsSince(boardSlug, session.lastSyncedRevision, snapshot.config.revision, { requireFile: true });
+        if (checkEventRevisionCoverage(events, session.lastSyncedRevision, snapshot.config.revision).complete) {
+          // Deliver the oldest complete revision groups first. Never acknowledge a
+          // revision whose changed entities were cut off by a character/line cap.
+          let deliveredRevision = session.lastSyncedRevision;
+          let digest = '';
+          for (const revision of [...new Set(events.map(e => e.revision))].sort((a, b) => a - b).slice(0, 8)) {
+            const page = events.filter(e => e.revision <= revision);
+            const result = buildSessionDriftDigest({ sessionId: session.id, lastSyncedRevision: session.lastSyncedRevision, currentRevision: revision, events: page, maxLines: page.length + 1 });
+            // Event labels identify a change but omit its actual decision content.
+            // Deliver the exact event-time state, never a newer snapshot under an
+            // older page revision. Do not acknowledge silently truncated summaries.
+            const decisions: string[] = [];
+            let complete = true;
+            for (const entry of result.digest.filter(e => e.kind.startsWith('decision.'))) {
+              const event = [...page].reverse().find(e => e.revision === entry.revision && e.entityId === entry.entityId && e.kind === entry.kind);
+              const after = event?.details?.after as Record<string, unknown> | undefined;
+              if (!after || typeof after.title !== 'string' || typeof after.summary !== 'string' || typeof after.status !== 'string') { complete = false; break; }
+              decisions.push(neutralizeUntrustedDelimiters(JSON.stringify({ id: entry.entityId, revision: entry.revision, status: after.status, title: after.title, summary: after.summary })));
+            }
+            const candidate = result.digestText + (decisions.length ? `\n${UNTRUSTED_BOARD_CONTENT_HEADER}\nDecision content at the listed revisions:\n${decisions.join('\n')}\n${UNTRUSTED_BOARD_CONTENT_FOOTER}` : '');
+            if (!complete || candidate.length > budget) break;
+            digest = candidate; deliveredRevision = revision;
+          }
+          acknowledge = deliveredRevision > session.lastSyncedRevision;
+          if (acknowledge) {
+            pendingAck.revision = deliveredRevision;
+            content = `[ContextDeck] Board ${boardSlug}: updates through rev ${deliveredRevision} (current rev ${snapshot.config.revision}).\n${digest}`;
+            if (deliveredRevision < snapshot.config.revision) content += '\nMore context is pending; delivery will continue at the next supported hook.';
+          }
+        }
+      }
+      if (!acknowledge) content += '\n[ContextDeck] This bounded preview is incomplete; this revision has NOT been acknowledged. Call board_get_brief for the remaining context.';
+      const current = readLocalProject(enrollment.projectRoot, { env });
+      if (!current || current.revision !== enrollment.revision) throw new Error('Context enrollment changed during delivery.');
+      if (await writeHookPayload(formatHookOutput(rawHarness, rawEvent, `${content}\n\n${sessionLine}`)) && acknowledge) {
+        await store.commitHookDelivery(pendingAck, { maxWaitMs: Math.max(50, Math.min(HOOK_LOCK_WAIT_MS, deadlineAt - Date.now())) });
+      }
+      await spoolLineage();
+      return;
+    }
 
     if (eventAction === 'start') {
       const { session, boardSlug, snapshot, pendingAck } = await store.upsertHookSession({
@@ -653,6 +748,13 @@ export async function runHookCli(
       rawEvent,
       err instanceof Error ? `${err.name}: ${err.message}` : String(err),
     );
+    if (options.profile && eventAction !== 'end' && !outputDelivered && !deadlineTriggered) {
+      // Fail open, but make unavailable context explicit. No cursor acknowledgment.
+      const message = '[ContextDeck] Current context is unavailable. This session may be stale; delivery will retry at the next supported hook.';
+      const output = JSON.parse(formatHookOutput(rawHarness, rawEvent, message));
+      if (rawHarness !== 'cursor') output.systemMessage = message;
+      await writeHookPayload(JSON.stringify(output));
+    }
   } finally {
     clearTimeout(softTimer);
     if (killTimer && !stdoutWritePending) {

@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import crypto from 'node:crypto';
+import { ENTITY_ID_REGEX } from './ids.js';
+import { CaptureSourceAuthorizationSchema, type CaptureSourceAuthorization } from './capture-authorization.js';
 const localHash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
 
 export const EvidenceSchema = z.object({
@@ -11,9 +13,11 @@ export const EvidenceSchema = z.object({
 }).strict();
 export const CaptureProvenanceSchema = z.object({
   harness: z.string().max(40), profile: z.string().max(80), sourceSession: z.string().max(160),
+  sessionId: z.string().regex(ENTITY_ID_REGEX).optional(),
   branch: z.string().max(160), parserVersion: z.string().max(80), extractorVersion: z.string().max(80),
   messageKey: z.string().regex(/^[a-f0-9]{64}$/), evidence: z.array(EvidenceSchema).min(1).max(4),
   settingsRevision: z.number().int().min(1),
+  sourceAuthorization: CaptureSourceAuthorizationSchema.optional(),
 }).strict();
 export type CaptureProvenance = z.infer<typeof CaptureProvenanceSchema>;
 export interface CaptureMessage {
@@ -24,6 +28,9 @@ export interface CaptureMessage {
 export interface CaptureCandidate {
   title: string; kind: 'decision' | 'question'; evidence: z.infer<typeof EvidenceSchema>[];
   messageId: string; authority: boolean; replacesTitle?: string;
+  candidateKey?: string; summary?: string; rationale?: string; tags?: string[];
+  supersedes?: { id: string; version: number };
+  conflictsWith?: string[];
 }
 const evidence = (m: CaptureMessage) => ({ messageId: m.id, sha256: localHash(m.text), start: 0, end: m.text.length, role: m.role, origin: m.origin, branch: m.branch, ...(m.promptId ? { promptId: m.promptId } : {}), ...(m.turnId ? { turnId: m.turnId } : {}), ...(m.generationId ? { generationId: m.generationId } : {}) });
 
@@ -124,7 +131,18 @@ export type OpenQuestion = z.infer<typeof OpenQuestionSchema>;
 export interface CaptureBatch {
   stream: string; sourceIdentity: string; parserVersion: string; harness: string; profile: string;
   session: string; messages: CaptureMessage[];
+  /** Adapter-owned enrollment evidence; does not change source role or origin. */
+  sourceAuthorization?: CaptureSourceAuthorization;
+  /** Adapter-owned canonical session link; never supplied by extraction output. */
+  sessionExternalRef?: string;
   /** Native adapter supplies only terminal, fully witnessed ranges. No later reclassification. */
   finalizedNative?: boolean;
   nativeState?: import('./native-parser.js').NativeState;
+}
+
+/** Stable receipt identity, shared by publication and read-only archive validation. */
+export function captureMessageHashes(batch: CaptureBatch, finalized: boolean): string[] {
+  return batch.messages.map(m => localHash(JSON.stringify(finalized
+    ? [m.id, m.role, m.text, m.branch, m.origin, m.turnId, m.promptId, m.generationId]
+    : [m.id, m.role, m.text, m.branch])));
 }

@@ -67,5 +67,7 @@ export async function validateNativeObserverProfile(root: string, profile: strin
   if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.mode & 0o077 || stat.uid !== process.getuid?.() || stat.size > 1024 * 1024) throw new SecurityError('Unsafe native observer configuration.');
   let hooks: unknown;
   try { hooks = JSON.parse(await fs.readFile(file, 'utf8')); } catch { throw new SecurityError('Invalid native observer configuration.'); }
-  if (!isDeepStrictEqual(hooks, generatedCaptureHooks('codex', profile))) throw new SecurityError('Native profile requires exactly the generated ContextDeck observer hooks.');
+  // Preserve already-enrolled capture-only profiles. Explicit re-enrollment can
+  // upgrade this recognized document; the launch receipt still checks hooksHash.
+  if (!isDeepStrictEqual(hooks, generatedCaptureHooks('codex', profile)) && !isDeepStrictEqual(hooks, generatedCaptureHooks('codex', profile, true))) throw new SecurityError('Native profile requires exactly the generated ContextDeck observer hooks.');
 }

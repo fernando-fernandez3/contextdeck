@@ -91,7 +91,7 @@ it('exports hostile content as inert text without runtime paths or authority', a
   const html = exportPortableSnapshot(await store.getSnapshot('main'));
   expect(html).not.toContain('<script>'); expect(html).not.toContain('<img '); expect(html).not.toContain(root);
   expect(html).toContain('&lt;script&gt;'); expect(html).toContain("default-src 'none'");
-  expect(EXTERNAL_SURFACES.find(s => s.id === 'cursor-canvas')?.capability).toBe('unsupported');
+  expect(EXTERNAL_SURFACES.find(s => s.id === 'cursor-canvas')?.capability).toBe('native-source');
  } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 

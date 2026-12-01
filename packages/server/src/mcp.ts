@@ -29,6 +29,7 @@ import {
   type WatchOptions,
 } from '@contextdeck/core';
 import { validateMcpMediaSourcePath } from './security.js';
+import { ScopedMcpStore } from './scoped-mcp.js';
 
 const MCP_MAX_BRIEF_CHARS = 200 * 1024; // 200 KB (E2 amended)
 const MCP_MAX_TEXT_CHARS = 20 * 1024; // 20 KB (E2 amended)
@@ -56,7 +57,8 @@ export function createContextDeckMcpServer(
 
   const { defaultBoard, onMutate, env, homeDir } = options;
   const maxMediaBytes = options.maxMediaBytes ?? store.maxMediaBytes;
-  const enableResourceSubscriptions = options.enableResourceSubscriptions ?? true;
+  const scope = store instanceof ScopedMcpStore ? store : undefined;
+  const enableResourceSubscriptions = scope ? false : (options.enableResourceSubscriptions ?? true);
 
   const server = new McpServer(
     {
@@ -76,6 +78,14 @@ export function createContextDeckMcpServer(
       },
     },
   );
+  const registerTool: typeof server.registerTool = (name, config, callback) => {
+    // Keep the SDK's schema/callback pairing; the wrapper only supplies the
+    // enrollment boundary around the already schema-validated invocation.
+    const invoke = callback as (...args: any[]) => any;
+    return server.registerTool(name, config, ((...args: any[]) => scope
+      ? scope.runRequest(name, args[0] ?? {}, async () => invoke(...args))
+      : invoke(...args)) as typeof callback);
+  };
 
   if (enableResourceSubscriptions) {
     const subscribedUris = new Set<string>();
@@ -98,6 +108,7 @@ export function createContextDeckMcpServer(
 
   // D4 / D9 / AC6.1: Never auto-initialize a workspace. Default to the session's bound board when sessionId is passed.
   const resolveSlug = async (board?: string, sessionId?: string | null) => {
+    if (scope) return scope.scope.board; // Request policy validates every override and session.
     if (board !== undefined && board !== '') {
       return store.resolveBoardSlug(board);
     }
@@ -110,7 +121,7 @@ export function createContextDeckMcpServer(
     return store.resolveBoardSlug(defaultBoard);
   };
 
-  server.registerTool(
+  registerTool(
     'board_list',
     {
       title: 'List ContextDeck Boards',
@@ -118,8 +129,8 @@ export function createContextDeckMcpServer(
       inputSchema: z.object({}).strict(),
     },
     async () => {
-      const boards = await store.listBoards();
-      const def = boards.length > 0 ? await store.getDefaultBoardSlug() : null;
+      const boards = scope ? [(await store.getSnapshot(scope.scope.board)).config] : await store.listBoards();
+      const def = scope ? scope.scope.board : boards.length > 0 ? await store.getDefaultBoardSlug() : null;
       return {
         content: [
           {
@@ -131,7 +142,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'board_get_brief',
     {
       title: 'Get Shared Context Brief',
@@ -175,7 +186,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'board_update_brief',
     {
       title: 'Update Living Brief',
@@ -237,7 +248,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'board_check_drift',
     {
       title: 'Check Session Drift & Stale Artifacts',
@@ -259,7 +270,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'session_register',
     {
       title: 'Register Agent Session',
@@ -304,7 +315,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'session_update',
     {
       title: 'Update Agent Session',
@@ -335,7 +346,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'decision_record',
     {
       title: 'Record Architectural / Project Decision',
@@ -371,7 +382,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'task_upsert',
     {
       title: 'Create or Update Kanban Task',
@@ -407,7 +418,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'diagram_upsert',
     {
       title: 'Create or Update Visual Diagram',
@@ -449,7 +460,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'media_attach',
     {
       title: 'Attach Media, Video, or Reference Doc',
@@ -509,7 +520,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'media_update',
     {
       title: 'Update Media Artifact (New Immutable Version)',
@@ -578,7 +589,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'quiz_create',
     {
       title: 'Create Interactive Knowledge-Check Quiz',
@@ -611,7 +622,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'quiz_update',
     {
       title: 'Update Quiz (Preserves Attempts)',
@@ -653,7 +664,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'artifact_confirm',
     {
       title: 'Confirm Stale Artifact Still Accurate (Agent)',
@@ -718,7 +729,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'job_list',
     {
       title: 'List Refresh Jobs',
@@ -734,14 +745,14 @@ export function createContextDeckMcpServer(
     },
     async ({ board, sessionId, status, artifactType }) => {
       const slug = await resolveSlug(board, sessionId);
-      const jobs = await store.listJobs(slug, { status, artifactType });
+      const jobs = scope ? (await store.getSnapshot(slug)).jobs.filter(job => (!status || job.status === status) && (!artifactType || job.artifactType === artifactType)) : await store.listJobs(slug, { status, artifactType });
       return {
         content: [{ type: 'text', text: JSON.stringify(redactJobsLeases(jobs), null, 2) }],
       };
     },
   );
 
-  server.registerTool(
+  registerTool(
     'job_claim',
     {
       title: 'Claim Refresh Job (Atomic Lease)',
@@ -780,7 +791,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'job_renew',
     {
       title: 'Renew Refresh Job Lease',
@@ -814,7 +825,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'job_release',
     {
       title: 'Release Refresh Job Lease',
@@ -849,7 +860,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'job_complete',
     {
       title: 'Complete Refresh Job',
@@ -883,6 +894,8 @@ export function createContextDeckMcpServer(
     },
   );
 
+  const scopedResource = <T>(operation: () => Promise<T>) => scope ? scope.runRequest('resource', {}, operation) : operation();
+
   server.registerResource(
     'context-brief',
     'contextdeck://brief',
@@ -891,7 +904,7 @@ export function createContextDeckMcpServer(
       description: 'Live Markdown context pack for the active ContextDeck board.',
       mimeType: 'text/markdown',
     },
-    async (uri) => {
+    async (uri) => scopedResource(async () => {
       const slug = await resolveSlug();
       const snapshot = await store.getSnapshot(slug);
       return {
@@ -903,7 +916,7 @@ export function createContextDeckMcpServer(
           },
         ],
       };
-    },
+    }),
   );
 
   server.registerResource(
@@ -914,7 +927,7 @@ export function createContextDeckMcpServer(
       description: 'Complete JSON snapshot including drift & staleness report.',
       mimeType: 'application/json',
     },
-    async (uri) => {
+    async (uri) => scopedResource(async () => {
       const slug = await resolveSlug();
       const snapshot = await store.getSnapshot(slug);
       return {
@@ -926,10 +939,10 @@ export function createContextDeckMcpServer(
           },
         ],
       };
-    },
+    }),
   );
 
-  server.registerTool(
+  registerTool(
     'annotation_list',
     {
       title: 'List Human Annotations & Change Requests',
@@ -943,7 +956,7 @@ export function createContextDeckMcpServer(
     },
     async ({ board, sessionId, status }) => {
       const slug = await resolveSlug(board, sessionId);
-      const list = await store.listAnnotations(slug);
+      const list = scope ? (await store.getSnapshot(slug)).annotations : await store.listAnnotations(slug);
       const filtered = status ? list.filter((a) => a.status === status) : list;
       return {
         content: [{ type: 'text', text: JSON.stringify(filtered, null, 2) }],
@@ -951,7 +964,7 @@ export function createContextDeckMcpServer(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'annotation_resolve',
     {
       title: 'Reply to or Resolve a Human Annotation',
@@ -995,7 +1008,7 @@ export function attachMcpResourceWatcher(
   store: ContextDeckStore,
   options: Omit<WatchOptions, 'scope'> = {},
 ) {
-  if (!store.isInitialized()) return null;
+  if (store instanceof ScopedMcpStore || !store.isInitialized()) return null;
   const subscribedUris = subscribedUrisByServer.get(server);
 
   return store.watch(

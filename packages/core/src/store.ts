@@ -1,6 +1,8 @@
-import { explicitDecisionTopic, capturedChoicesConflict } from './capture-domain.js';
+import { explicitDecisionTopic, capturedChoicesConflict, captureMessageHashes } from './capture-domain.js';
+import { semanticCaptureInput, validateSemanticCapture, type SemanticCaptureReceipt } from './semantic-capture.js';
 import { artifactDecisionReferences, evaluateArtifactCoverage, type CoverageNotice } from './coverage.js';
 import { extractCaptureCandidates, OpenQuestionSchema, type CaptureBatch, type CaptureProvenance, type OpenQuestion } from './capture-domain.js';
+import { captureAuthorizationGuard } from './capture-authorization.js';
 import { readLocalProject } from './local-projects.js';
 import { assertDecisionVersion, decisionIdentity } from './decision-domain.js';
 import crypto from 'node:crypto';
@@ -1553,6 +1555,9 @@ export class ContextDeckStore {
    *   stage temp files (fsync) -> write .runtime/txn.json -> rename/link entities
    *   -> append events + fdatasync -> atomically write board.yaml LAST -> delete txn.json.
    */
+  /** Optional adapter policy, checked inside the canonical mutation/cursor lock. */
+  protected async validateBoardAccess(_slug: string, _config: BoardConfig): Promise<void> {}
+
   public async mutate<T>(
     boardSlug: string | undefined,
     actor: Actor,
@@ -1575,6 +1580,7 @@ export class ContextDeckStore {
         const slug = await this.resolveBoardSlug(boardSlug);
         const boardDir = this.boardPath(slug);
         const initialConfig = await this.readBoardConfig(slug);
+        await this.validateBoardAccess(slug, initialConfig);
         const eventsPath = await this.safeBoardFilePath(slug, 'events.jsonl');
         const boardYamlPath = await this.safeBoardFilePath(slug, 'board.yaml');
 
@@ -3912,7 +3918,7 @@ export class ContextDeckStore {
       const txnAfter = await this.txnJournalExists(txnPath);
       if (!txnAfter) {
         const configAfter = await this.readBoardConfig(validSlug);
-        if (configAfter.revision === snapshot.config.revision) {
+        if (configAfter.id === snapshot.config.id && configAfter.revision === snapshot.config.revision) {
           return snapshot;
         }
       }
@@ -3972,7 +3978,7 @@ export class ContextDeckStore {
       const txnAfter = await this.txnJournalExists(txnPath);
       if (!txnAfter) {
         const configAfter = await this.readBoardConfig(slug);
-        if (configAfter.revision === snapshot.config.revision) {
+        if (configAfter.id === snapshot.config.id && configAfter.revision === snapshot.config.revision) {
           return snapshot;
         }
       }
@@ -5338,6 +5344,52 @@ export class ContextDeckStore {
     return this.mutate(targetBoard, actor, (tx) => this.registerSessionUnlocked(tx, input));
   }
 
+  /** Lifecycle presence never establishes delivery or human-input authority. */
+  public async observeSessionLifecycle(board: string, input: { harness: string; externalRef: string; title: string }): Promise<void> {
+    await this.mutate(board, { type: 'agent', harness: input.harness }, async tx => {
+      const sessions = await this.listAllRawSessions();
+      const existing = sessions.find(s => s.externalRef === input.externalRef && s.harness === input.harness);
+      if (!existing) {
+        const registration = { ...input, source: 'discovered' as const, lastSyncedRevision: 0 };
+        await this.registerSessionUnlocked(tx, registration);
+        return;
+      }
+      if (existing.board !== tx.slug) throw new ConflictError('Lifecycle session was rebound to another board. Re-enroll explicitly before routing here.');
+      if (existing.status === 'idle' || existing.status === 'paused') await this.updateSessionUnlocked(tx, existing.id, { status: 'active' });
+      const cursor = await this.readSessionCursor(existing.id);
+      tx.onAfterCommit(() => this.writeSessionCursor({ sessionId: existing.id, syncedRevisions: cursor?.syncedRevisions ?? {}, lastActiveAt: nowIso(), ...(cursor?.lastCursorInjectAt ? { lastCursorInjectAt: cursor.lastCursorInjectAt } : {}) }));
+    });
+  }
+
+  /** Reconcile observed native ancestry without registering sessions or moving cursors. */
+  public async reconcileSessionLineage(board: string, input: { childRef: string; parentRef: string | null; relationship: 'root' | 'fork' | 'subagent' }): Promise<'linked' | 'root' | 'pending'> {
+    return this.mutate(board, { type: 'agent', harness: 'codex' }, async tx => {
+      if (!input.childRef.startsWith('codex:enrolled:') || (input.parentRef !== null && !input.parentRef.startsWith('codex:enrolled:')) || (input.relationship === 'root') !== (input.parentRef === null)) throw new ValidationError('Invalid enrolled lineage references.');
+      const sessions = await this.listAllRawSessions();
+      const child = sessions.find(s => s.harness === 'codex' && s.externalRef === input.childRef);
+      const parent = input.parentRef ? sessions.find(s => s.harness === 'codex' && s.externalRef === input.parentRef) : null;
+      if (!child || (input.parentRef && !parent)) return 'pending';
+      if (child.board !== tx.slug || (parent && parent.board !== tx.slug)) throw new ConflictError('Lineage sessions no longer belong to the enrolled board.');
+      if (!parent) {
+        if (child.parentSessionId) throw new ConflictError('Observed root conflicts with an existing parent link.');
+        return 'root';
+      }
+      if (child.parentSessionId && child.parentSessionId !== parent.id) throw new ConflictError('Observed ancestry conflicts with the existing parent link. Review it without overwriting.');
+      const seen = new Set([child.id]);
+      let ancestor: typeof parent | undefined = parent;
+      while (ancestor) {
+        if (seen.has(ancestor.id)) throw new ConflictError('Observed ancestry would create a session cycle.');
+        seen.add(ancestor.id);
+        if (!ancestor.parentSessionId) break;
+        ancestor = sessions.find(s => s.id === ancestor!.parentSessionId);
+        if (!ancestor || ancestor.board !== tx.slug) throw new ConflictError('Existing ancestry is missing or crosses boards.');
+      }
+      if (child.parentSessionId === parent.id) return 'linked';
+      await this.updateSessionUnlocked(tx, child.id, { parentSessionId: parent.id, branchReason: input.relationship === 'fork' ? 'Codex fork from verified enrolled thread' : 'Codex subagent of verified enrolled thread' });
+      return 'linked';
+    });
+  }
+
   public async updateSession(
     boardSlug: string | undefined,
     sessionId: string,
@@ -5423,6 +5475,7 @@ export class ContextDeckStore {
 
         const slug = boardSlug ? validateBoardSlug(boardSlug) : validateBoardSlug(existing.board);
         const config = await this.readBoardConfig(slug);
+        await this.validateBoardAccess(slug, config);
         const existingCursor = await this.readSessionCursor(existing.id);
 
         const currentRevision = config.revision;
@@ -5612,6 +5665,8 @@ export class ContextDeckStore {
     externalRef: string;
     harness: string;
     defaultTitle: string;
+    /** An enrolled profile binds delivery to this board, independently of cwd routing. */
+    board?: string;
     cwd?: string;
     maxWaitMs?: number;
     deferCursorCommit?: boolean;
@@ -5639,6 +5694,7 @@ export class ContextDeckStore {
         }
         const defaultBoard = await this.getDefaultBoardSlug();
         const existingBoardsSet = new Set(boards.map((b) => b.slug));
+        if (params.board && !existingBoardsSet.has(params.board)) throw new NotFoundError('The enrolled delivery board no longer exists.');
 
         const allRaw = await this.listAllRawSessions({ skipCorrupt: true, onCorrupt });
         const existing = allRaw.find((s) =>
@@ -5650,9 +5706,9 @@ export class ContextDeckStore {
         let resolvedBoardSlug: string;
 
         if (existing) {
-          resolvedBoardSlug = existingBoardsSet.has(existing.board)
+          resolvedBoardSlug = params.board ?? (existingBoardsSet.has(existing.board)
             ? existing.board
-            : routeBoardForCwd(boards, params.cwd, this.projectRoot, defaultBoard);
+            : routeBoardForCwd(boards, params.cwd, this.projectRoot, defaultBoard));
           nextMeta = SessionMetadataSchema.parse({
             id: existing.id,
             title: existing.title,
@@ -5684,7 +5740,7 @@ export class ContextDeckStore {
           }
         } else {
           wasCreated = true;
-          resolvedBoardSlug = routeBoardForCwd(boards, params.cwd, this.projectRoot, defaultBoard);
+          resolvedBoardSlug = params.board ?? routeBoardForCwd(boards, params.cwd, this.projectRoot, defaultBoard);
           nextMeta = SessionMetadataSchema.parse({
             id: shortId('sess'),
             title: params.defaultTitle,
@@ -6134,57 +6190,130 @@ export class ContextDeckStore {
 
   /** Commit normalized, verified messages, entities and receipt under the existing journal lock.
    * The caller must be the trusted parser or direct human ingest adapter, never model output. */
-  public async commitCapture(boardSlug: string | undefined, batch: CaptureBatch, revalidate: () => Promise<void> = async () => {}): Promise<{ decisions: Decision[]; questions: OpenQuestion[]; replay: boolean }> {
+  public async commitSemanticCapture(boardSlug: string | undefined, batch: CaptureBatch, receipt: SemanticCaptureReceipt, revalidate: () => Promise<void> = async () => {}): Promise<{ decisions: Decision[]; questions: OpenQuestion[]; replay: boolean }> {
+    semanticCaptureInput(batch, [], receipt.input.startIndex); // Enforce range/identity limits before entering the lock.
+    return this.commitCapture(boardSlug, batch, revalidate, receipt);
+  }
+
+  /** Read only a progress hint; the transaction rechecks the full source prefix. */
+  public async semanticCaptureConsumedCount(boardSlug: string, stream: string): Promise<number> {
+    const key = crypto.createHash('sha256').update(stream).digest('hex');
+    const raw = await readFileStrict(await this.safeBoardFilePath(boardSlug, 'captures', `cursor_${key}.json`));
+    if (!raw) return 0;
+    const receipt = JSON.parse(raw);
+    if (!receipt.semantic || !Array.isArray(receipt.hashes)) throw new ConflictError('An existing stream cannot change to semantic extraction.');
+    return receipt.hashes.length;
+  }
+
+  /** Archive only an already retired stream. This never creates a receipt, advances
+   * consumption, or mutates decisions. Keep publication inside the receipt lock. */
+  public async withCaptureArchiveGuard<T>(boardSlug: string, batch: CaptureBatch, disposition: 'processed' | 'ignored', publish: () => Promise<T>): Promise<T> {
+    return this.withCaptureReceiptGuard(boardSlug, batch, disposition === 'processed' ? 'consumed' : 'absent', publish);
+  }
+
+  /** Neutral read-only guard for immutable evidence publication as well as archive. */
+  public async withCaptureReceiptGuard<T>(boardSlug: string, batch: CaptureBatch, expected: 'consumed' | 'absent', publish: () => Promise<T>): Promise<T> {
+    batch = structuredClone(batch);
+    return withWorkspaceLock(this.runtimeDir, async assertActive => {
+      const key = crypto.createHash('sha256').update(batch.stream).digest('hex');
+      const raw = await readFileStrict(await this.safeBoardFilePath(boardSlug, 'captures', `cursor_${key}.json`));
+      if (expected === 'absent') {
+        if (raw !== null) throw new ConflictError('Observation already has a capture receipt. Review its retained evidence.');
+      } else {
+        if (!raw) throw new ConflictError('Completed observation has no capture receipt. Retained evidence cannot be archived.');
+        const previous = JSON.parse(raw);
+        if (previous.sourceAuthorization !== undefined && JSON.stringify(previous.sourceAuthorization) !== JSON.stringify(batch.sourceAuthorization)) throw new ConflictError('Capture source authorization changed. Retained evidence cannot be archived.');
+        const hashes = captureMessageHashes(batch, true);
+        if (previous.semantic !== true || Boolean(previous.finalizedNative) !== Boolean(batch.finalizedNative)
+          || previous.sourceIdentity !== batch.sourceIdentity
+          || (previous.sessionExternalRef !== undefined && previous.sessionExternalRef !== batch.sessionExternalRef)
+          || !Array.isArray(previous.hashes) || JSON.stringify(previous.hashes) !== JSON.stringify(hashes)
+          || !Array.isArray(previous.handledIds) || batch.messages.some(m => !previous.handledIds.includes(m.id))) {
+          throw new ConflictError('Capture receipt does not fully match the completed observation. Retained evidence cannot be archived.');
+        }
+      }
+      assertActive();
+      return publish();
+    }, this.deckDir);
+  }
+
+  public async commitCapture(boardSlug: string | undefined, batch: CaptureBatch, revalidate: () => Promise<void> = async () => {}, semantic?: SemanticCaptureReceipt): Promise<{ decisions: Decision[]; questions: OpenQuestion[]; replay: boolean }> {
+    const verifyAuthorization = captureAuthorizationGuard(batch, this.deckDir, boardSlug);
+    batch = structuredClone(batch);
+    if (semantic) { semantic = structuredClone(semantic); semanticCaptureInput(batch, [], semantic.input.startIndex); }
     if (batch.messages.length > 20000) throw new ValidationError('Capture range is too large.');
     const streamKey = crypto.createHash('sha256').update(batch.stream).digest('hex');
-    const candidates = extractCaptureCandidates(batch.messages);
-    const hashes = batch.messages.map(m => crypto.createHash('sha256').update(JSON.stringify(batch.finalizedNative
-      ? [m.id, m.role, m.text, m.branch, m.origin, m.turnId, m.promptId, m.generationId]
-      : [m.id, m.role, m.text, m.branch])).digest('hex'));
+    const candidates = semantic ? validateSemanticCapture(batch, semantic) : extractCaptureCandidates(batch.messages);
+    const finalized = batch.finalizedNative || Boolean(semantic);
+    const hashes = captureMessageHashes(batch, finalized);
     return this.mutate(boardSlug, { type: 'system', harness: 'capture' }, async tx => {
+      await verifyAuthorization(tx.slug);
       await revalidate();
       const cursorPath = await this.safeBoardFilePath(tx.slug, 'captures', `cursor_${streamKey}.json`);
       const raw = await readFileStrict(cursorPath);
-      const previous = raw ? JSON.parse(raw) as { sourceIdentity: string; hashes: string[]; decisionIds: string[]; handledIds?: string[]; finalizedNative?: boolean; nativeState?: CaptureBatch['nativeState'] } : null;
+      const previous = raw ? JSON.parse(raw) as { sourceIdentity: string; sourceAuthorization?: CaptureBatch['sourceAuthorization']; sessionExternalRef?: string; hashes: string[]; decisionIds: string[]; handledIds?: string[]; finalizedNative?: boolean; semantic?: boolean; nativeState?: CaptureBatch['nativeState'] } : null;
+      if (previous && JSON.stringify(previous.sourceAuthorization) !== JSON.stringify(batch.sourceAuthorization)) throw new ConflictError('Capture source authorization cannot change for a consumed stream.');
+      if (previous?.sessionExternalRef && previous.sessionExternalRef !== batch.sessionExternalRef) throw new ConflictError('Capture session identity changed.');
       if (previous && Boolean(previous.finalizedNative) !== Boolean(batch.finalizedNative)) throw new ConflictError('Capture receipt mode cannot change.');
+      if (previous && Boolean(previous.semantic) !== Boolean(semantic)) throw new ConflictError('Capture extraction mode cannot change for an existing stream.');
       if (previous && (previous.sourceIdentity !== batch.sourceIdentity || previous.hashes.length > hashes.length || previous.hashes.some((hash, index) => hashes[index] !== hash))) {
         throw new ConflictError('Capture source was replaced, truncated or rewritten. Cursor not advanced.');
       }
       const consumed = previous?.hashes.length ?? 0;
+      if (semantic && semantic.input.startIndex > consumed) throw new ConflictError('Semantic source window skips unconsumed messages.');
       const handledIds = previous?.handledIds ?? [];
       const pendingCandidates = candidates.filter(c => !handledIds.includes(c.messageId));
       if (consumed === hashes.length && previous && !pendingCandidates.length && JSON.stringify(previous.nativeState) === JSON.stringify(batch.nativeState)) return { decisions: [], questions: [], replay: true };
       const existing = await this.listDecisions(tx.slug);
+      if (semantic && JSON.stringify(semanticCaptureInput(batch, existing, semantic.input.startIndex).decisions) !== JSON.stringify(semantic.input.decisions)) throw new ConflictError('Semantic accepted context changed. Re-extract against current decisions.');
+      // Resolve under the same transaction as capture publication. Capturing a
+      // message does not acknowledge delivered context or replace session metadata.
+      let captureSessionId: string | undefined;
+      if (batch.sessionExternalRef) {
+        if (batch.sessionExternalRef !== `${batch.harness}:enrolled:${batch.sessionExternalRef.split(':').at(-1)}` || !/^[a-f0-9]{64}$/.test(batch.sessionExternalRef.split(':').at(-1)!)) throw new ValidationError('Invalid enrolled capture session identity.');
+        const session = await this.findSessionByExternalRef(batch.sessionExternalRef, batch.harness);
+        if (session && session.board !== tx.slug) throw new ConflictError('Captured session belongs to another board. Restore its binding before retrying.');
+        captureSessionId = session?.id ?? (await this.registerSessionUnlocked(tx, {
+          title: `${batch.harness} captured session`, harness: batch.harness,
+          externalRef: batch.sessionExternalRef, lastSyncedRevision: 0,
+        })).id;
+      }
+      const captureActor = captureSessionId ? { ...tx.actor, sessionId: captureSessionId } : tx.actor;
       const decisions: Decision[] = []; const questions: OpenQuestion[] = [];
       for (const candidate of pendingCandidates) {
-        const messageKey = crypto.createHash('sha256').update(`${batch.stream}:${candidate.messageId}`).digest('hex');
+        const messageKey = crypto.createHash('sha256').update(`${batch.stream}:${candidate.candidateKey ?? candidate.messageId}`).digest('hex');
         const provenance: CaptureProvenance = {
           harness: batch.harness, profile: batch.profile, sourceSession: crypto.createHash('sha256').update(batch.session).digest('hex'),
-          branch: batch.messages.find(m => m.id === candidate.messageId)!.branch, parserVersion: batch.parserVersion, extractorVersion: 'commitment-grammar-v2', messageKey,
+          ...(captureSessionId ? { sessionId: captureSessionId } : {}),
+          branch: batch.messages.find(m => m.id === candidate.messageId)!.branch, parserVersion: batch.parserVersion, extractorVersion: semantic?.extractorVersion ?? 'commitment-grammar-v2', messageKey,
           evidence: candidate.evidence, settingsRevision: tx.initialConfig.revision,
+          ...(batch.sourceAuthorization ? { sourceAuthorization: batch.sourceAuthorization } : {}),
         };
         if (candidate.kind === 'question') {
           const question = OpenQuestionSchema.parse({ id: `question_${messageKey.slice(0, 32)}`, title: candidate.title, version: 1, provenance });
           tx.stageFile(await this.safeBoardFilePath(tx.slug, 'questions', `${question.id}.json`), JSON.stringify(question) + '\n', { noClobber: true });
-          tx.addEvent({ kind: 'question.captured', entityId: question.id, summary: question.title });
+          tx.addEvent({ kind: 'question.captured', entityId: question.id, summary: question.title, actor: captureActor });
           questions.push(question); continue;
         }
         const normalizedTitle = (title: string) => title.toLowerCase().replace(/^(use|adopt|choose) /, '').replace(/[.!]$/, '');
-        const target = candidate.replacesTitle ? existing.find(d => normalizedTitle(d.title) === normalizedTitle(candidate.replacesTitle!)) : undefined;
+        const target = candidate.supersedes ? existing.find(d => d.id === candidate.supersedes!.id) : candidate.replacesTitle ? existing.find(d => normalizedTitle(d.title) === normalizedTitle(candidate.replacesTitle!)) : undefined;
+        if (candidate.supersedes && (!target || target.status !== 'accepted' || (target.version ?? 1) !== candidate.supersedes.version)) throw new ConflictError('Semantic supersession target changed. Re-extract against current accepted context.');
         const topic = explicitDecisionTopic(candidate.title);
         const sameTopicConflicts = topic ? existing.filter(d => d.status === 'accepted' && explicitDecisionTopic(d.title)?.topic === topic.topic && capturedChoicesConflict(explicitDecisionTopic(d.title)!.choice, topic.choice)).map(d => d.id) : [];
-        const conflicts = candidate.replacesTitle && (!target || target.status !== 'accepted') ? existing.filter(d => d.status === 'accepted').map(d => d.id) : candidate.replacesTitle ? [] : sameTopicConflicts;
+        const inferredConflicts = candidate.replacesTitle && (!target || target.status !== 'accepted') ? existing.filter(d => d.status === 'accepted').map(d => d.id) : candidate.replacesTitle || candidate.supersedes ? [] : sameTopicConflicts;
+        const conflicts = [...new Set([...inferredConflicts, ...(candidate.conflictsWith ?? [])])];
         const decision = await this.recordDecisionUnlocked(tx, {
           id: `dec_capture_${messageKey.slice(0, 32)}`, title: candidate.title,
-          ...(topic ? { tags: [topic.topic] } : {}),
+          ...(candidate.tags ? { tags: candidate.tags } : topic ? { tags: [topic.topic] } : {}),
+          ...(candidate.summary !== undefined ? { summary: candidate.summary, rationale: candidate.rationale } : {}),
           status: candidate.authority && tx.initialConfig.automaticallyAcceptCapturedDecisions && !conflicts.length && (!candidate.replacesTitle || target) ? 'accepted' : 'proposed',
           ...(target?.status === 'accepted' ? { supersedes: target.id, expectedSupersedesVersion: target.version ?? 1 } : {}),
-        }, undefined, existing, { provenance, ...(conflicts.length ? { conflictsWith: conflicts } : {}) });
+        }, captureActor, existing, { provenance, ...(conflicts.length ? { conflictsWith: conflicts } : {}) });
         decisions.push(decision);
       }
-      const receipt = { sourceIdentity: batch.sourceIdentity, hashes, ...(batch.finalizedNative ? { finalizedNative: true, nativeState: batch.nativeState } : {}), handledIds: batch.finalizedNative ? batch.messages.map(m => m.id) : [...handledIds, ...pendingCandidates.map(c => c.messageId)], decisionIds: [...(previous?.decisionIds ?? []), ...decisions.map(d => d.id)] };
-      tx.stageFile(cursorPath, JSON.stringify(receipt) + '\n');
-      tx.addEvent({ kind: 'capture.received', summary: `Captured ${decisions.length} decisions and ${questions.length} questions`, details: { streamKey, from: consumed, to: hashes.length, parserVersion: batch.parserVersion, decisionIds: decisions.map(d => d.id), questionIds: questions.map(q => q.id) } });
+      const receipt = { sourceIdentity: batch.sourceIdentity, ...(batch.sessionExternalRef ? { sessionExternalRef: batch.sessionExternalRef } : {}), hashes, ...(batch.finalizedNative ? { finalizedNative: true, nativeState: batch.nativeState } : {}), ...(semantic ? { semantic: true, inputHash: semantic.inputHash, extractorVersion: semantic.extractorVersion, selection: semantic.selection } : {}), handledIds: finalized ? batch.messages.map(m => m.id) : [...handledIds, ...pendingCandidates.map(c => c.messageId)], decisionIds: [...(previous?.decisionIds ?? []), ...decisions.map(d => d.id)] };
+      tx.stageFile(cursorPath, JSON.stringify({ ...receipt, ...(batch.sourceAuthorization ? { sourceAuthorization: batch.sourceAuthorization } : {}) }) + '\n');
+      tx.addEvent({ kind: 'capture.received', actor: captureActor, summary: `Captured ${decisions.length} decisions and ${questions.length} questions`, details: { streamKey, from: consumed, to: hashes.length, parserVersion: batch.parserVersion, decisionIds: decisions.map(d => d.id), questionIds: questions.map(q => q.id) } });
       return { decisions, questions, replay: false };
     });
   }

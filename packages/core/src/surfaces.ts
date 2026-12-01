@@ -2,12 +2,12 @@ import crypto from 'node:crypto';
 import type { BoardSnapshot } from './schemas.js';
 export interface ExternalSurfaceAdapter {
   id: string;
-  capability: 'portable-export' | 'unsupported';
+  capability: 'portable-export' | 'native-source' | 'unsupported';
   reason: string;
 }
 export const EXTERNAL_SURFACES: ExternalSurfaceAdapter[] = [
   { id: 'portable', capability: 'portable-export', reason: 'Download a read-only HTML snapshot for sharing or manual import.' },
-  { id: 'cursor-canvas', capability: 'unsupported', reason: 'No verified public Canvas create or update API. Use portable export.' },
+  { id: 'cursor-canvas', capability: 'native-source', reason: 'Generate revisioned .canvas.tsx source for the public cursor/canvas SDK. Native opening and discovery depend on the installed Cursor version; no automatic reveal API is assumed.' },
 ];
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 /** Fixed template, no scripts/remote media or command authority. Snapshot contains only canonical content. */

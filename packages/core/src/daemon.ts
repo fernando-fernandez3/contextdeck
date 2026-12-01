@@ -10,6 +10,7 @@ import { executeSupervisedCommand } from './process.js';
 import { resolveContextDeckHome } from './workspace.js';
 
 export type DaemonExecutor = (argv: string[], env: NodeJS.ProcessEnv) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
+export type DaemonAction = 'install' | 'status' | 'start' | 'restart' | 'stop' | 'uninstall';
 const digest = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
 const xml = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]!);
 const unitQuote = (s: string) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%').replace(/\$/g, '$$')}"`;
@@ -33,7 +34,7 @@ export function daemonDefinition(options: DaemonOptions) {
   return { id, file, content, env, platform };
 }
 
-async function manageDaemonUnlocked(action: 'install' | 'status' | 'start' | 'stop' | 'uninstall', options: DaemonOptions) {
+async function manageDaemonUnlocked(action: DaemonAction, options: DaemonOptions) {
   const definition = daemonDefinition(options);
   const manifestDir = path.join(definition.env.CONTEXTDECK_HOME, 'services');
   const manifestPath = path.join(manifestDir, `${definition.id}.json`);
@@ -82,30 +83,58 @@ async function manageDaemonUnlocked(action: 'install' | 'status' | 'start' | 'st
   if (action === 'status') {
     if (!st) return { installed: false, id: definition.id, state: 'partial' };
     const result = await execute(definition.platform === 'linux' ? ['/usr/bin/systemctl', '--user', 'is-active', `${definition.id}.service`] : ['/bin/launchctl', 'print', `gui/${process.getuid?.() ?? 0}/${definition.id}`], managerEnv);
-    return { installed: true, id: definition.id, state: result.ok ? 'running' : 'stopped_or_unavailable' };
+    if (definition.platform === 'linux') return { installed: true, id: definition.id, state: result.ok ? 'running' : result.stdout.trim() === 'failed' ? 'failed' : 'stopped_or_unavailable' };
+    // launchctl print succeeds for loaded jobs even when they have no process.
+    // Never report a crash/retry loop as a healthy running service.
+    const pid = Number(result.stdout.match(/^\s*pid = (\d+)\s*$/m)?.[1]);
+    const state = result.stdout.match(/^\s*state = (.+)\s*$/m)?.[1]?.trim();
+    const lastExitCode = Number(result.stdout.match(/^\s*last exit code = (-?\d+)\s*$/m)?.[1]);
+    return { installed: true, id: definition.id,
+      state: !result.ok ? 'stopped_or_unavailable' : state === 'running' && pid > 0 ? 'running' : Number.isFinite(lastExitCode) && lastExitCode !== 0 ? 'failed' : 'loaded',
+      ...(pid > 0 ? { pid } : {}), ...(Number.isFinite(lastExitCode) ? { lastExitCode } : {}) };
   }
   const domain = `gui/${process.getuid?.() ?? 0}`;
   let argv: string[];
   if (definition.platform === 'linux') {
-    if (action === 'start') {
+    if (action === 'start' || action === 'restart') {
       const reload = await execute(['/usr/bin/systemctl', '--user', 'daemon-reload'], managerEnv);
       if (!reload.ok) throw new Error('User systemd is unavailable. Run cdeck serve or enable a user service manager.');
     }
-    argv = ['/usr/bin/systemctl', '--user', action === 'start' ? 'start' : 'stop', `${definition.id}.service`];
+    argv = ['/usr/bin/systemctl', '--user', action === 'start' || action === 'restart' ? action : 'stop', `${definition.id}.service`];
   } else {
-    if (action === 'start' && (await execute(['/bin/launchctl', 'print', `${domain}/${definition.id}`], managerEnv)).ok) return { installed: true, id: definition.id, state: 'started' };
-    argv = ['/bin/launchctl', ...(action === 'start' ? ['bootstrap', domain, definition.file] : ['bootout', `${domain}/${definition.id}`])];
+    if (action === 'start' || action === 'restart') {
+      const loaded = await execute(['/bin/launchctl', 'print', `${domain}/${definition.id}`], managerEnv);
+      if (loaded.ok) {
+        if (action === 'start') return { installed: true, id: definition.id, state: 'started' };
+        // Unload before loading the current definition, so an explicit reinstall
+        // followed by restart applies changed paths/ports as well as replacing PID.
+        const stopped = await execute(['/bin/launchctl', 'bootout', `${domain}/${definition.id}`], managerEnv);
+        if (!stopped.ok) throw new Error(`User service restart failed: ${stopped.stderr.slice(0, 500)}`);
+      }
+    }
+    argv = ['/bin/launchctl', ...(action === 'start' || action === 'restart' ? ['bootstrap', domain, definition.file] : ['bootout', `${domain}/${definition.id}`])];
   }
-  const result = await execute(argv, managerEnv);
-  if (!result.ok && !(action !== 'start' && /not found|not loaded|not exist|could not find/i.test(result.stderr))) throw new Error(`User service ${action} failed: ${result.stderr.slice(0, 500)}`);
+  let result = await execute(argv, managerEnv);
+  // bootout can return while launchd is still tearing the old job down. A
+  // bootstrap during that interval returns EIO, even for the valid owned plist.
+  // Retry this specific transition briefly; never fall back to another domain
+  // or elevated privileges, and preserve the manager error if it persists.
+  if (definition.platform === 'darwin' && (action === 'start' || action === 'restart')) {
+    const deadline = Date.now() + 5000;
+    while (!result.ok && /bootstrap failed: 5:/i.test(result.stderr) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      result = await execute(argv, managerEnv);
+    }
+  }
+  if (!result.ok && !(['stop', 'uninstall'].includes(action) && /not found|not loaded|not exist|could not find|no such process/i.test(result.stderr))) throw new Error(`User service ${action} failed: ${result.stderr.slice(0, 500)}`);
   if (action === 'uninstall') {
     await fs.rm(definition.file, { force: true }); await fs.rm(manifestPath, { force: true });
     return { installed: false, id: definition.id, state: 'uninstalled' };
   }
-  return { installed: true, id: definition.id, state: action === 'start' ? 'started' : 'stopped' };
+  return { installed: true, id: definition.id, state: action === 'start' ? 'started' : action === 'restart' ? 'restarted' : 'stopped' };
 }
 
-export async function manageDaemon(action: 'install' | 'status' | 'start' | 'stop' | 'uninstall', options: DaemonOptions) {
+export async function manageDaemon(action: DaemonAction, options: DaemonOptions) {
   const directory = path.join(daemonDefinition(options).env.CONTEXTDECK_HOME, 'services');
   await fs.mkdir(directory, { recursive: true, mode: 0o700 }); assertCanonicalOwnedDirectory(directory);
   const sentinel = path.join(directory, '.management');

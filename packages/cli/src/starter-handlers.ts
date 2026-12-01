@@ -4,6 +4,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { ContextDeckStore, atomicWriteFile, assertCanonicalOwnedDirectory, executeSupervisedCommand, resolveAbsoluteExecutable, SecurityError, type Decision, type QuizQuestion } from '@contextdeck/core';
 
+// Media groups also follow this handler's lifetime, including outer-worker SIGKILL.
+const executeMediaCommand: typeof executeSupervisedCommand = params => executeSupervisedCommand({ ...params, parentDeathGuard: process.platform !== 'win32' });
+
 export function starterQuizQuestions(decisions: Decision[]): QuizQuestion[] {
   const accepted = decisions.filter(d => d.status === 'accepted').slice(0, 12);
   if (!accepted.length) throw new Error('Add an accepted decision before creating a quiz.');
@@ -28,15 +31,40 @@ export function validateNarrationWav(data: Buffer): { durationSec: number; peak:
   return { durationSec, peak };
 }
 
-export async function renderStarterVideo(input: { text: string; outputDir: string; cacheDir: string; env?: NodeJS.ProcessEnv }): Promise<{ file: string; durationSec: number; segments: number }> {
+const escapeXml = (text: string) => text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]!);
+
+/** Text is escaped into a fixed SVG, with no links, external images or scripts.
+ * Rasterizing before ffmpeg also works with builds that omit drawtext. */
+export async function renderStarterSlide(text: string, font: string): Promise<Buffer> {
+  if (!text.trim() || text.length > 500) throw new Error('Slide text must contain 1 to 500 characters.');
+  if (!path.isAbsolute(font) || !(await fs.stat(font).catch(() => null))?.isFile()) throw new Error('Needs setup: set CONTEXTDECK_VIDEO_FONT to an installed font file.');
+  const { Resvg } = await import('@resvg/resvg-js').catch(() => { throw new Error('Needs setup: reinstall @contextdeck/cli with optional dependencies enabled for the SVG renderer.'); });
+  const clean = text.replace(/[\u0000-\u001f]/g, ' ');
+  const lines = clean.match(/.{1,55}(?:\s|$)|.{1,55}/g) ?? [clean];
+  const opening = '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720">';
+  const content = `<g fill="white" font-size="28">${lines.map((line, i) => `<text x="0" y="${28 + 34 * i}">${escapeXml(line.trim())}</text>`).join('')}</g>`;
+  const options = { font: { loadSystemFonts: false, fontFiles: [font] } };
+  const bounds = new Resvg(opening + content + '</svg>', options).getBBox();
+  if (!bounds || bounds.width <= 0 || bounds.height <= 0) throw new Error('Needs setup: the selected font could not render slide text.');
+  const scale = Math.min(1, 1140 / bounds.width, 550 / bounds.height);
+  const svg = `${opening}<rect width="1280" height="720" fill="#111827"/><g transform="translate(70 80) scale(${scale}) translate(${-bounds.x} ${-bounds.y})">${content}</g></svg>`;
+  return new Resvg(svg, options).render().asPng();
+}
+
+export async function renderStarterVideo(input: { text: string; outputDir: string; cacheDir: string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform }): Promise<{ file: string; durationSec: number; segments: number }> {
   const env = input.env ?? process.env;
   const ffmpeg = resolveAbsoluteExecutable('ffmpeg', { env });
   const ffprobe = resolveAbsoluteExecutable('ffprobe', { env });
   if (!ffmpeg || !ffprobe) throw new Error('Needs setup: install ffmpeg and ffprobe to render local video.');
+  const platform = input.platform ?? process.platform;
+  const engine = env.CONTEXTDECK_NARRATION_ENGINE ?? (platform === 'darwin' && !env.CONTEXTDECK_NARRATION_URL ? 'macos-say' : 'http');
+  if (!['http', 'macos-say'].includes(engine)) throw new Error('Needs setup: CONTEXTDECK_NARRATION_ENGINE must be http or macos-say.');
+  const say = engine === 'macos-say' ? resolveAbsoluteExecutable('say', { env }) : null;
+  if (engine === 'macos-say' && !say) throw new Error('Needs setup: macos-say narration requires the macOS say executable.');
   const endpoint = new URL(env.CONTEXTDECK_NARRATION_URL ?? 'http://127.0.0.1:8880/v1/audio/speech');
   if (endpoint.protocol !== 'http:' || !['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname) || endpoint.username || endpoint.password) throw new SecurityError('Starter narration must use a local loopback HTTP endpoint.');
-  const voice = env.CONTEXTDECK_NARRATION_VOICE ?? 'af_heart';
-  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(voice)) throw new SecurityError('Invalid narration voice.');
+  const voice = env.CONTEXTDECK_NARRATION_VOICE ?? (engine === 'macos-say' ? 'Samantha' : 'af_heart');
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_ -]{0,79}$/.test(voice)) throw new SecurityError('Invalid narration voice.');
   await fs.mkdir(input.outputDir, { recursive: true, mode: 0o700 });
   await fs.mkdir(input.cacheDir, { recursive: true, mode: 0o700 });
   for (const dir of [input.outputDir, input.cacheDir]) { assertCanonicalOwnedDirectory(dir); if ((await fs.stat(dir)).mode & 0o077) throw new SecurityError('Render output and cache directories must be private.'); }
@@ -54,7 +82,7 @@ export async function renderStarterVideo(input: { text: string; outputDir: strin
   let durationSec = 0;
   const files: string[] = [];
   for (const [i, segment] of segments.entries()) {
-    const key = crypto.createHash('sha256').update(JSON.stringify(['starter-video-v1', segment, voice, endpoint.href, 1.0])).digest('hex');
+    const key = crypto.createHash('sha256').update(JSON.stringify(['starter-video-v2', segment, engine, voice, engine === 'http' ? endpoint.href : 'pcm-22050', 1.0])).digest('hex');
     const cache = path.join(input.cacheDir, `${key}.wav`);
     let wav: Buffer | null = null;
     const cached = await fs.lstat(cache).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error; });
@@ -64,31 +92,39 @@ export async function renderStarterVideo(input: { text: string; outputDir: strin
       try { const st = await handle.stat(); if (st.ino !== cached.ino || st.size > 24 * 1024 * 1024) throw new SecurityError('Narration cache changed.'); wav = await handle.readFile(); } finally { await handle.close(); }
     }
     if (!wav) {
+      if (engine === 'macos-say') {
+        const spoken = path.join(input.outputDir, `speech-${i}.wav`);
+        const result = await executeMediaCommand({ argv: [say!, '-v', voice, '-o', spoken, '--file-format=WAVE', '--data-format=LEI16@22050'], stdin: segment.replace(/\[\[/g, '[ ['), cwd: input.outputDir, env: { PATH: env.PATH ?? '/usr/bin:/bin', HOME: env.HOME }, timeoutMs: 60000, maxCaptureBytes: 4000 });
+        if (!result.ok) throw new Error(`Needs setup: macOS narration failed. Select an installed voice with CONTEXTDECK_NARRATION_VOICE. ${result.stderr.slice(-500)}`);
+        const st = await fs.lstat(spoken);
+        if (!st.isFile() || st.isSymbolicLink() || st.size > 24 * 1024 * 1024) throw new Error('Invalid macOS narration output.');
+        wav = await fs.readFile(spoken);
+        await fs.rm(spoken);
+      } else {
       const response = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ input: segment, voice, speed: 1.0 }), signal: AbortSignal.timeout(60000), redirect: 'error' }).catch((error: Error) => { if (error.name === 'TimeoutError' || error.name === 'AbortError') throw error; throw new Error('Needs setup: start a compatible local narration service at the configured loopback endpoint.'); });
       if (!response.ok) throw new Error(`Needs setup: local narration returned HTTP ${response.status}.`);
       const reader = response.body!.getReader(); const chunks: Uint8Array[] = []; let bytes = 0;
       while (true) { const chunk = await reader.read(); if (chunk.done) break; bytes += chunk.value.length; if (bytes > 24 * 1024 * 1024) { await reader.cancel(); throw new Error('Narration exceeds size limit.'); } chunks.push(chunk.value); }
-      wav = Buffer.concat(chunks); validateNarrationWav(wav);
+      wav = Buffer.concat(chunks);
+      }
+      validateNarrationWav(wav);
       await atomicWriteFile(cache, wav, 0o600);
     }
     durationSec += validateNarrationWav(wav).durationSec;
     const audioPath = path.join(input.outputDir, `audio-${i}.wav`); await fs.writeFile(audioPath, wav, { mode: 0o600 });
-    const slidePath = path.join(input.outputDir, `slide-${i}.txt`);
-    const lines = segment.match(/.{1,55}(?:\s|$)|.{1,55}/g) ?? [segment];
-    await fs.writeFile(slidePath, lines.slice(0, 9).map(s => s.trim()).join('\n'), { mode: 0o600 });
+    const slidePath = path.join(input.outputDir, `slide-${i}.png`);
+    const font = env.CONTEXTDECK_VIDEO_FONT ?? (platform === 'darwin' ? '/System/Library/Fonts/Supplemental/Arial.ttf' : '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf');
+    await fs.writeFile(slidePath, await renderStarterSlide(segment, font), { mode: 0o600 });
     const videoPath = path.join(input.outputDir, `segment-${i}.mp4`);
-    // The filter is fixed trusted code. Text is read as data with expansion disabled.
-    const font = env.CONTEXTDECK_VIDEO_FONT ?? '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
-    for (const p of [font, slidePath]) if (!path.isAbsolute(p) || /[:'\\\n\r]/.test(p)) throw new SecurityError('Unsupported render resource path.');
-    const result = await executeSupervisedCommand({ argv: [ffmpeg, '-nostdin', '-y', '-f', 'lavfi', '-i', 'color=c=0x111827:s=1280x720:r=24', '-i', audioPath, '-vf', `drawtext=fontfile=${font}:textfile=${slidePath}:expansion=none:fontcolor=white:fontsize=30:x=70:y=100:line_spacing=16`, '-c:v', 'libx264', '-threads', '1', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', videoPath], cwd: input.outputDir, env: { PATH: env.PATH ?? '/usr/bin:/bin', HOME: env.HOME }, timeoutMs: 180000, maxCaptureBytes: 8000 });
+    const result = await executeMediaCommand({ argv: [ffmpeg, '-nostdin', '-y', '-loop', '1', '-framerate', '24', '-i', slidePath, '-i', audioPath, '-c:v', 'libx264', '-threads', '1', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', videoPath], cwd: input.outputDir, env: { PATH: env.PATH ?? '/usr/bin:/bin', HOME: env.HOME }, timeoutMs: 180000, maxCaptureBytes: 8000 });
     if (!result.ok) throw new Error(`Local render failed: ${result.stderr.slice(-1500)}`);
     files.push(`file 'segment-${i}.mp4'`);
   }
   const concat = path.join(input.outputDir, 'segments.txt'); await fs.writeFile(concat, files.join('\n') + '\n', { mode: 0o600 });
   const file = path.join(input.outputDir, 'video.mp4');
-  const joined = await executeSupervisedCommand({ argv: [ffmpeg, '-nostdin', '-y', '-f', 'concat', '-safe', '1', '-i', concat, '-c', 'copy', '-movflags', '+faststart', file], cwd: input.outputDir, env: { PATH: env.PATH ?? '/usr/bin:/bin', HOME: env.HOME }, timeoutMs: 60000, maxCaptureBytes: 8000 });
+  const joined = await executeMediaCommand({ argv: [ffmpeg, '-nostdin', '-y', '-f', 'concat', '-safe', '1', '-i', concat, '-c', 'copy', '-movflags', '+faststart', file], cwd: input.outputDir, env: { PATH: env.PATH ?? '/usr/bin:/bin', HOME: env.HOME }, timeoutMs: 60000, maxCaptureBytes: 8000 });
   if (!joined.ok || (await fs.stat(file)).size < 1000) throw new Error('Video assembly failed.');
-  const probe = await executeSupervisedCommand({ argv: [ffprobe, '-v', 'error', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', file], cwd: input.outputDir, env: { PATH: env.PATH ?? '/usr/bin:/bin', HOME: env.HOME }, timeoutMs: 10000, maxCaptureBytes: 8000 });
+  const probe = await executeMediaCommand({ argv: [ffprobe, '-v', 'error', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', file], cwd: input.outputDir, env: { PATH: env.PATH ?? '/usr/bin:/bin', HOME: env.HOME }, timeoutMs: 10000, maxCaptureBytes: 8000 });
   if (!probe.ok) throw new Error('Rendered video validation failed.');
   const media = JSON.parse(probe.stdout);
   const actualDuration = Number(media.format?.duration);
