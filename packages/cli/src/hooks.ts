@@ -603,8 +603,8 @@ export async function runHookCli(
       if (eventAction === 'sync' && session.lastSyncedRevision >= snapshot.config.revision) return;
       const sessionLine = `Your ContextDeck session id is ${session.id}; pass sessionId on ContextDeck tool calls (board: ${boardSlug}).`;
       const budget = Math.max(500, HOOK_PACK_MAX_CHARS - sessionLine.length - 300);
-      let content = generateContextPack(snapshot, { includeUpdateProtocol: false, maxChars: budget });
-      let acknowledge = generateContextPack(snapshot, { includeUpdateProtocol: false, maxChars: budget + 1_000_000 }).length <= budget;
+      let content = generateContextPack(snapshot, { includeUpdateProtocol: false, fullDecisionContent: true, maxChars: budget });
+      let acknowledge = generateContextPack(snapshot, { includeUpdateProtocol: false, fullDecisionContent: true, maxChars: budget + 1_000_000 }).length <= budget;
       if (eventAction === 'sync' && !created) {
         const events = await store.readEventsSince(boardSlug, session.lastSyncedRevision, snapshot.config.revision, { requireFile: true });
         if (checkEventRevisionCoverage(events, session.lastSyncedRevision, snapshot.config.revision).complete) {
@@ -615,8 +615,20 @@ export async function runHookCli(
           for (const revision of [...new Set(events.map(e => e.revision))].sort((a, b) => a - b).slice(0, 8)) {
             const page = events.filter(e => e.revision <= revision);
             const result = buildSessionDriftDigest({ sessionId: session.id, lastSyncedRevision: session.lastSyncedRevision, currentRevision: revision, events: page, maxLines: page.length + 1 });
-            if (result.digestText.length > budget) break;
-            digest = result.digestText; deliveredRevision = revision;
+            // Event labels identify a change but omit its actual decision content.
+            // Deliver the exact event-time state, never a newer snapshot under an
+            // older page revision. Do not acknowledge silently truncated summaries.
+            const decisions: string[] = [];
+            let complete = true;
+            for (const entry of result.digest.filter(e => e.kind.startsWith('decision.'))) {
+              const event = [...page].reverse().find(e => e.revision === entry.revision && e.entityId === entry.entityId && e.kind === entry.kind);
+              const after = event?.details?.after as Record<string, unknown> | undefined;
+              if (!after || typeof after.title !== 'string' || typeof after.summary !== 'string' || typeof after.status !== 'string') { complete = false; break; }
+              decisions.push(neutralizeUntrustedDelimiters(JSON.stringify({ id: entry.entityId, revision: entry.revision, status: after.status, title: after.title, summary: after.summary })));
+            }
+            const candidate = result.digestText + (decisions.length ? `\n${UNTRUSTED_BOARD_CONTENT_HEADER}\nDecision content at the listed revisions:\n${decisions.join('\n')}\n${UNTRUSTED_BOARD_CONTENT_FOOTER}` : '');
+            if (!complete || candidate.length > budget) break;
+            digest = candidate; deliveredRevision = revision;
           }
           acknowledge = deliveredRevision > session.lastSyncedRevision;
           if (acknowledge) {

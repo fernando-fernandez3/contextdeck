@@ -1703,8 +1703,9 @@ describe('enrolled user-local context delivery', () => {
     const sessionId = (stdout: string) => stdout.match(/session id is (sess_[A-Za-z0-9_-]+)/)![1];
     expect(sessionId(first.stdout)).not.toBe(sessionId(second.stdout));
     expect((await invoke('two')).stdout).toBe('');
-    await store.recordDecision('main', { title: 'Use PostgreSQL for the cache', supersedes: 'dec_001', expectedSupersedesVersion: 1 });
+    await store.recordDecision('main', { title: 'Use PostgreSQL for the cache', summary: 'Take an encrypted snapshot each day at 02:00 UTC.', supersedes: 'dec_001', expectedSupersedesVersion: 1 });
     const changed = await invoke('two'); expect(changed.stdout).toContain('Use PostgreSQL for the cache');
+    expect(changed.stdout).toContain('encrypted snapshot each day at 02:00 UTC');
     expect(sessionId(changed.stdout)).toBe(sessionId(second.stdout));
     const resumed = await invoke('two', 'SessionStart');
     expect(resumed.stdout).toContain('Use PostgreSQL for the cache'); expect(sessionId(resumed.stdout)).toBe(sessionId(second.stdout));
@@ -1756,14 +1757,37 @@ describe('enrolled user-local context delivery', () => {
     const initial = await invoke(); const id = initial.stdout.match(/session id is (sess_[A-Za-z0-9_-]+)/)![1];
     for (let i = 0; i < 16; i++) await store.recordDecision('main', { title: `Decision ${i} ${'synthetic detail '.repeat(8)}`, summary: 'Additional context. '.repeat(16) });
     const first = await invoke(); expect(first.stdout).toContain('More context is pending');
-    expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(9);
-    const second = await invoke(); expect(second.stdout).toContain('Decision 15');
+    const firstRevision = (await store.readSessionCursor(id))!.syncedRevisions.main;
+    expect(firstRevision).toBeGreaterThan(1); expect(firstRevision).toBeLessThan(17);
+    let delivered = first.stdout;
+    for (let i = 0; i < 8 && (await store.readSessionCursor(id))!.syncedRevisions.main < 17; i++) delivered += (await invoke()).stdout;
+    expect(delivered).toContain('Decision 15'); expect(delivered).toContain('Additional context.');
     expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(17);
     await store.recordDecision('main', { title: 'Late correction must reach an existing session' });
     const resume = await invoke('SessionStart'); expect(resume.stdout).toContain('NOT been acknowledged');
     expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(17);
     expect((await invoke()).stdout).toContain('Late correction must reach an existing session');
     expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(18);
+  });
+
+  it('delivers summary tails on reopen and leaves oversized decision changes unacknowledged', async () => {
+    const root = await makeTempDir('cdeck-decision-content-'); const repo = path.join(root, 'project'), deck = path.join(root, 'deck');
+    for (const dir of [repo, deck]) await fs.mkdir(dir);
+    const env = { CONTEXTDECK_HOME: path.join(root, 'home') };
+    const store = new ContextDeckStore({ deckDir: deck, projectRoot: repo });
+    await store.createBoard({ title: 'Complete decisions', slug: 'main' });
+    await saveLocalProject({ projectRoot: repo, deckDir: deck, board: 'main', zeroFootprint: true, profiles: [{ harness: 'codex', id: 'one', transcriptRoot: root }] }, { env });
+    const invoke = (event = 'UserPromptSubmit') => runCliWithStdin(['scoped-hook', 'codex', 'one', event], { cwd: repo, env, stdin: JSON.stringify({ hook_event_name: event, cwd: repo, session_id: 'content-session' }) });
+    const initial = await invoke(); const id = initial.stdout.match(/session id is (sess_[A-Za-z0-9_-]+)/)![1];
+    const summary = 'Recovery background. '.repeat(30) + 'The mandatory cadence is daily at 02:00 UTC.';
+    await store.recordDecision('main', { title: 'Backup policy', summary });
+    const changed = await invoke(); expect(changed.stdout).toContain('mandatory cadence is daily at 02:00 UTC');
+    expect((await invoke('SessionStart')).stdout).toContain('mandatory cadence is daily at 02:00 UTC');
+    const observed = (await store.readSessionCursor(id))!.syncedRevisions.main;
+    await store.recordDecision('main', { title: 'Large policy', summary: 'Required policy detail. '.repeat(400) });
+    expect((await invoke()).stdout).toContain('NOT been acknowledged');
+    expect((await invoke('SessionStart')).stdout).toContain('NOT been acknowledged');
+    expect((await store.readSessionCursor(id))!.syncedRevisions.main).toBe(observed);
   });
 
 });

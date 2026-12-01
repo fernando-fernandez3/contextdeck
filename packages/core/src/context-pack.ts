@@ -18,6 +18,8 @@ export interface ContextPackOptions {
   maxRecentEvents?: number;
   maxChars?: number;
   now?: Date;
+  /** For delivery receipts: size the complete decision text before acknowledging. */
+  fullDecisionContent?: boolean;
 }
 
 const DEFAULT_MAX_CHARS = 12_000;
@@ -145,16 +147,16 @@ export function generateContextPack(
       lines.push('_No accepted decisions yet._');
     } else {
       for (const d of acceptedDecisions) {
-        const title = capSingleLine(d.title, MAX_TITLE_CHARS);
-        const summary = d.summary ? `: ${capSingleLine(d.summary, MAX_SUMMARY_CHARS)}` : '';
+        const title = capSingleLine(d.title, options.fullDecisionContent ? d.title.length : MAX_TITLE_CHARS);
+        const summary = d.summary ? `: ${capSingleLine(d.summary, options.fullDecisionContent ? d.summary.length : MAX_SUMMARY_CHARS)}` : '';
         lines.push(`- **${d.id} — ${title}** (version ${d.version ?? 1})${summary}`);
       }
     }
     if (proposedDecisions.length > 0) {
       lines.push('', '### Proposed Decisions');
       for (const d of proposedDecisions) {
-        const title = capSingleLine(d.title, MAX_TITLE_CHARS);
-        const summary = d.summary ? `: ${capSingleLine(d.summary, MAX_SUMMARY_CHARS)}` : '';
+        const title = capSingleLine(d.title, options.fullDecisionContent ? d.title.length : MAX_TITLE_CHARS);
+        const summary = d.summary ? `: ${capSingleLine(d.summary, options.fullDecisionContent ? d.summary.length : MAX_SUMMARY_CHARS)}` : '';
         lines.push(`- **${d.id} — ${title}** (version ${d.version ?? 1})${summary}`);
       }
     }
