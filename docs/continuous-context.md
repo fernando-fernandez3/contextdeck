@@ -73,13 +73,14 @@ cdeck export --capabilities
 cdeck daemon install --dir /absolute/project
 cdeck daemon start --dir /absolute/project
 cdeck daemon status --dir /absolute/project
+cdeck daemon restart --dir /absolute/project
 cdeck daemon stop --dir /absolute/project
 cdeck daemon uninstall --dir /absolute/project
 ```
 
 Portable export is an inert HTML snapshot with board revision and a content hash. Exported content has no command authority. No public Cursor Canvas create/update API has been established; direct integration is explicitly unsupported.
 
-Daemon installation is an explicit action. Linux uses a user systemd unit; macOS uses a LaunchAgent. The unit contains canonical installed resource paths, a minimal environment and no bearer token. The service binds loopback and uses existing private authentication. WSL without a user service manager must use the foreground server. Tests inject service executors and never operate host daemons. macOS runtime is unverified unless separate native evidence is recorded.
+Daemon installation is an explicit action. Linux uses a user systemd unit; macOS uses a LaunchAgent. The unit contains canonical installed resource paths, a minimal environment and no bearer token. The service binds loopback and uses existing private authentication. Restart reloads the installed definition and starts a stopped service. On macOS, status distinguishes a running PID from a loaded job waiting to start or recovering from a failure. WSL without a user service manager must use the foreground server. Unit tests inject service executors and never operate host daemons. Native lifecycle verification must use a disposable workspace and its own service identity.
 
 
 ## Protected Codex enrollment

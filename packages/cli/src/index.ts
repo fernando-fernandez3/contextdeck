@@ -142,7 +142,7 @@ program.command('export').description('Export a portable read-only board snapsho
   console.log(`Exported ${output}`);
 });
 const daemon = program.command('daemon').description('Manage an explicitly installed local user service');
-for (const action of ['install', 'status', 'start', 'stop', 'uninstall'] as const) {
+for (const action of ['install', 'status', 'start', 'restart', 'stop', 'uninstall'] as const) {
   daemon.command(action).option('--dir <path>').option('--port <port>', 'Loopback port', '4310').action(async opts => {
     const { store } = resolveStore(opts.dir);
     console.log(JSON.stringify(await manageDaemon(action, { deckDir: store.deckDir, node: await fs.realpath(process.execPath), entry: await fs.realpath(fileURLToPath(import.meta.url)), home: process.env.HOME ?? os.homedir(), contextHome: resolveContextDeckHome(), port: Number(opts.port) }), null, 2));
