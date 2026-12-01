@@ -22,7 +22,12 @@ it('rejects replacement, truncation, symlink and hardlink source aliases', async
   const file = path.join(root, 'rollout.jsonl'); await fs.writeFile(file, 'first\n', { mode: 0o600 });
   const state = { ...nativeInitialState(), ...await readNativeIncrement(file, root, nativeInitialState()) };
   await fs.writeFile(file, 'x'); await expect(readNativeIncrement(file, root, state)).rejects.toThrow(/truncated/);
-  await fs.unlink(file); await fs.writeFile(file, 'first\n', { mode: 0o600 });
+  // Keep the old inode allocated. Unlink+recreate may recycle both inode and
+  // birth time within one filesystem clock tick, so it does not guarantee a
+  // different observable file identity (especially on WSL).
+  await fs.rename(file, path.join(root, 'previous.jsonl'));
+  await fs.writeFile(file, 'first\n', { mode: 0o600 });
+  expect((await fs.stat(file)).ino).not.toBe((await fs.stat(path.join(root, 'previous.jsonl'))).ino);
   await expect(readNativeIncrement(file, root, state)).rejects.toThrow(/replaced/);
   await fs.link(file, path.join(root, 'hard')); await expect(readNativeIncrement(file, root, nativeInitialState())).rejects.toThrow(/Unsafe/);
   await fs.symlink(file, path.join(root, 'sym')); await expect(readNativeIncrement(path.join(root, 'sym'), root, nativeInitialState())).rejects.toThrow();
