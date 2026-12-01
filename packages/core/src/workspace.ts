@@ -1,3 +1,4 @@
+import { resolveLocalProject, findLocalProject } from './local-projects.js';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
@@ -44,6 +45,7 @@ export interface ResolvedWorkspace {
   mode: 'in-repo' | 'global' | 'explicit';
   workspaceName?: string;
   pointerPath?: string;
+  zeroFootprint?: boolean;
 }
 
 export function resolveContextDeckHome(options: {
@@ -379,7 +381,7 @@ export function resolveWorkspace(options: ResolveWorkspaceOptions = {}): Resolve
 
   const explicitDir = options.dir?.trim();
   if (explicitDir) {
-    const resolved = resolveFromStartDir(explicitDir, home, true);
+    const resolved = resolveLocalProject(explicitDir, options) ?? resolveFromStartDir(explicitDir, home, true);
     if (resolved) return resolved;
     throw new WorkspaceNotFoundError(
       `No ContextDeck workspace found in "${path.resolve(explicitDir)}". Run \`cdeck init\` (or \`cdeck init --global <name>\`) to initialize one.`,
@@ -388,7 +390,7 @@ export function resolveWorkspace(options: ResolveWorkspaceOptions = {}): Resolve
 
   const envDir = env.CONTEXTDECK_DIR?.trim();
   if (envDir) {
-    const resolved = resolveFromStartDir(envDir, home, true);
+    const resolved = resolveLocalProject(envDir, options) ?? resolveFromStartDir(envDir, home, true);
     if (resolved) return resolved;
     throw new WorkspaceNotFoundError(
       `No ContextDeck workspace found from CONTEXTDECK_DIR="${path.resolve(envDir)}". Run \`cdeck init\` to initialize one.`,
@@ -397,7 +399,7 @@ export function resolveWorkspace(options: ResolveWorkspaceOptions = {}): Resolve
 
   const claudeDir = env.CLAUDE_PROJECT_DIR?.trim();
   if (claudeDir) {
-    const resolved = resolveFromStartDir(claudeDir, home, false);
+    const resolved = resolveLocalProject(claudeDir, options) ?? resolveFromStartDir(claudeDir, home, false);
     if (resolved) return resolved;
     throw new WorkspaceNotFoundError(
       `No ContextDeck workspace found from CLAUDE_PROJECT_DIR="${path.resolve(claudeDir)}". Run \`cdeck init\` to initialize one.`,
@@ -405,7 +407,7 @@ export function resolveWorkspace(options: ResolveWorkspaceOptions = {}): Resolve
   }
 
   const cwd = path.resolve(options.cwd ?? process.cwd());
-  const resolved = resolveFromStartDir(cwd, home, false);
+  const resolved = resolveLocalProject(cwd, options) ?? resolveFromStartDir(cwd, home, false);
   if (resolved) return resolved;
 
   throw new WorkspaceNotFoundError(
@@ -424,6 +426,7 @@ export async function initGlobalWorkspacePointer(options: {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
 }): Promise<ResolvedWorkspace> {
+  if (findLocalProject(options.projectRoot, options)?.zeroFootprint) throw new WorkspaceNotFoundError('This project uses zero-footprint setup; repository pointers are disabled.');
   const workspaceName = validateWorkspaceName(options.workspaceName);
   const boardSlug = options.boardSlug
     ? validateBoardSlug(options.boardSlug, 'board slug')
@@ -532,6 +535,7 @@ const REQUIRED_GITIGNORE_ENTRIES = [
  * Idempotently add `.contextdeck/.runtime/` and `.contextdeck/.lock` to `<projectRoot>/.gitignore`.
  */
 export async function ensureContextDeckGitignore(projectRoot: string): Promise<string> {
+  if (findLocalProject(projectRoot)?.zeroFootprint) return path.join(path.resolve(projectRoot), '.gitignore');
   const gitignorePath = path.join(path.resolve(projectRoot), '.gitignore');
   let existing = '';
   try {

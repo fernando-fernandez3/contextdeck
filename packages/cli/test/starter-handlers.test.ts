@@ -1,0 +1,42 @@
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { expect, it } from 'vitest';
+import { renderStarterVideo, validateNarrationWav } from '../src/starter-handlers.js';
+function wav() {
+ const data = Buffer.alloc(44 + 16000); data.write('RIFF'); data.writeUInt32LE(data.length - 8, 4); data.write('WAVEfmt ', 8); data.writeUInt32LE(16, 16); data.writeUInt16LE(1, 20); data.writeUInt16LE(1, 22); data.writeUInt32LE(8000, 24); data.writeUInt32LE(16000, 28); data.writeUInt16LE(2, 32); data.writeUInt16LE(16, 34); data.write('data', 36); data.writeUInt32LE(16000, 40);
+ for (let i = 0; i < 8000; i++) data.writeInt16LE(Math.round(Math.sin(i * 0.2) * 5000), 44 + 2 * i);
+ return data;
+}
+it('validates narration, bounds segments and reuses content cache with fixture rendering', async () => {
+ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'starter-fixture-')); const inputs: string[] = [];
+ const server = http.createServer(async (request, response) => { let raw = ''; for await (const chunk of request) raw += chunk; const input = JSON.parse(raw).input; inputs.push(input); response.writeHead(200, { 'Content-Type': 'audio/wav' }); response.end(wav()); });
+ await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+ try {
+  expect(validateNarrationWav(wav()).durationSec).toBe(1); const silent = wav(); silent.fill(0, 44); expect(() => validateNarrationWav(silent)).toThrow('silent');
+  const bin = path.join(root, 'bin'); await fs.mkdir(bin);
+  await fs.writeFile(path.join(bin, 'ffmpeg'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), Buffer.alloc(2000, 1));`, { mode: 0o700 });
+  await fs.writeFile(path.join(bin, 'ffprobe'), `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ format: { duration: 3 }, streams: [{ codec_type: 'video' }, { codec_type: 'audio' }] }));`, { mode: 0o700 });
+  const env = { PATH: bin, HOME: root, CONTEXTDECK_NARRATION_URL: `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}/v1/audio/speech` };
+  const input = { text: 'A synthetic decision for a fixture. '.repeat(30), outputDir: path.join(root, 'output'), cacheDir: path.join(root, 'cache'), env };
+  const result = await renderStarterVideo(input); expect(result.segments).toBeGreaterThan(1); expect(inputs.every(i => i.length <= 500)).toBe(true);
+  const count = inputs.length; await renderStarterVideo(input); expect(inputs).toHaveLength(count);
+  await expect(renderStarterVideo({ ...input, env: { ...env, CONTEXTDECK_NARRATION_URL: 'https://api.example.com/speech' } })).rejects.toThrow('loopback');
+ } finally { await new Promise<void>(resolve => server.close(() => resolve())); await fs.rm(root, { recursive: true, force: true }); }
+});
+it('blocks a claimed job when its trusted handler reports a missing local dependency', async () => {
+ const { ContextDeckStore, trustWorkerConfig } = await import('@contextdeck/core');
+ const { runWorkerOnce } = await import('../src/worker.js');
+ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'missing-dependency-'));
+ try {
+  const home = path.join(root, 'home'); await fs.mkdir(home); const contextHome = path.join(home, '.contextdeck'); await fs.mkdir(contextHome);
+  const env = { ...process.env, HOME: home, CONTEXTDECK_HOME: contextHome };
+  const store = new ContextDeckStore({ deckDir: path.join(root, 'deck'), env }); await store.createBoard({ title: 'Main', slug: 'main' });
+  const media = await store.addMedia('main', { title: 'Video', kind: 'video' }); const job = (await store.createRefreshJob('main', { artifactType: 'media', artifactId: media.id })).job;
+  const fake = path.join(root, 'fixture.cjs'); await fs.writeFile(fake, "process.stderr.write('Needs setup: install a fixture narration service.'); process.exit(1);");
+  await fs.writeFile(path.join(contextHome, 'worker.yaml'), JSON.stringify({ handlers: { video: { argv: [process.execPath, fake] } } })); await trustWorkerConfig({ env });
+  expect((await runWorkerOnce(store, { env })).status).toBe('blocked');
+  expect((await store.getJob('main', job.id))?.status).toBe('blocked');
+ } finally { await fs.rm(root, { recursive: true, force: true }); }
+});

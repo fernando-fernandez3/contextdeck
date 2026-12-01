@@ -1,3 +1,4 @@
+import { runnerCapability, assertRunnerCapability } from './runner-capabilities.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,8 @@ import {
   SecurityError,
   defaultExtraBinaryPaths,
   executeSupervisedCommand,
+  verifyNativeExecutable,
+  runNativeEphemeral,
   generateContextPack,
   isValidNativeSessionId,
   normalizeHarnessName,
@@ -18,12 +21,15 @@ import {
   type BoardSnapshot,
   type RunnerHarnessId,
   type RunnerMode,
+  type RunnerEntryConfig,
 } from '@contextdeck/core';
 import { verifyLocalSessionBelongsToProject } from './session-discovery.js';
 
 export type { RunnerHarnessId, RunnerMode };
 
 export interface LocalRunnerInfo {
+  modes?: RunnerEntryConfig['modes'];
+  native?: RunnerEntryConfig['native'];
   harness: RunnerHarnessId;
   cli: string;
   binaryPath: string;
@@ -49,9 +55,10 @@ const RUNNER_METADATA: Record<RunnerHarnessId, { cli: string; label: string }> =
   antigravity: { cli: 'agy', label: 'Antigravity (agy)' },
   'claude-code': { cli: 'claude', label: 'Claude Code (claude)' },
   codex: { cli: 'codex', label: 'Codex CLI (codex)' },
+  grok: { cli: 'grok', label: 'Grok (execution unverified)' },
 };
 
-const HARNESS_ORDER: RunnerHarnessId[] = ['antigravity', 'claude-code', 'codex'];
+const HARNESS_ORDER: RunnerHarnessId[] = ['antigravity', 'claude-code', 'codex', 'grok'];
 
 /**
  * Build a sanitized PATH containing only absolute directories (P2 #12).
@@ -60,13 +67,7 @@ export function buildSafeAbsolutePathEnv(
   env: NodeJS.ProcessEnv = process.env,
   homeDir?: string,
 ): string {
-  const effectiveHome = homeDir ?? env.HOME ?? os.homedir();
-  const candidates = [
-    path.join(effectiveHome, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    ...(env.PATH ?? '').split(path.delimiter),
-  ];
+  const candidates = (env.PATH ?? '').split(path.delimiter);
   const seen = new Set<string>();
   const safe: string[] = [];
   for (const dir of candidates) {
@@ -85,6 +86,7 @@ export function buildSafeAbsolutePathEnv(
 export async function detectLocalRunners(options: {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
+  resolveExecutable?: typeof resolveAbsoluteExecutable;
 } = {}): Promise<DetectedRunnersResult> {
   const trustState = await resolveTrustedRunnerConfig(options);
   if (!trustState.trusted || !trustState.enabled) {
@@ -96,6 +98,7 @@ export async function detectLocalRunners(options: {
     };
   }
 
+  const resolveExecutable = options.resolveExecutable ?? resolveAbsoluteExecutable;
   const cfg = trustState.loaded.config;
   const effectiveHome = options.homeDir ?? options.env?.HOME ?? os.homedir();
   const found: LocalRunnerInfo[] = [];
@@ -105,21 +108,24 @@ export async function detectLocalRunners(options: {
     if (!entry || !entry.enabled) continue;
     const meta = RUNNER_METADATA[harness];
     const binaryPath = entry.binary
-      ? resolveAbsoluteExecutable(entry.binary, { env: options.env })
-      : resolveAbsoluteExecutable(meta.cli, {
+      ? resolveExecutable(entry.binary, { env: options.env })
+      : resolveExecutable(meta.cli, {
           extraPaths: defaultExtraBinaryPaths(harness, effectiveHome),
           env: options.env,
         });
     if (!binaryPath) continue;
+    const nativeSupported = harness === 'codex' && Boolean(entry.native) && await verifyNativeExecutable(binaryPath).then(() => true, () => false);
     found.push({
       harness,
+      ...(nativeSupported ? { native: entry.native } : {}),
+      modes: entry.modes,
       cli: meta.cli,
       binaryPath,
       label: meta.label,
-      allowQuestion: entry.allowQuestion,
-      allowBackfill: entry.allowBackfill,
-      allowSessionSync: entry.allowSessionSync,
-      allowChangeRequest: entry.allowChangeRequest,
+      allowQuestion: entry.allowQuestion && (nativeSupported || runnerCapability(harness).execution),
+      allowBackfill: entry.allowBackfill && (nativeSupported || runnerCapability(harness).execution),
+      allowSessionSync: entry.allowSessionSync && runnerCapability(harness).execution,
+      allowChangeRequest: entry.allowChangeRequest && runnerCapability(harness).execution,
       allowReadOnlyInPlanMode: entry.allowReadOnlyInPlanMode,
       allowDangerousPermissions: entry.allowDangerousPermissions,
       timeoutSec: entry.timeoutSec,
@@ -141,7 +147,7 @@ export async function detectLocalRunners(options: {
     enabled: true,
     available: found,
     defaultHarness: cfg.defaultHarness,
-    reason: `Trusted local runner ready (${found[0].label})`,
+    reason: found.some(r => r.native) ? 'Pinned native transport configured; effective policy is verified before each fresh question/backfill.' : found.some(r => runnerCapability(r.harness).execution) ? `Trusted local runner ready (${found[0].label})` : runnerCapability(found[0].harness).reason,
   };
 }
 
@@ -150,6 +156,9 @@ function isReadOnlyRunnerMode(mode: RunnerMode): boolean {
 }
 
 function isModeAllowed(runner: LocalRunnerInfo, mode: RunnerMode): boolean {
+  if (runner.harness === 'codex' && runner.native) return Boolean(runner.modes?.[mode]?.reasoning) && (mode === 'question' ? runner.allowQuestion : mode === 'backfill' ? runner.allowBackfill : false);
+  if (!runnerCapability(runner.harness).execution) return false;
+  if (runner.harness === 'grok' || !runner.modes?.[mode]) return false;
   // P1 #2: Antigravity (`agy --mode plan --sandbox`) cannot guarantee tool-disabled/read-only
   // isolation (MCP tools and RW sandbox mounts may remain accessible). Disabled for read-only
   // server operations regardless of legacy configuration opt-ins.
@@ -375,7 +384,23 @@ export async function resolveAutoRunner(
  *   `--dangerously-bypass-approvals-and-sandbox` is included ONLY when `allowDangerousPermissions: true`
  *   is set in SHA-256-trusted `runners.yaml`.
  */
-export function buildRunnerArgs(
+export function buildRunnerArgs(runner: LocalRunnerInfo, mode: RunnerMode, prompt?: string, nativeSessionId?: string): string[] {
+  if (runner.harness === 'grok') throw new SecurityError('Grok execution is disabled until installed binary and OS sandbox enforcement are verified. Use MCP or portable context transfer.');
+  const args = buildBaseRunnerArgs(runner, mode, prompt, nativeSessionId);
+  const settings = runner.modes?.[mode];
+  if (!settings) return args; // inspection compatibility; execution below requires explicit settings
+  if (runner.harness === 'antigravity') throw new SecurityError('Antigravity model selection has no verified command contract.');
+  const modelArgs = ['--model', settings.model];
+  if (settings.reasoning) {
+    if (runner.harness === 'codex') modelArgs.push('-c', `model_reasoning_effort="${settings.reasoning}"`);
+    else throw new SecurityError('Claude reasoning configuration requires a verified installed flag contract.');
+  }
+  const stdinIndex = args.lastIndexOf('-');
+  if (stdinIndex >= 0) args.splice(stdinIndex, 0, ...modelArgs); else args.push(...modelArgs);
+  return args;
+}
+
+function buildBaseRunnerArgs(
   runner: LocalRunnerInfo,
   mode: RunnerMode,
   _prompt?: string,
@@ -408,7 +433,8 @@ export function buildRunnerArgs(
         ? ['--resume', safeResumeId, ...base]
         : base;
     }
-    // codex: Ignore user config/rules, disable hooks, clear MCP servers, and read prompt from stdin (`-`).
+    // Legacy fixture-only argv, behind the closed general capability gate. Empty
+    // MCP maps do not remove inherited tables. Production uses native-runner.ts.
     if (mode === 'session_sync' && safeResumeId) {
       return [
         'exec',
@@ -501,21 +527,30 @@ export async function runTrustedRunnerCommand(params: {
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
 }> {
+  if (params.runner.harness === 'codex' && params.runner.native) {
+    if (!['question', 'backfill'].includes(params.mode) || params.nativeSessionId) throw new SecurityError('Enrolled native runner supports only fresh question/backfill. Resume and mutation modes remain disabled.');
+    const settings = params.runner.modes?.[params.mode];
+    if (!settings?.model || !settings.reasoning) throw new SecurityError('Configure explicit per-mode model and reasoning for the native runner.');
+    if (!isModeAllowed(params.runner, params.mode)) throw new SecurityError('This native runner mode is not authorized by trusted configuration.');
+    return runNativeEphemeral({ env: params.env, binary: params.runner.binaryPath, ...params.runner.native, model: settings.model, reasoning: settings.reasoning, mode: params.mode as 'question' | 'backfill', prompt: params.prompt, timeoutMs: params.timeoutMs, signal: params.signal, onSpawn: params.onSpawn });
+  }
+  assertRunnerCapability(params.runner.harness);
   const isReadOnlyMode = isReadOnlyRunnerMode(params.mode);
   const args = buildRunnerArgs(params.runner, params.mode, params.prompt, params.nativeSessionId);
+  if (!params.runner.modes?.[params.mode]) throw new SecurityError(`Configure an explicit model for ${params.mode} in trusted runners.yaml.`);
+  const suppliedEnv = params.env ?? process.env;
+  const home = params.homeDir ?? suppliedEnv.HOME ?? os.homedir();
   const effectiveEnv: NodeJS.ProcessEnv = {
-    ...(params.env ?? process.env),
-    // Round 4 P1: Match session-discovery.ts precedence exactly (`homeDir` > `env.HOME` > `os.homedir()`)
-    // so resume verification and CLI execution always resolve the identical profile directory.
-    ...(params.homeDir ? { HOME: params.homeDir } : {}),
-    PATH: buildSafeAbsolutePathEnv(params.env ?? process.env, params.homeDir),
-    ...(isReadOnlyMode
-      ? {
-          CONTEXTDECK_READONLY_RUNNER: '1',
-          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-        }
-      : {}),
+    HOME: home, PATH: buildSafeAbsolutePathEnv(suppliedEnv, home),
+    CODEX_HOME: suppliedEnv.CODEX_HOME ?? path.join(home, '.codex'),
+    CLAUDE_CONFIG_DIR: suppliedEnv.CLAUDE_CONFIG_DIR ?? path.join(home, '.claude'),
+    CONTEXTDECK_READONLY_RUNNER: isReadOnlyMode ? '1' : '0',
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };
+  if (params.runner.harness === 'codex') {
+    const version = await executeSupervisedCommand({ argv: [params.runner.binaryPath, '--version'], cwd: home, env: effectiveEnv, timeoutMs: 5000, maxCaptureBytes: 1000 });
+    if (!version.ok || !/\bcodex-cli 0\.164\.0\b/.test(version.stdout)) throw new SecurityError('This installed Codex version has not passed the runner compatibility gate. Expected 0.164.0.');
+  }
 
   // Round 3 P1 (R2 P1 #1): For Claude Code non-resume read-only runs (`question`, `backfill`),
   // tools are disabled (`--tools ""`) and full board context is passed in the prompt, so run

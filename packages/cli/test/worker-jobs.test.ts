@@ -63,7 +63,7 @@ describe('B3 CLI: cdeck job, cdeck media update/prune, cdeck worker + trust (AC7
     await fs.writeFile(v2, Buffer.from('mp4-v2'));
 
     const d1Res = await runCli(['decision', 'add', 'Old Flow'], { cwd: dir });
-    const d1 = JSON.parse(d1Res.stdout) as { id: string };
+    const d1 = JSON.parse(d1Res.stdout) as { id: string; version?: number };
     const mRes = await runCli(
       ['media', 'add', 'Flow Video', '--type', 'video', '--file', v1, '--based-on', d1.id],
       { cwd: dir },
@@ -72,7 +72,7 @@ describe('B3 CLI: cdeck job, cdeck media update/prune, cdeck worker + trust (AC7
     const media = JSON.parse(mRes.stdout) as { id: string; filePath: string };
     expect(media.filePath).toBe(`${media.id}.v1.mp4`);
 
-    const d2Res = await runCli(['decision', 'add', 'New Flow', '--supersedes', d1.id], { cwd: dir });
+    const d2Res = await runCli(['decision', 'add', 'New Flow', '--supersedes', d1.id, '--expected-supersedes-version', String(d1.version ?? 1)], { cwd: dir });
     const d2 = JSON.parse(d2Res.stdout) as { id: string };
 
     // Queue job via CLI
@@ -173,7 +173,7 @@ describe('B3 CLI: cdeck job, cdeck media update/prune, cdeck worker + trust (AC7
       sourceFilePath: srcV1,
       basedOnDecisions: [d1.id],
     });
-    const d2 = await store.recordDecision('main', { title: 'V2 spec', supersedes: d1.id });
+    const d2 = await store.recordDecision('main', { title: 'V2 spec', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
     const { job } = await store.createRefreshJob('main', {
       artifactType: 'media',
       artifactId: media.id,
@@ -223,7 +223,9 @@ execFileSync(process.execPath, [
     expect(trustRes.code).toBe(0);
     expect(trustRes.stdout).toMatch(/trusted/i);
 
-    // Now `cdeck worker --once` claims, runs handler (shell:false), and completes job!
+    expect((await store.getJob('main', job.id))?.status).toBe('blocked');
+    await store.retryJob('main', job.id);
+    // An explicit retry after trusting setup makes the job claimable again.
     const runRes = await runCli(['worker', '--once'], { cwd: repo, env });
     expect(runRes.code).toBe(0);
 
@@ -342,7 +344,7 @@ describe('B3 Hardening G2: Worker contract, robustness, process-tree timeout, an
     });
     const d2 = await store.recordDecision('main', {
       title: 'Passkeys',
-      supersedes: d1.id,
+      supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1,
       summary: 'WebAuthn passkeys',
     });
     const { job: videoJob } = await store.createRefreshJob('main', {
@@ -462,7 +464,7 @@ execFileSync(process.execPath, [
       content: 'flowchart LR\nA-->2',
       basedOnDecisions: [d1.id],
     });
-    await store.recordDecision('main', { title: 'D2', supersedes: d1.id });
+    await store.recordDecision('main', { title: 'D2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
 
     // (1) Spawn ENOENT -> fails job cleanly instead of throwing and leaving it claimed
     const { job: enoentJob } = await store.createRefreshJob('main', {
@@ -603,7 +605,7 @@ execFileSync(process.execPath, [
         content: 'flowchart LR\nA-->1',
         basedOnDecisions: [d1.id],
       });
-      await store.recordDecision('main', { title: 'D2', supersedes: d1.id });
+      await store.recordDecision('main', { title: 'D2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
       const { job } = await store.createRefreshJob('main', {
         artifactType: 'diagram',
         artifactId: diag.id,
@@ -736,7 +738,7 @@ describe('B3 Hardening Round 2 G1: CLI dedupe redaction, pre-spawn failure clean
       content: 'flowchart LR\nA-->B',
       basedOnDecisions: [d1.id],
     });
-    await store.recordDecision('main', { title: 'D2', supersedes: d1.id });
+    await store.recordDecision('main', { title: 'D2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
     const { job } = await store.createRefreshJob('main', {
       artifactType: 'diagram',
       artifactId: diag.id,
@@ -781,7 +783,7 @@ describe('B3 Hardening Round 2 G1: CLI dedupe redaction, pre-spawn failure clean
         },
       ],
     });
-    await store.recordDecision('main', { title: 'D2', supersedes: d1.id });
+    await store.recordDecision('main', { title: 'D2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
     const { job } = await store.createRefreshJob('main', {
       artifactType: 'quiz',
       artifactId: quiz.id,
@@ -832,7 +834,7 @@ describe('B3 Hardening Round 2 G1: CLI dedupe redaction, pre-spawn failure clean
         content: 'flowchart LR\nA-->1',
         basedOnDecisions: [d1.id],
       });
-      await store.recordDecision('main', { title: 'D2', supersedes: d1.id });
+      await store.recordDecision('main', { title: 'D2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
       const { job } = await store.createRefreshJob('main', {
         artifactType: 'diagram',
         artifactId: diag.id,

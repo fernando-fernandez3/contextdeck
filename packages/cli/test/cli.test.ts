@@ -363,3 +363,18 @@ describe('@contextdeck/cli B1 commands', () => {
     expect(mainStatus.stdout).toContain('Decisions: 0');
   });
 });
+
+it('requires the displayed target version for CLI accepted supersession', async () => {
+  const { ContextDeckStore } = await import('@contextdeck/core');
+  const dir = await makeTempDir('r4-cli-');
+  const store = new ContextDeckStore(dir);
+  await store.createBoard({ slug: 'main', title: 'Main', setAsDefault: true });
+  const a = await store.recordDecision('main', { title: 'Original' });
+  const current = await store.updateDecision('main', a.id, { title: 'Edited', expectedVersion: a.version ?? 1 });
+  const args = ['decision', 'add', 'Replacement', '--dir', dir, '--supersedes', a.id];
+  expect((await runCli(args, { cwd: dir })).code).not.toBe(0);
+  expect((await runCli([...args, '--expected-supersedes-version', String(a.version ?? 1)], { cwd: dir })).code).not.toBe(0);
+  const result = await runCli([...args, '--expected-supersedes-version', String(current.version)], { cwd: dir });
+  expect(result.code, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).supersedes).toBe(a.id);
+});

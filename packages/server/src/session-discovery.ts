@@ -3,6 +3,7 @@ import { existsSync, type Dirent } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  discoverCaptureSessions,
   ValidationError,
   canonicalizePath,
   isPathInside,
@@ -16,7 +17,7 @@ import {
 
 export interface DiscoveredLocalSession {
   externalRef: string;
-  harness: 'antigravity' | 'claude-code' | 'codex';
+  harness: 'antigravity' | 'claude-code' | 'codex' | 'cursor' | 'grok';
   title: string;
   summary: string;
   model?: string;
@@ -592,7 +593,10 @@ export async function discoverAllLocalSessions(options?: {
     return match ? match.id : null;
   };
 
-  const combined = [...agy, ...claude, ...codex]
+  const cursor: DiscoveredLocalSession[] = canonicalProjectRoot ? (await discoverCaptureSessions(canonicalProjectRoot, options)).map(item => ({
+    externalRef: `cursor:${item.nativeId}`, harness: 'cursor', title: 'Cursor session', summary: 'Observed through a bound user hook.', workspacePath: canonicalProjectRoot, isInternalSubrun: false, messageCount: 0, createdAt: item.createdAt, lastActiveAt: item.createdAt,
+  })) : [];
+  const combined = [...agy, ...claude, ...codex, ...cursor]
     .filter((s) => (options?.includeInternal ? true : !s.isInternalSubrun))
     .map((item) => ({
       ...item,
@@ -617,7 +621,7 @@ export async function discoverAllLocalSessions(options?: {
  * belongs to `projectRoot` before allowing `session_sync` or `change_request` resume (Round 2 P1 #7).
  */
 export async function verifyLocalSessionBelongsToProject(options: {
-  harness: 'antigravity' | 'claude-code' | 'codex';
+  harness: 'antigravity' | 'claude-code' | 'codex' | 'cursor' | 'grok';
   nativeId: string;
   projectRoot: string;
   env?: NodeJS.ProcessEnv;
@@ -625,6 +629,7 @@ export async function verifyLocalSessionBelongsToProject(options: {
   roots?: DiscoveryRoots;
 }): Promise<boolean> {
   const { harness, nativeId, projectRoot, env, homeDir, roots } = options;
+  if (harness === 'cursor' || harness === 'grok') return false;
   if (!isValidNativeSessionId(harness, nativeId)) return false;
 
   const canonicalProjectRoot = await canonicalizePath(projectRoot);

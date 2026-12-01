@@ -1,3 +1,4 @@
+import { observeConfirmation } from './observations.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -29,7 +30,7 @@ describe('B3 Core: Reader cursors & Catch up (AC7.1, AC7.2, D16)', () => {
     const d1 = await store.recordDecision('alpha', { title: 'Use Redis' });
     const d2 = await store.recordDecision('alpha', {
       title: 'Use Plain Files',
-      supersedes: d1.id,
+      supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1,
       summary: 'Zero-daemon local-first storage.',
     });
     const t1 = await store.upsertTask('alpha', { title: 'Migrate storage', column: 'backlog' });
@@ -93,7 +94,7 @@ describe('B3 Core: Reader cursors & Catch up (AC7.1, AC7.2, D16)', () => {
     // A new change makes reader_alice see only the delta
     const d3 = await store.recordDecision('alpha', {
       title: 'Add WAL checksums',
-      supersedes: d2.id,
+      supersedes: d2.id, expectedSupersedesVersion: d2.version ?? 1,
       summary: 'Detect torn writes.',
     });
     const snapAfterD3 = await store.getSnapshot('alpha');
@@ -132,7 +133,7 @@ describe('B3 Core: Confirm vs Refresh & removal of Mark Aligned (AC7.3, D17)', (
     });
     const d2 = await store.recordDecision('main', {
       title: 'Auth via JWT',
-      supersedes: d1.id,
+      supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1,
     });
 
     // Diagram is stale against d1 -> d2
@@ -141,7 +142,7 @@ describe('B3 Core: Confirm vs Refresh & removal of Mark Aligned (AC7.3, D17)', (
 
     // D17: tasks are not confirm/refresh targets
     await expect(
-      store.confirmArtifact('main', 'task' as never, task.id, { note: 'nope' }, { type: 'human', label: 'alice' }),
+      store.confirmArtifact('main', 'task' as never, task.id, { note: 'nope' } as never, { type: 'human', label: 'alice' }),
     ).rejects.toThrow(/task|artifact/i);
 
     // Human confirms diagram against d2 without rewriting basedOnDecisions
@@ -149,7 +150,7 @@ describe('B3 Core: Confirm vs Refresh & removal of Mark Aligned (AC7.3, D17)', (
       'main',
       'diagram',
       diag.id,
-      { note: 'High-level box flow still accurate' },
+      { ...(await observeConfirmation(store, 'main', 'diagram', diag.id)), note: 'High-level box flow still accurate' },
       { type: 'human', label: 'alice' },
     );
     expect(confirmed.basedOnDecisions).toEqual([d1.id]);
@@ -167,7 +168,7 @@ describe('B3 Core: Confirm vs Refresh & removal of Mark Aligned (AC7.3, D17)', (
     // Auto re-stale when d2 is superseded by d3!
     const d3 = await store.recordDecision('main', {
       title: 'Auth via Passkeys',
-      supersedes: d2.id,
+      supersedes: d2.id, expectedSupersedesVersion: d2.version ?? 1,
     });
     const snapReStale = await store.getSnapshot('main');
     const reStale = snapReStale.drift.staleArtifacts.find((s) => s.artifactId === diag.id);
@@ -180,7 +181,7 @@ describe('B3 Core: Confirm vs Refresh & removal of Mark Aligned (AC7.3, D17)', (
       'main',
       'diagram',
       diag.id,
-      { note: 'Verified abstract boundary holds' },
+      { ...(await observeConfirmation(store, 'main', 'diagram', diag.id)), note: 'Verified abstract boundary holds' },
       { type: 'agent', harness: 'codex', sessionId: 'sess_1' },
     );
     expect(agentConfirmed.confirmations[d1.id].actorType).toBe('agent');
@@ -201,7 +202,7 @@ describe('B3 Core: Refresh Jobs, Leases, Dedupe, Completion Gate, and Neon 15 Di
       content: 'flowchart LR\nA-->Old',
       basedOnDecisions: [d1.id],
     });
-    const d2 = await store.recordDecision('main', { title: 'New Spec', supersedes: d1.id });
+    const d2 = await store.recordDecision('main', { title: 'New Spec', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
 
     // Create refresh job -> deduped on second call
     const r1 = await store.createRefreshJob(
@@ -316,11 +317,15 @@ describe('B3 Core: Refresh Jobs, Leases, Dedupe, Completion Gate, and Neon 15 Di
 
     // Releasing and re-claiming captures v2 as claimedBaseVersion, allowing v3 publication & completion
     await store.releaseJob('main', r1.job.id, { leaseToken: c3!.leaseToken!, reason: 'refresh from v2' });
-    const c4 = await store.claimJob('main', {
+    let c4 = await store.claimJob('main', {
       jobId: r1.job.id,
       claimedBy: 'worker-2',
       now: new Date(t0.getTime() + 17 * 60 * 1000),
     });
+    expect(c4).toBeNull();
+    expect((await store.getJob('main', r1.job.id))?.status).toBe('blocked');
+    await store.retryJob('main', r1.job.id);
+    c4 = await store.claimJob('main', { jobId: r1.job.id, claimedBy: 'worker-2', now: new Date(t0.getTime() + 17 * 60 * 1000) });
     expect(c4?.leaseToken).toBeTruthy();
 
     // Updating diagram WITH fresh v2-claimed jobId + leaseToken and new content satisfies D19 and allows completion
@@ -358,7 +363,7 @@ describe('B3 Core: Refresh Jobs, Leases, Dedupe, Completion Gate, and Neon 15 Di
       kind: 'video',
       basedOnDecisions: [d1.id],
     });
-    await store.recordDecision('main', { title: 'New OAuth', supersedes: d1.id });
+    await store.recordDecision('main', { title: 'New OAuth', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
     // Sync s1 BEFORE job creation
     await store.syncSession('main', s1.id);
 
@@ -427,7 +432,7 @@ describe('B3 Core: Immutable Media Versions, Quiz Update, Prune, and Per-Questio
 
     // Open job created at baseVersion 2 -> claim first (D19), write v3 under active lease,
     // and verify v2 is protected from prune while job is still open!
-    const d2 = await store.recordDecision('main', { title: 'D2', supersedes: d1.id });
+    const d2 = await store.recordDecision('main', { title: 'D2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
     const { job } = await store.createRefreshJob('main', {
       artifactType: 'media',
       artifactId: art.id,
@@ -499,7 +504,7 @@ describe('B3 Core: Immutable Media Versions, Quiz Update, Prune, and Per-Questio
     });
 
     await store.submitQuizAttempt('main', quiz.id, { answers: { q1: 0, q2: 'true' }, confidence: 4 });
-    const d3 = await store.recordDecision('main', { title: 'Use gRPC', supersedes: d1.id });
+    const d3 = await store.recordDecision('main', { title: 'Use gRPC', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
 
     // AC7.7: Only q1 is flagged stale; q2 stays fresh!
     const snap = await store.getSnapshot('main');
@@ -564,7 +569,7 @@ describe('B3 Hardening G1: Claim-bound refresh jobs, substantive changes, and pr
       content: 'flowchart LR\nA-->V1',
       basedOnDecisions: [d1.id],
     });
-    const d2 = await store.recordDecision('main', { title: 'Spec v2', supersedes: d1.id });
+    const d2 = await store.recordDecision('main', { title: 'Spec v2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
     const { job } = await store.createRefreshJob('main', {
       artifactType: 'diagram',
       artifactId: diag.id,
@@ -741,7 +746,7 @@ describe('B3 Hardening G1: Claim-bound refresh jobs, substantive changes, and pr
         },
       ],
     });
-    await store.recordDecision('main', { title: 'D2', supersedes: d1.id });
+    await store.recordDecision('main', { title: 'D2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
 
     // File-backed video: transcript-only update with jobId MUST be rejected
     const { job: vJob } = await store.createRefreshJob('main', { artifactType: 'media', artifactId: video.id });
@@ -902,17 +907,17 @@ describe('B3 Hardening G3: Confirm conflict/validation, Catch up otherChanges/ch
       content: 'flowchart LR\nA-->B',
       basedOnDecisions: [d1.id],
     });
-    const d2 = await store.recordDecision('main', { title: 'Use JWT', supersedes: d1.id });
+    const d2 = await store.recordDecision('main', { title: 'Use JWT', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
 
     // Human views stale artifact showing d1 -> d2 at version 1, then d3 supersedes d2 before submit
-    const d3 = await store.recordDecision('main', { title: 'Use Passkeys', supersedes: d2.id });
+    const d3 = await store.recordDecision('main', { title: 'Use Passkeys', supersedes: d2.id, expectedSupersedesVersion: d2.version ?? 1 });
 
     await expect(
       store.confirmArtifact(
         'main',
         'diagram',
         diag.id,
-        {
+        { ...(await observeConfirmation(store, 'main', 'diagram', diag.id)),
           note: 'I checked dec_002',
           artifactVersion: 1,
           expectedAgainst: { [d1.id]: d2.id },
@@ -927,7 +932,7 @@ describe('B3 Hardening G3: Confirm conflict/validation, Catch up otherChanges/ch
         'main',
         'diagram',
         diag.id,
-        {
+        { ...(await observeConfirmation(store, 'main', 'diagram', diag.id)),
           note: 'Checked against d3',
           artifactVersion: 99,
           expectedAgainst: { [d1.id]: d3.id },
@@ -941,7 +946,7 @@ describe('B3 Hardening G3: Confirm conflict/validation, Catch up otherChanges/ch
       'main',
       'diagram',
       diag.id,
-      {
+      { ...(await observeConfirmation(store, 'main', 'diagram', diag.id)),
         note: 'Checked against d3',
         artifactVersion: 1,
         expectedAgainst: { [d1.id]: d3.id },
@@ -970,7 +975,7 @@ describe('B3 Hardening G3: Confirm conflict/validation, Catch up otherChanges/ch
 
     // Nothing is stale -> MUST throw ValidationError and NOT mutate revision or events
     await expect(
-      store.confirmArtifact('main', 'diagram', diag.id, { note: 'nothing stale' }),
+      store.confirmArtifact('main', 'diagram', diag.id, { ...(await observeConfirmation(store, 'main', 'diagram', diag.id)), note: 'nothing stale' }),
     ).rejects.toThrow(core.ValidationError);
 
     const afterNoOp = await store.getSnapshot('main');
@@ -978,9 +983,9 @@ describe('B3 Hardening G3: Confirm conflict/validation, Catch up otherChanges/ch
     expect(afterNoOp.events).toHaveLength(beforeEvents);
 
     // Supersede d1 -> blank whitespace-only note MUST throw ValidationError
-    await store.recordDecision('main', { title: 'New Decision', supersedes: d1.id });
+    await store.recordDecision('main', { title: 'New Decision', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
     await expect(
-      store.confirmArtifact('main', 'diagram', diag.id, { note: '   ' }),
+      store.confirmArtifact('main', 'diagram', diag.id, { ...(await observeConfirmation(store, 'main', 'diagram', diag.id)), note: '   ' }),
     ).rejects.toThrow(core.ValidationError);
   });
 
@@ -1035,8 +1040,8 @@ describe('B3 Hardening G3: Confirm conflict/validation, Catch up otherChanges/ch
     await store.ackReaderCursor('main', snap1.config.revision, { readerId: 'reader_h12' });
 
     // Chain supersession in one window: d1 -> d2 -> d3
-    const d2 = await store.recordDecision('main', { title: 'Use SQLite', supersedes: d1.id });
-    const d3 = await store.recordDecision('main', { title: 'Use Plain Files', supersedes: d2.id });
+    const d2 = await store.recordDecision('main', { title: 'Use SQLite', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
+    const d3 = await store.recordDecision('main', { title: 'Use Plain Files', supersedes: d2.id, expectedSupersedesVersion: d2.version ?? 1 });
 
     const cuChain = (await store.getCatchUp('main', { readerId: 'reader_h12' })) as core.CatchUpReport & {
       evaluatedAt?: string;
@@ -1155,7 +1160,7 @@ describe('B3 Hardening Round 2 G1: Refresh-job lease secrecy (R2-3, R2-4)', () =
       content: 'flowchart LR\nA-->B',
       basedOnDecisions: [d1.id],
     });
-    await store.recordDecision('main', { title: 'D2', supersedes: d1.id });
+    await store.recordDecision('main', { title: 'D2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
 
     const created = await store.createRefreshJob('main', {
       artifactType: 'diagram',
@@ -1192,7 +1197,7 @@ describe('B3 Hardening Round 2 G1: Refresh-job lease secrecy (R2-3, R2-4)', () =
       content: 'flowchart LR\nA-->1',
       basedOnDecisions: [d1.id],
     });
-    const d2 = await store.recordDecision('main', { title: 'D2', supersedes: d1.id });
+    const d2 = await store.recordDecision('main', { title: 'D2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
 
     const { job } = await store.createRefreshJob('main', {
       artifactType: 'diagram',
@@ -1335,7 +1340,7 @@ describe('B3 Hardening Round 2 G2: Doc/HTML/JSON file updates and Quiz version b
       content: '# Original Spec\nDetails v1.',
       basedOnDecisions: [d1.id],
     });
-    await store.recordDecision('main', { title: 'Spec v2', supersedes: d1.id });
+    await store.recordDecision('main', { title: 'Spec v2', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
 
     // Repro 1: A -> Temp (non-job) -> stale v1 claim rejected (P2 #7), and re-claiming at v2 then
     // reverting to baseVersion content A (via job) MUST still be rejected by completeJob

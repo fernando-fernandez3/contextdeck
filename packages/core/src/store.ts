@@ -1,3 +1,8 @@
+import { explicitDecisionTopic, capturedChoicesConflict } from './capture-domain.js';
+import { artifactDecisionReferences, evaluateArtifactCoverage, type CoverageNotice } from './coverage.js';
+import { extractCaptureCandidates, OpenQuestionSchema, type CaptureBatch, type CaptureProvenance, type OpenQuestion } from './capture-domain.js';
+import { readLocalProject } from './local-projects.js';
+import { assertDecisionVersion, decisionIdentity } from './decision-domain.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -352,7 +357,7 @@ export interface MutationContext {
   markConfigDirty(): void;
   setConfigPatch(
     patch: Partial<
-      Pick<BoardConfig, 'title' | 'description' | 'lenses' | 'parentBoard' | 'paths' | 'projectPath' | 'autoBackfill'>
+      Pick<BoardConfig, 'title' | 'description' | 'lenses' | 'parentBoard' | 'paths' | 'projectPath' | 'autoBackfill' | 'automaticallyAcceptCapturedDecisions'>
     >,
   ): void;
   onAfterCommit(fn: () => Promise<void>): void;
@@ -805,10 +810,27 @@ export class ContextDeckStore {
    * Writes ONLY `.runtime/readers/<readerId>.yaml` (never appends reader events to events.jsonl
    * and never bumps board.yaml). Monotonically advances via max().
    */
+  private readerHistoryCache = new Map<string, { signature: string; identity: string }>();
+  private async readerHistoryIdentity(slug: string, revision: number): Promise<string> {
+    const file = await this.safeBoardFilePath(slug, 'events.jsonl');
+    const stat = await fs.stat(file, { bigint: true });
+    const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    const key = `${slug}:${revision}`;
+    const cached = this.readerHistoryCache.get(key);
+    if (cached?.signature === signature) return cached.identity;
+    const raw = await readFileStrict(file) ?? '';
+    const events: BoardEvent[] = raw.split('\n').filter(Boolean).map(line => JSON.parse(line)).filter(e => e.revision <= revision);
+    if (!checkEventRevisionCoverage(events, 0, revision).complete) throw new ConflictError('Board event history is incomplete. Reload after recovery.');
+    const identity = crypto.createHash('sha256').update(JSON.stringify(events)).digest('hex');
+    if (this.readerHistoryCache.size > 100) this.readerHistoryCache.clear();
+    this.readerHistoryCache.set(key, { signature, identity });
+    return identity;
+  }
+
   public async ackReaderCursor(
     boardSlug: string | undefined,
     ackRevision: number,
-    options: { readerId?: string; reviewedAt?: string; now?: string } = {},
+    options: { readerId?: string; reviewedAt?: string; now?: string; historyIdentity?: string } = {},
   ): Promise<ReaderBoardCursor> {
     if (!Number.isInteger(ackRevision) || ackRevision < 0) {
       throw new ValidationError('ackRevision must be a non-negative integer.');
@@ -825,7 +847,10 @@ export class ContextDeckStore {
         const existingFile = await this.readReaderCursorFile(id);
         const prev = existingFile?.boards[slug];
         const clamped = Math.min(ackRevision, config.revision);
-        const nextRev = Math.max(prev?.lastReviewedRevision ?? 0, clamped);
+        const observedIdentity = await this.readerHistoryIdentity(slug, clamped);
+        if (options.historyIdentity && (ackRevision > config.revision || options.historyIdentity !== observedIdentity)) throw new ConflictError('Board history changed since display. Reload before marking caught up.');
+        const previousMatches = prev?.historyIdentity && prev.lastReviewedRevision <= config.revision && prev.historyIdentity === await this.readerHistoryIdentity(slug, prev.lastReviewedRevision);
+        const nextRev = Math.max(previousMatches ? prev?.lastReviewedRevision ?? 0 : 0, clamped);
         const nowStr = options.now ?? nowIso();
         // H12: Store min(reviewedAt, now) so sessions created between Catch up display and click
         // are never swallowed, while remaining monotonic against any previous lastReviewedAt.
@@ -846,6 +871,7 @@ export class ContextDeckStore {
         }
         const nextEntry: ReaderBoardCursor = {
           lastReviewedRevision: nextRev,
+          historyIdentity: await this.readerHistoryIdentity(slug, nextRev),
           lastReviewedAt: effectiveReviewedAt,
         };
         const nextFile: ReaderCursorFile = ReaderCursorFileSchema.parse({
@@ -870,12 +896,18 @@ export class ContextDeckStore {
     boardSlug?: string,
     options: { readerId?: string } = {},
   ): Promise<CatchUpReport> {
+    return withWorkspaceLock(this.runtimeDir, () => this.getCatchUpLocked(boardSlug, options), this.deckDir);
+  }
+
+  private async getCatchUpLocked(boardSlug?: string, options: { readerId?: string } = {}): Promise<CatchUpReport> {
     const slug = await this.resolveBoardSlug(boardSlug);
     const evaluatedAt = nowIso();
-    const [config, cursor] = await Promise.all([
+    const [config, savedCursor] = await Promise.all([
       this.readBoardConfig(slug),
       this.getReaderCursor(slug, options.readerId),
     ]);
+    const historyIdentity = await this.readerHistoryIdentity(slug, config.revision);
+    const cursor = savedCursor && (!savedCursor.historyIdentity || savedCursor.lastReviewedRevision > config.revision || (savedCursor.historyIdentity && savedCursor.historyIdentity !== await this.readerHistoryIdentity(slug, savedCursor.lastReviewedRevision))) ? null : savedCursor;
     const fromRevision = cursor?.lastReviewedRevision ?? 0;
 
     // H13: Fast short-circuit when already caught up at the board's current revision:
@@ -883,7 +915,7 @@ export class ContextDeckStore {
     // reading ONLY raw session metadata (for hook-created sessions newer than lastReviewedAt).
     if (cursor !== null && fromRevision >= config.revision) {
       const sessions = (await this.listAllRawSessions()).filter((s) => s.board === slug);
-      return computeCatchUp(
+      return { historyIdentity, ...computeCatchUp(
         {
           config,
           sessions,
@@ -898,7 +930,7 @@ export class ContextDeckStore {
         },
         cursor,
         { evaluatedAt },
-      );
+      ) };
     }
 
     // H13: Lightweight delta read — readEventsSince (tail only), loadContent: false,
@@ -924,7 +956,11 @@ export class ContextDeckStore {
       includeTasks: false,
     });
 
-    return computeCatchUp(
+    for (const notice of staleArtifacts) {
+      const item = notice.artifactType === 'diagram' ? await this.readDiagramById(slug, notice.artifactId) : notice.artifactType === 'media' ? await this.readMediaById(slug, notice.artifactId, { loadContent: true }) : notice.artifactType === 'quiz' ? quizzes.find(a => a.id === notice.artifactId) : undefined;
+      if (item) notice.evaluationId = evaluateArtifactCoverage(item, decisions).identity;
+    }
+    return { historyIdentity, ...computeCatchUp(
       {
         config,
         sessions,
@@ -939,7 +975,7 @@ export class ContextDeckStore {
       },
       cursor,
       { evaluatedAt },
-    );
+    ) };
   }
 
   private sessionMetadataFingerprint(meta: SessionMetadata): string {
@@ -1305,6 +1341,7 @@ export class ContextDeckStore {
       paths?: string[];
       projectPath?: string;
       autoBackfill?: boolean;
+      automaticallyAcceptCapturedDecisions?: boolean;
       setAsDefault?: boolean;
     },
     actor: Actor = DEFAULT_ACTOR,
@@ -1337,6 +1374,7 @@ export class ContextDeckStore {
         revision: 1,
         ...(input.projectPath !== undefined ? { projectPath: input.projectPath } : {}),
         ...(input.autoBackfill !== undefined ? { autoBackfill: input.autoBackfill } : {}),
+        ...(input.automaticallyAcceptCapturedDecisions !== undefined ? { automaticallyAcceptCapturedDecisions: input.automaticallyAcceptCapturedDecisions } : {}),
         lenses: input.lenses ?? DEFAULT_LENSES,
         ...(input.parentBoard !== undefined ? { parentBoard: input.parentBoard } : {}),
         ...(input.paths !== undefined ? { paths: input.paths } : {}),
@@ -1448,6 +1486,7 @@ export class ContextDeckStore {
       paths?: string[];
       projectPath?: string;
       autoBackfill?: boolean;
+      automaticallyAcceptCapturedDecisions?: boolean;
     },
     actor: Actor = DEFAULT_ACTOR,
   ): Promise<BoardConfig> {
@@ -1463,7 +1502,7 @@ export class ContextDeckStore {
       const nextPatch: Partial<
         Pick<
           BoardConfig,
-          'title' | 'description' | 'lenses' | 'parentBoard' | 'paths' | 'projectPath' | 'autoBackfill'
+          'title' | 'description' | 'lenses' | 'parentBoard' | 'paths' | 'projectPath' | 'autoBackfill' | 'automaticallyAcceptCapturedDecisions'
         >
       > = {};
       if (patch.title !== undefined) nextPatch.title = patch.title;
@@ -1473,6 +1512,7 @@ export class ContextDeckStore {
       if (patch.paths !== undefined) nextPatch.paths = patch.paths;
       if (patch.projectPath !== undefined) nextPatch.projectPath = patch.projectPath;
       if (patch.autoBackfill !== undefined) nextPatch.autoBackfill = patch.autoBackfill;
+      if (patch.automaticallyAcceptCapturedDecisions !== undefined) nextPatch.automaticallyAcceptCapturedDecisions = patch.automaticallyAcceptCapturedDecisions;
 
       tx.setConfigPatch(nextPatch);
       const ev = tx.addEvent({
@@ -1492,7 +1532,7 @@ export class ContextDeckStore {
 
   public async updateBoardConfig(
     boardSlug: string | undefined,
-    patch: Partial<Pick<BoardConfig, 'title' | 'description' | 'projectPath' | 'autoBackfill'>>,
+    patch: Partial<Pick<BoardConfig, 'title' | 'description' | 'projectPath' | 'autoBackfill' | 'automaticallyAcceptCapturedDecisions'>>,
     actor: Actor = DEFAULT_ACTOR,
   ): Promise<BoardConfig> {
     const slug = await this.resolveBoardSlug(boardSlug);
@@ -1543,7 +1583,7 @@ export class ContextDeckStore {
         let configPatch: Partial<
           Pick<
             BoardConfig,
-            'title' | 'description' | 'lenses' | 'parentBoard' | 'paths' | 'projectPath' | 'autoBackfill'
+            'title' | 'description' | 'lenses' | 'parentBoard' | 'paths' | 'projectPath' | 'autoBackfill' | 'automaticallyAcceptCapturedDecisions'
           >
         > = {};
         const stagedWrites: StagedWrite[] = [];
@@ -2639,7 +2679,14 @@ export class ContextDeckStore {
 
   public async listBackfillJobs(boardSlug?: string): Promise<BackfillJob[]> {
     const slug = await this.resolveBoardSlug(boardSlug);
-    return this.readBackfillJobsStrict(slug);
+    const historical = await this.readBackfillJobsStrict(slug);
+    const jobs = await this.listJobsRaw(slug);
+    return historical.map(item => {
+      if (!item.refreshJobId) return item;
+      const job = jobs.find(j => j.id === item.refreshJobId);
+      const status: BackfillJob['status'] = !job || job.status === 'blocked' || job.status === 'failed' ? 'error' : job.status === 'done' ? 'completed' : job.status === 'claimed' ? 'running' : 'queued';
+      return { ...item, status, ...(job?.blockedReason ? { error: job.blockedReason } : {}) };
+    });
   }
 
   public async upsertBackfillJob(
@@ -3401,7 +3448,7 @@ export class ContextDeckStore {
           const canonicalDeck = await canonicalizePath(this.deckDir);
           const candidateDeck = path.join(trusted.projectRoot, CONTEXTDECK_DIR_NAME);
           const realCandidateDeck = await canonicalizePath(candidateDeck);
-          if (trusted.source === 'binding' && realCandidateDeck !== canonicalDeck) {
+          if (trusted.source === 'binding' && realCandidateDeck !== canonicalDeck && !readLocalProject(trusted.projectRoot, { env: options.env ?? this.runtimeEnv, homeDir: options.homeDir ?? this.runtimeHomeDir })?.zeroFootprint) {
             const deckStat = await fs.lstat(candidateDeck).catch(() => null);
             if (deckStat && deckStat.isDirectory() && !deckStat.isSymbolicLink()) {
               const projDeckDir = await assertExactContainedPath(trusted.projectRoot, candidateDeck, {
@@ -3710,6 +3757,10 @@ export class ContextDeckStore {
       events,
     });
 
+    for (const notice of drift.staleArtifacts) {
+      const item = notice.artifactType === 'diagram' ? diagrams.find(a => a.id === notice.artifactId) : notice.artifactType === 'media' ? media.find(a => a.id === notice.artifactId) : notice.artifactType === 'quiz' ? quizzes.find(a => a.id === notice.artifactId) : undefined;
+      if (item) notice.evaluationId = evaluateArtifactCoverage(item, decisions).identity;
+    }
     return {
       config,
       brief,
@@ -4327,6 +4378,7 @@ export class ContextDeckStore {
     supersedingId: string,
     targetId: string,
     now: string,
+    expectedTargetVersion: number | undefined,
     inMemoryExisting?: Decision[],
   ): Promise<Decision | undefined> {
     validateEntityId(targetId, 'supersedes');
@@ -4354,14 +4406,17 @@ export class ContextDeckStore {
     }
 
     const oldDecision = await loadDecision(targetId);
-    if (!oldDecision) {
-      return undefined;
-    }
+    if (!oldDecision) throw new ConflictError(`Superseded decision ${targetId} no longer exists.`);
+    if (oldDecision.status === 'rejected') throw new ConflictError('Rejected decisions cannot be superseded.');
 
     if (oldDecision.supersededBy && oldDecision.supersededBy !== supersedingId) {
       throw new ValidationError(
         `Decision ${targetId} is already superseded by ${oldDecision.supersededBy}; supersede ${oldDecision.supersededBy} instead.`,
       );
+    }
+
+    if (expectedTargetVersion === undefined || (oldDecision.version ?? 1) !== expectedTargetVersion) {
+      throw new ConflictError('Supersession target changed or was not observed. Reload before acceptance.');
     }
 
     const statusBeforeSupersede =
@@ -4371,6 +4426,7 @@ export class ContextDeckStore {
 
     const updatedOld: Decision = DecisionSchema.parse({
       ...oldDecision,
+      version: (oldDecision.version ?? 1) + 1,
       status: 'superseded',
       supersededBy: supersedingId,
       ...(statusBeforeSupersede !== undefined ? { statusBeforeSupersede } : {}),
@@ -4393,6 +4449,7 @@ export class ContextDeckStore {
       title: string;
       status?: DecisionStatus;
       supersedes?: string | null;
+      expectedSupersedesVersion?: number;
       sessionId?: string | null;
       tags?: string[];
       summary?: string;
@@ -4400,6 +4457,7 @@ export class ContextDeckStore {
     },
     actorOverride?: Actor,
     inMemoryExisting?: Decision[],
+    capture?: { provenance: CaptureProvenance; conflictsWith?: string[] },
   ): Promise<Decision> {
     const input = parseStrict(RecordDecisionInputSchema.omit({ actor: true }), rawInput, 'decision');
     const effActor = actorOverride ?? tx.actor;
@@ -4409,6 +4467,9 @@ export class ContextDeckStore {
     let isNewSequential = false;
     if (input.id) {
       id = validateEntityId(input.id, 'decisionId');
+      if (await this.readDecisionById(tx.slug, id) || inMemoryExisting?.some(d => d.id === id)) {
+        throw new ConflictError(`Decision ${id} already exists. Use a versioned correction.`);
+      }
     } else {
       isNewSequential = true;
       const diskFiles = await listFilesStrict(decisionsDir, '.md');
@@ -4428,6 +4489,7 @@ export class ContextDeckStore {
     const decision = DecisionSchema.parse({
       id,
       title: input.title,
+      ...(capture ?? {}),
       status: input.status ?? 'accepted',
       supersedes: input.supersedes ?? null,
       supersededBy: null,
@@ -4440,12 +4502,13 @@ export class ContextDeckStore {
     });
 
     let oldDecision: Decision | undefined;
-    if (decision.supersedes) {
+    if (decision.status === 'accepted' && decision.supersedes) {
       oldDecision = await this.applySupersessionUnlocked(
         tx,
         decision.id,
         decision.supersedes,
         now,
+        input.expectedSupersedesVersion,
         inMemoryExisting,
       );
     }
@@ -4453,7 +4516,7 @@ export class ContextDeckStore {
     const decPath = await this.safeBoardFilePath(tx.slug, 'decisions', `${decision.id}.md`);
     const { rationale, ...frontmatter } = decision;
     tx.stageFile(decPath, stringifyFrontmatter(frontmatter, rationale), {
-      noClobber: isNewSequential,
+      noClobber: true,
     });
 
     if (inMemoryExisting) {
@@ -4462,14 +4525,15 @@ export class ContextDeckStore {
 
     const eventActor: Actor = sessionId ? { ...effActor, sessionId } : effActor;
     tx.addEvent({
-      kind: decision.supersedes ? 'decision.superseded' : 'decision.recorded',
+      kind: oldDecision ? 'decision.superseded' : 'decision.recorded',
       entityId: decision.id,
       summary: decision.supersedes
         ? `Recorded ${decision.id} ("${decision.title}"), superseding ${decision.supersedes}`
         : `Recorded ${decision.id} ("${decision.title}")`,
       actor: eventActor,
       details: {
-        ...(decision.supersedes ? { supersedes: decision.supersedes } : {}),
+        undo: { before: oldDecision ? [oldDecision] : [], after: [decision, ...(oldDecision ? [{ ...oldDecision, status: 'superseded', supersededBy: decision.id, version: (oldDecision.version ?? 1) + 1 }] : [])] },
+        ...(oldDecision ? { supersedes: decision.supersedes } : {}),
         before: oldDecision
           ? {
               id: oldDecision.id,
@@ -4660,6 +4724,7 @@ export class ContextDeckStore {
     if (job.leaseExpiresAt && Date.parse(job.leaseExpiresAt) <= nowMs) {
       throw new ConflictError(`Lease for refresh job "${jobId}" has expired.`);
     }
+    if (job.contextDigest && job.contextDigest !== ContextDeckStore.computeAcceptedDecisionDigest(await this.listDecisions(slug))) throw new ConflictError('Decisions changed during refresh. Queue a new evaluation.');
     return {
       job,
       claimFingerprint: ContextDeckStore.computeClaimFingerprintFromHash(verifiedHash),
@@ -4880,6 +4945,9 @@ export class ContextDeckStore {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     });
+
+    if (existing?.coverage) diagram.coverage = existing.coverage;
+    if (activeClaim) diagram.coverage = evaluateArtifactCoverage(diagram, await this.listDecisions(tx.slug)).coverage;
 
     const ext = diagram.kind === 'excalidraw' ? '.excalidraw' : '.mmd';
     const { content, ...meta } = diagram;
@@ -5151,6 +5219,8 @@ export class ContextDeckStore {
       boardRevisionAtUpdate: ev.revision,
       updatedAt: now,
     });
+
+    if (activeClaim) updated.coverage = evaluateArtifactCoverage(updated, await this.listDecisions(tx.slug)).coverage;
 
     const metaPath = await assertExactContainedPath(
       mediaDir,
@@ -6062,6 +6132,100 @@ export class ContextDeckStore {
     );
   }
 
+  /** Commit normalized, verified messages, entities and receipt under the existing journal lock.
+   * The caller must be the trusted parser or direct human ingest adapter, never model output. */
+  public async commitCapture(boardSlug: string | undefined, batch: CaptureBatch, revalidate: () => Promise<void> = async () => {}): Promise<{ decisions: Decision[]; questions: OpenQuestion[]; replay: boolean }> {
+    if (batch.messages.length > 20000) throw new ValidationError('Capture range is too large.');
+    const streamKey = crypto.createHash('sha256').update(batch.stream).digest('hex');
+    const candidates = extractCaptureCandidates(batch.messages);
+    const hashes = batch.messages.map(m => crypto.createHash('sha256').update(JSON.stringify(batch.finalizedNative
+      ? [m.id, m.role, m.text, m.branch, m.origin, m.turnId, m.promptId, m.generationId]
+      : [m.id, m.role, m.text, m.branch])).digest('hex'));
+    return this.mutate(boardSlug, { type: 'system', harness: 'capture' }, async tx => {
+      await revalidate();
+      const cursorPath = await this.safeBoardFilePath(tx.slug, 'captures', `cursor_${streamKey}.json`);
+      const raw = await readFileStrict(cursorPath);
+      const previous = raw ? JSON.parse(raw) as { sourceIdentity: string; hashes: string[]; decisionIds: string[]; handledIds?: string[]; finalizedNative?: boolean; nativeState?: CaptureBatch['nativeState'] } : null;
+      if (previous && Boolean(previous.finalizedNative) !== Boolean(batch.finalizedNative)) throw new ConflictError('Capture receipt mode cannot change.');
+      if (previous && (previous.sourceIdentity !== batch.sourceIdentity || previous.hashes.length > hashes.length || previous.hashes.some((hash, index) => hashes[index] !== hash))) {
+        throw new ConflictError('Capture source was replaced, truncated or rewritten. Cursor not advanced.');
+      }
+      const consumed = previous?.hashes.length ?? 0;
+      const handledIds = previous?.handledIds ?? [];
+      const pendingCandidates = candidates.filter(c => !handledIds.includes(c.messageId));
+      if (consumed === hashes.length && previous && !pendingCandidates.length && JSON.stringify(previous.nativeState) === JSON.stringify(batch.nativeState)) return { decisions: [], questions: [], replay: true };
+      const existing = await this.listDecisions(tx.slug);
+      const decisions: Decision[] = []; const questions: OpenQuestion[] = [];
+      for (const candidate of pendingCandidates) {
+        const messageKey = crypto.createHash('sha256').update(`${batch.stream}:${candidate.messageId}`).digest('hex');
+        const provenance: CaptureProvenance = {
+          harness: batch.harness, profile: batch.profile, sourceSession: crypto.createHash('sha256').update(batch.session).digest('hex'),
+          branch: batch.messages.find(m => m.id === candidate.messageId)!.branch, parserVersion: batch.parserVersion, extractorVersion: 'commitment-grammar-v2', messageKey,
+          evidence: candidate.evidence, settingsRevision: tx.initialConfig.revision,
+        };
+        if (candidate.kind === 'question') {
+          const question = OpenQuestionSchema.parse({ id: `question_${messageKey.slice(0, 32)}`, title: candidate.title, version: 1, provenance });
+          tx.stageFile(await this.safeBoardFilePath(tx.slug, 'questions', `${question.id}.json`), JSON.stringify(question) + '\n', { noClobber: true });
+          tx.addEvent({ kind: 'question.captured', entityId: question.id, summary: question.title });
+          questions.push(question); continue;
+        }
+        const normalizedTitle = (title: string) => title.toLowerCase().replace(/^(use|adopt|choose) /, '').replace(/[.!]$/, '');
+        const target = candidate.replacesTitle ? existing.find(d => normalizedTitle(d.title) === normalizedTitle(candidate.replacesTitle!)) : undefined;
+        const topic = explicitDecisionTopic(candidate.title);
+        const sameTopicConflicts = topic ? existing.filter(d => d.status === 'accepted' && explicitDecisionTopic(d.title)?.topic === topic.topic && capturedChoicesConflict(explicitDecisionTopic(d.title)!.choice, topic.choice)).map(d => d.id) : [];
+        const conflicts = candidate.replacesTitle && (!target || target.status !== 'accepted') ? existing.filter(d => d.status === 'accepted').map(d => d.id) : candidate.replacesTitle ? [] : sameTopicConflicts;
+        const decision = await this.recordDecisionUnlocked(tx, {
+          id: `dec_capture_${messageKey.slice(0, 32)}`, title: candidate.title,
+          ...(topic ? { tags: [topic.topic] } : {}),
+          status: candidate.authority && tx.initialConfig.automaticallyAcceptCapturedDecisions && !conflicts.length && (!candidate.replacesTitle || target) ? 'accepted' : 'proposed',
+          ...(target?.status === 'accepted' ? { supersedes: target.id, expectedSupersedesVersion: target.version ?? 1 } : {}),
+        }, undefined, existing, { provenance, ...(conflicts.length ? { conflictsWith: conflicts } : {}) });
+        decisions.push(decision);
+      }
+      const receipt = { sourceIdentity: batch.sourceIdentity, hashes, ...(batch.finalizedNative ? { finalizedNative: true, nativeState: batch.nativeState } : {}), handledIds: batch.finalizedNative ? batch.messages.map(m => m.id) : [...handledIds, ...pendingCandidates.map(c => c.messageId)], decisionIds: [...(previous?.decisionIds ?? []), ...decisions.map(d => d.id)] };
+      tx.stageFile(cursorPath, JSON.stringify(receipt) + '\n');
+      tx.addEvent({ kind: 'capture.received', summary: `Captured ${decisions.length} decisions and ${questions.length} questions`, details: { streamKey, from: consumed, to: hashes.length, parserVersion: batch.parserVersion, decisionIds: decisions.map(d => d.id), questionIds: questions.map(q => q.id) } });
+      return { decisions, questions, replay: false };
+    });
+  }
+
+  /** Protected native processor progress is part of the same capture journal receipt. */
+  public async readNativeCaptureState(boardSlug: string, stream: string): Promise<CaptureBatch['nativeState']> {
+    const key = crypto.createHash('sha256').update(stream).digest('hex');
+    const raw = await readFileStrict(await this.safeBoardFilePath(boardSlug, 'captures', `cursor_${key}.json`));
+    return raw ? JSON.parse(raw).nativeState : undefined;
+  }
+
+  public async ingestHumanText(boardSlug: string | undefined, requestId: string, text: string): Promise<{ decisions: Decision[]; questions: OpenQuestion[]; replay: boolean }> {
+    if (!/^[a-zA-Z0-9_-]{8,100}$/.test(requestId) || text.length > 16000) throw new ValidationError('Invalid ingest request.');
+    // Direct authenticated user action only. No embedded role labels or supplied authority fields.
+    return this.commitCapture(boardSlug, { stream: `explicit:${requestId}`, sourceIdentity: requestId, harness: 'human', profile: 'explicit', session: requestId, parserVersion: 'explicit-v1', messages: [{ id: requestId, role: 'user', origin: 'human', text, branch: 'main' }] });
+  }
+
+  public async listOpenQuestions(boardSlug?: string): Promise<OpenQuestion[]> {
+    const slug = await this.resolveBoardSlug(boardSlug);
+    const dir = await this.safeBoardFilePath(slug, 'questions');
+    const files = await listFilesStrict(dir, '.json');
+    return Promise.all(files.map(async file => OpenQuestionSchema.parse(JSON.parse((await readFileStrict(await this.safeBoardFilePath(slug, 'questions', file)))!))));
+  }
+
+  public async resolveOpenQuestion(boardSlug: string | undefined, id: string, expectedVersion: number, decisionId: string): Promise<OpenQuestion> {
+    validateEntityId(id); validateEntityId(decisionId);
+    return this.mutate(boardSlug, { type: 'human' }, async tx => {
+      const file = await this.safeBoardFilePath(tx.slug, 'questions', `${id}.json`);
+      const raw = await readFileStrict(file);
+      if (!raw) throw new NotFoundError('Open question not found.');
+      const current = OpenQuestionSchema.parse(JSON.parse(raw));
+      if (current.version !== expectedVersion || current.status !== 'open') throw new ConflictError('Question changed.');
+      const decision = await this.readDecisionById(tx.slug, decisionId);
+      if (decision?.status !== 'accepted') throw new ConflictError('Resolve with a current accepted decision.');
+      const updated = { ...current, version: current.version + 1, status: 'resolved' as const, resolutionDecisionId: decisionId };
+      tx.stageFile(file, JSON.stringify(updated) + '\n');
+      tx.addEvent({ kind: 'question.resolved', entityId: id, summary: `Resolved question with ${decisionId}`, details: { before: current, after: updated } });
+      return updated;
+    });
+  }
+
   public async recordDecision(
     boardSlug: string | undefined,
     input: {
@@ -6069,6 +6233,7 @@ export class ContextDeckStore {
       title: string;
       status?: DecisionStatus;
       supersedes?: string | null;
+      expectedSupersedesVersion?: number;
       sessionId?: string | null;
       tags?: string[];
       summary?: string;
@@ -6082,136 +6247,84 @@ export class ContextDeckStore {
   public async updateDecision(
     boardSlug: string | undefined,
     decisionId: string,
-    rawPatch: Partial<
-      Pick<Decision, 'title' | 'status' | 'summary' | 'rationale' | 'tags' | 'supersedes'>
-    >,
+    rawPatch: Partial<Pick<Decision, 'title' | 'status' | 'summary' | 'rationale' | 'tags' | 'supersedes'>> & { expectedVersion?: number; expectedSupersedesVersion?: number },
     actor: Actor = DEFAULT_ACTOR,
   ): Promise<Decision> {
     validateEntityId(decisionId, 'decisionId');
     const patch = parseStrict(UpdateDecisionPatchSchema.omit({ actor: true }), rawPatch, 'decision patch');
-
-    return this.mutate(boardSlug, actor, async (tx) => {
+    return this.mutate(boardSlug, actor, async tx => {
       const existing = await this.readDecisionById(tx.slug, decisionId);
-      if (!existing) {
-        throw new NotFoundError(`Decision "${decisionId}" not found on board "${tx.slug}".`);
+      if (!existing) throw new NotFoundError(`Decision ${decisionId} not found.`);
+      assertDecisionVersion(existing, patch.expectedVersion);
+      if ((existing.supersededBy && (patch.supersedes !== undefined || patch.status === 'accepted')) || patch.status === 'superseded') {
+        throw new ValidationError('Correct the current decision or undo the supersession first.');
       }
+      const { expectedVersion: _, expectedSupersedesVersion, ...changes } = patch;
       const now = nowIso();
-      const { statusBeforeSupersede: existingPriorStatus, ...restExisting } = existing;
-      const nextStatus = patch.status ?? existing.status;
-      const updated = DecisionSchema.parse({
-        ...restExisting,
-        ...(nextStatus === 'superseded' && existingPriorStatus !== undefined
-          ? { statusBeforeSupersede: existingPriorStatus }
-          : {}),
-        ...(patch.title !== undefined ? { title: patch.title } : {}),
-        ...(patch.status !== undefined ? { status: patch.status } : {}),
-        ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
-        ...(patch.rationale !== undefined ? { rationale: patch.rationale } : {}),
-        ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
-        ...(patch.supersedes !== undefined ? { supersedes: patch.supersedes } : {}),
-        updatedAt: now,
-      });
-
-      // H9 / R3-5: Keep supersession graph consistent using the shared helper
-      // (rejects self-supersede and cycles) and restore previous target when supersedes changes away.
-      const prevSupersedes = existing.supersedes ?? null;
-      const nextSupersedes = patch.supersedes !== undefined ? patch.supersedes : prevSupersedes;
-      const supersedesChanged = patch.supersedes !== undefined && nextSupersedes !== prevSupersedes;
-      const supersedingTarget =
-        patch.supersedes !== undefined && patch.supersedes !== null ? patch.supersedes : null;
-
-      let oldDecision: Decision | undefined;
-      if (supersedingTarget) {
-        oldDecision = await this.applySupersessionUnlocked(tx, updated.id, supersedingTarget, now);
+      const updated = DecisionSchema.parse({ ...existing, ...changes, version: (existing.version ?? 1) + 1, updatedAt: now });
+      const before: Decision[] = [existing];
+      const after: Decision[] = [updated];
+      const previouslyActive = existing.status === 'accepted' && existing.supersedes;
+      const nextActive = updated.status === 'accepted' && updated.supersedes;
+      if (previouslyActive && previouslyActive !== nextActive) {
+        const old = await this.readDecisionById(tx.slug, previouslyActive);
+        if (!old || old.supersededBy !== existing.id) throw new ConflictError('Supersession graph changed.');
+        const restored = DecisionSchema.parse({ ...old, status: old.status === 'superseded' ? old.statusBeforeSupersede ?? 'accepted' : old.status, supersededBy: null, statusBeforeSupersede: undefined, version: (old.version ?? 1) + 1, updatedAt: now });
+        before.push(old); after.push(restored);
+        tx.addEvent({ kind: 'decision.updated', entityId: old.id, summary: `Restored decision ${old.id}`, details: { before: old, after: restored, unSupersededBy: updated.id } });
       }
-
-      let restoredPrevious: { before: Decision; after: Decision } | undefined;
-      if (supersedesChanged && prevSupersedes) {
-        const prevTarget = await this.readDecisionById(tx.slug, prevSupersedes);
-        if (prevTarget && prevTarget.supersededBy === updated.id) {
-          const { statusBeforeSupersede: priorStatus, ...restPrevTarget } = prevTarget;
-          const restoredTarget = DecisionSchema.parse({
-            ...restPrevTarget,
-            supersededBy: null,
-            status:
-              prevTarget.status === 'superseded'
-                ? (priorStatus ?? 'accepted')
-                : prevTarget.status,
-            updatedAt: now,
-          });
-          const prevPath = await this.safeBoardFilePath(
-            tx.slug,
-            'decisions',
-            `${restoredTarget.id}.md`,
-          );
-          const { rationale: prevRat, ...prevFm } = restoredTarget;
-          tx.stageFile(prevPath, stringifyFrontmatter(prevFm, prevRat));
-          restoredPrevious = { before: prevTarget, after: restoredTarget };
+      if (nextActive && nextActive !== previouslyActive) {
+        const observedTarget = await this.readDecisionById(tx.slug, nextActive);
+        if (!observedTarget || expectedSupersedesVersion === undefined || (observedTarget.version ?? 1) !== expectedSupersedesVersion) throw new ConflictError('Supersession target changed or was not observed. Reload before acceptance.');
+        const target = await this.applySupersessionUnlocked(tx, updated.id, nextActive, now, expectedSupersedesVersion);
+        if (target) {
+          before.push(target);
+          // applySupersessionUnlocked already staged this node.
+          after.push(DecisionSchema.parse({ ...target, status: 'superseded', supersededBy: updated.id, statusBeforeSupersede: target.status, version: (target.version ?? 1) + 1, updatedAt: now }));
         }
       }
-
-      const decPath = await this.safeBoardFilePath(tx.slug, 'decisions', `${updated.id}.md`);
-      const { rationale, ...frontmatter } = updated;
-      tx.stageFile(decPath, stringifyFrontmatter(frontmatter, rationale));
-
-      if (restoredPrevious) {
-        tx.addEvent({
-          kind: 'decision.updated',
-          entityId: restoredPrevious.after.id,
-          summary: `Restored decision ${restoredPrevious.after.id} ("${restoredPrevious.after.title}") [${restoredPrevious.after.status}] (no longer superseded by ${updated.id})`,
-          details: {
-            before: {
-              status: restoredPrevious.before.status,
-              title: restoredPrevious.before.title,
-              summary: restoredPrevious.before.summary,
-            },
-            after: {
-              status: restoredPrevious.after.status,
-              title: restoredPrevious.after.title,
-              summary: restoredPrevious.after.summary,
-            },
-            unSupersededBy: updated.id,
-          },
-        });
+      for (const node of after) {
+        if (node.id === nextActive && nextActive !== previouslyActive) continue;
+        const { rationale, ...fm } = node;
+        tx.stageFile(await this.safeBoardFilePath(tx.slug, 'decisions', `${node.id}.md`), stringifyFrontmatter(fm, rationale));
       }
-
-      if (supersedingTarget) {
-        tx.addEvent({
-          kind: 'decision.superseded',
-          entityId: updated.id,
-          summary: `Updated decision ${updated.id} ("${updated.title}"), superseding ${supersedingTarget}`,
-          details: {
-            supersedes: supersedingTarget,
-            ...(supersedesChanged && prevSupersedes ? { previousSupersedes: prevSupersedes } : {}),
-            before: oldDecision
-              ? {
-                  id: oldDecision.id,
-                  status: oldDecision.status,
-                  title: oldDecision.title,
-                  summary: oldDecision.summary,
-                }
-              : null,
-            after: {
-              id: updated.id,
-              status: updated.status,
-              title: updated.title,
-              summary: updated.summary,
-            },
-          },
-        });
-      } else {
-        tx.addEvent({
-          kind: 'decision.updated',
-          entityId: updated.id,
-          summary: `Updated decision ${updated.id} ("${updated.title}") [${updated.status}]`,
-          details: {
-            ...(supersedesChanged && prevSupersedes ? { clearedSupersedes: prevSupersedes } : {}),
-            before: { status: existing.status, title: existing.title, summary: existing.summary },
-            after: { status: updated.status, title: updated.title, summary: updated.summary },
-          },
-        });
-      }
+      tx.addEvent({
+        kind: nextActive && nextActive !== previouslyActive ? 'decision.superseded' : 'decision.updated',
+        entityId: updated.id,
+        summary: `Updated decision ${updated.id} ("${updated.title}") [${updated.status}]`,
+        details: { before: nextActive && nextActive !== previouslyActive ? before.find(d => d.id === nextActive) : { status: existing.status, title: existing.title, summary: existing.summary }, after: nextActive && nextActive !== previouslyActive ? updated : { status: updated.status, title: updated.title, summary: updated.summary }, ...(nextActive ? { supersedes: nextActive } : {}), undo: { before, after } },
+      });
       return updated;
+    });
+  }
+
+  public async undoDecision(boardSlug: string | undefined, decisionId: string, expectedVersion: number, actor: Actor = { type: 'human' }): Promise<Decision> {
+    validateEntityId(decisionId, 'decisionId');
+    return this.mutate(boardSlug, actor, async tx => {
+      const events = await this.readEvents(tx.slug, tx.initialConfig.revision);
+      const existing = await this.readDecisionById(tx.slug, decisionId);
+      if (!existing) throw new NotFoundError('Decision not found.');
+      const repeated = events.find(e => e.kind === 'decision.undone' && e.entityId === decisionId && e.details?.expectedVersion === expectedVersion);
+      if (repeated) return existing;
+      assertDecisionVersion(existing, expectedVersion);
+      const event = [...events].reverse().find(e => e.entityId === decisionId && e.details?.undo);
+      if (!event) throw new ConflictError('No reversible decision event is available.');
+      const undo = event.details!.undo as { before: Decision[]; after: Decision[] };
+      for (const node of undo.after) {
+        const current = await this.readDecisionById(tx.slug, node.id);
+        if (!current || decisionIdentity(current) !== decisionIdentity(node)) throw new ConflictError('Decision graph changed after this event.');
+      }
+      let result = existing;
+      for (const node of undo.after) {
+        const prior = undo.before.find(d => d.id === node.id);
+        const compensated = DecisionSchema.parse({ ...(prior ?? node), ...(prior ? {} : { status: 'rejected', supersededBy: null }), version: (node.version ?? 1) + 1, updatedAt: nowIso() });
+        const { rationale, ...fm } = compensated;
+        tx.stageFile(await this.safeBoardFilePath(tx.slug, 'decisions', `${node.id}.md`), stringifyFrontmatter(fm, rationale));
+        if (node.id === decisionId) result = compensated;
+        else tx.addEvent({ kind: 'decision.updated', entityId: node.id, summary: `Restored decision ${node.id}`, details: { before: node, after: compensated, compensationFor: event.id } });
+      }
+      tx.addEvent({ kind: 'decision.undone', entityId: decisionId, summary: `Undid decision change ${decisionId}`, details: { eventId: event.id, expectedVersion, before: existing, after: result } });
+      return result;
     });
   }
 
@@ -7020,6 +7133,7 @@ export class ContextDeckStore {
         updatedAt: now,
       });
 
+      if (activeClaim) updated.coverage = evaluateArtifactCoverage(updated, await this.listDecisions(tx.slug)).coverage;
       const quizPath = await this.safeBoardFilePath(tx.slug, 'quizzes', `${updated.id}.quiz.json`);
       tx.stageFile(quizPath, `${JSON.stringify(updated, null, 2)}\n`);
       return updated;
@@ -7104,6 +7218,43 @@ export class ContextDeckStore {
    * Drift clears only while the latest replacement equals `againstDecisionId` (auto re-stale on next supersede).
    * Tasks are NOT refresh/confirm targets (D17).
    */
+  public async getCoverageNotices(boardSlug?: string): Promise<CoverageNotice[]> {
+    const snapshot = await this.getSnapshot(boardSlug);
+    const notices: CoverageNotice[] = [];
+    for (const [artifactType, items] of [['diagram', snapshot.diagrams], ['media', snapshot.media], ['quiz', snapshot.quizzes]] as const) {
+      for (const artifact of items) {
+        const evaluation = evaluateArtifactCoverage(artifact, snapshot.decisions);
+        if (evaluation.gap || evaluation.outdated) notices.push({ artifactType, artifactId: artifact.id, title: artifact.title, artifactVersion: artifact.version, evaluationId: evaluation.identity, state: evaluation.outdated ? 'outdated' : 'needs_review', decisionIds: Object.keys(evaluation.coverage.evaluated), scopeTags: evaluation.coverage.scopeTags });
+      }
+    }
+    return notices;
+  }
+
+  public async acknowledgeCoverage(boardSlug: string | undefined, artifactType: RefreshJobArtifactType, artifactId: string, evaluationId: string, scopeTags?: string[] | null): Promise<void> {
+    validateEntityId(artifactId);
+    return this.mutate(boardSlug, { type: 'human' }, async tx => {
+      const item = artifactType === 'diagram' ? await this.readDiagramById(tx.slug, artifactId) : artifactType === 'media' ? await this.readMediaById(tx.slug, artifactId, { loadContent: true }) : await this.readQuizById(tx.slug, artifactId);
+      if (!item) throw new NotFoundError('Artifact not found.');
+      const decisions = await this.listDecisions(tx.slug);
+      const evaluation = evaluateArtifactCoverage(item, decisions);
+      if (evaluation.identity !== evaluationId) throw new ConflictError('Artifact or decisions changed since display. Reload before confirming.');
+      const confirmations = { ...item.confirmations };
+      const decisionMap = new Map(decisions.map(d => [d.id, d]));
+      for (const id of artifactDecisionReferences(item)) {
+        const current = decisionMap.get(id);
+        if (current && current.status !== 'accepted') confirmations[id] = ArtifactConfirmationSchema.parse({ againstDecisionId: resolveLatestDecision(id, decisionMap)?.id ?? id, confirmedBy: 'human', actorType: 'human', confirmedAt: nowIso() });
+      }
+      if (scopeTags !== undefined && (scopeTags !== null && (scopeTags.length > 50 || scopeTags.some(t => typeof t !== 'string' || t.length > 100)))) throw new ValidationError('Invalid relevance scope.');
+      const updated = { ...item, confirmations: scopeTags === undefined ? confirmations : item.confirmations, coverage: scopeTags === undefined ? evaluation.coverage : { ...evaluation.coverage, scopeTags, evaluated: {} } };
+      const directory = artifactType === 'diagram' ? 'diagrams' : artifactType === 'media' ? 'media' : 'quizzes';
+      const filename = artifactType === 'quiz' ? `${artifactId}.quiz.json` : `${artifactId}.meta.yaml`;
+      const { content: _, ...meta } = updated as typeof updated & { content?: string };
+      const persisted = artifactType === 'media' && !('filePath' in item && item.filePath) ? updated : meta;
+      tx.stageFile(await this.safeBoardFilePath(tx.slug, directory, filename), artifactType === 'quiz' ? JSON.stringify(persisted) + '\n' : dumpYaml(persisted));
+      tx.addEvent({ kind: scopeTags === undefined ? 'artifact.coverage_confirmed' : 'artifact.scope_changed', entityId: artifactId, summary: `Confirmed coverage for "${item.title}"`, details: { evaluationId, coverage: evaluation.coverage } });
+    });
+  }
+
   public async confirmArtifact(
     boardSlug: string | undefined,
     artifactType: RefreshJobArtifactType,
@@ -7111,9 +7262,10 @@ export class ContextDeckStore {
     rawInput: {
       note?: string;
       decisionIds?: string[];
-      artifactVersion?: number;
-      expectedAgainst?: Record<string, string>;
-    } = {},
+      artifactVersion: number;
+      expectedAgainst: Record<string, string>;
+      evaluationId: string;
+    },
     actor: Actor = DEFAULT_ACTOR,
   ): Promise<Diagram | MediaArtifact | Quiz> {
     const validType = parseStrict(RefreshJobArtifactTypeSchema, artifactType, 'artifactType');
@@ -7132,15 +7284,19 @@ export class ContextDeckStore {
         actorType;
 
       const buildConfirmations = (
-        currentVersion: number,
+        artifact: Diagram | MediaArtifact | Quiz,
         existingConfirmations: Record<string, ArtifactConfirmation>,
         referencedDecisionIds: string[],
       ): {
         nextConfirmations: Record<string, ArtifactConfirmation>;
         confirmedAgainst: Array<{ staleId: string; againstId: string }>;
       } => {
+        const currentVersion = artifact.version;
+        if (evaluateArtifactCoverage(artifact, decisions).identity !== input.evaluationId) {
+          throw new ConflictError('Artifact or decisions changed since display. Reload before confirming.');
+        }
         // H9: Reject confirmation if the artifact changed since display
-        if (input.artifactVersion !== undefined && currentVersion !== input.artifactVersion) {
+        if (currentVersion !== input.artifactVersion) {
           throw new ConflictError(
             `Artifact "${artifactId}" is now at version ${currentVersion}, not displayed version ${input.artifactVersion}. Refetch before confirming.`,
           );
@@ -7215,7 +7371,7 @@ export class ContextDeckStore {
         const item = await this.readDiagramById(tx.slug, artifactId);
         if (!item) throw new NotFoundError(`Diagram "${artifactId}" not found.`);
         const { nextConfirmations, confirmedAgainst } = buildConfirmations(
-          item.version,
+          item,
           item.confirmations,
           item.basedOnDecisions,
         );
@@ -7247,7 +7403,7 @@ export class ContextDeckStore {
         const item = await this.readMediaById(tx.slug, artifactId, { loadContent: true });
         if (!item) throw new NotFoundError(`Media "${artifactId}" not found.`);
         const { nextConfirmations, confirmedAgainst } = buildConfirmations(
-          item.version,
+          item,
           item.confirmations,
           item.basedOnDecisions,
         );
@@ -7287,7 +7443,7 @@ export class ContextDeckStore {
         ...quiz.questions.flatMap((q) => q.relatedDecisionIds ?? []),
       ];
       const { nextConfirmations, confirmedAgainst } = buildConfirmations(
-        quiz.version,
+        quiz,
         quiz.confirmations,
         allQuizDecs,
       );
@@ -7324,24 +7480,40 @@ export class ContextDeckStore {
       artifactType: RefreshJobArtifactType;
       artifactId: string;
       reason?: string;
+      evaluationId?: string;
+      expectedVersion?: number;
     },
     actor: Actor = DEFAULT_ACTOR,
   ): Promise<{ job: PublicRefreshJob; deduplicated: boolean }> {
     const input = parseStrict(CreateRefreshJobInputSchema.omit({ actor: true }), rawInput, 'refresh job');
 
     return this.mutate(boardSlug, actor, async (tx) => {
+      if (input.evaluationId || input.expectedVersion !== undefined) {
+        const artifact = input.artifactType === 'diagram' ? await this.readDiagramById(tx.slug, input.artifactId) : input.artifactType === 'media' ? await this.readMediaById(tx.slug, input.artifactId, { loadContent: true }) : await this.readQuizById(tx.slug, input.artifactId);
+        if (!artifact || (input.expectedVersion !== undefined && artifact.version !== input.expectedVersion) || (input.evaluationId && evaluateArtifactCoverage(artifact, await this.listDecisions(tx.slug)).identity !== input.evaluationId)) throw new ConflictError('Artifact or decisions changed since display. Reload before queueing.');
+      }
       // Dedupe active (queued or claimed) jobs per artifact (D19, R2-3: always redact lease fields)
       const existingJobs = await this.listJobsRaw(tx.slug);
       const active = existingJobs.find(
         (j) =>
           j.artifactType === input.artifactType &&
           j.artifactId === input.artifactId &&
-          (j.status === 'queued' || j.status === 'claimed'),
+          (j.status === 'queued' || j.status === 'claimed' || j.status === 'blocked'),
       );
       if (active) {
+        if (active.status === 'blocked' && actor.type === 'human' && !!input.evaluationId) {
+          const retried = RefreshJobSchema.parse({ ...active, status: 'queued', attempts: 0, blockedReason: undefined, result: null, updatedAt: nowIso() });
+          tx.stageFile(await this.safeBoardFilePath(tx.slug, 'jobs', `${active.id}.yaml`), ContextDeckStore.serializeJobForDisk(retried));
+          tx.addEvent({ kind: 'job.retried', entityId: active.id, summary: `Requested refresh retry ${active.id}` });
+          return { job: redactJobLease(retried), deduplicated: true };
+        }
         return { job: redactJobLease(active), deduplicated: true };
       }
 
+      if (actor.type !== 'human') {
+        const recent = existingJobs.find(j => j.artifactId === input.artifactId && j.artifactType === input.artifactType && Date.now() - Date.parse(j.updatedAt) < 60_000);
+        if (recent) return { job: redactJobLease(recent), deduplicated: true };
+      }
       const decisions = await this.listDecisions(tx.slug);
       const decisionMap = new Map(decisions.map((d) => [d.id, d]));
 
@@ -7390,6 +7562,11 @@ export class ContextDeckStore {
         kindLabel = 'quiz';
       }
 
+      const inputIdentity = ContextDeckStore.sha256Hex(JSON.stringify([input.artifactType, input.artifactId, baseVersion, inputContentHash, ContextDeckStore.computeAcceptedDecisionDigest(decisions)]));
+      if (actor.type !== 'human') {
+        const alreadyEvaluated = existingJobs.find(job => job.inputIdentity === inputIdentity);
+        if (alreadyEvaluated) return { job: redactJobLease(alreadyEvaluated), deduplicated: true };
+      }
       const { staleIds } = evaluateDecisionStaleness(basedOnDecisions, decisionMap);
       const decisionsBefore = staleIds.length > 0 ? staleIds : Array.from(new Set(basedOnDecisions));
       const decisionsNowSet = new Set<string>();
@@ -7410,6 +7587,7 @@ export class ContextDeckStore {
       const job = RefreshJobSchema.parse({
         id,
         kind: 'refresh',
+        inputIdentity,
         artifactType: input.artifactType,
         artifactId: input.artifactId,
         artifactTitle,
@@ -7421,7 +7599,8 @@ export class ContextDeckStore {
         baseVersion,
         ...(inputFilePath ? { inputFilePath } : {}),
         ...(inputContentHash ? { inputContentHash } : {}),
-        status: 'queued',
+        status: actor.type === 'system' && actor.label === 'auto-backfill' && !(input.artifactType === 'diagram' && diagramKind === 'mermaid' || input.artifactType === 'media' && mediaKind === 'doc') ? 'blocked' : 'queued',
+        ...(actor.type === 'system' && actor.label === 'auto-backfill' && !(input.artifactType === 'diagram' && diagramKind === 'mermaid' || input.artifactType === 'media' && mediaKind === 'doc') ? { blockedReason: 'Request a refresh to authorize this handler.' } : {}),
         claimedBy: null,
         leaseTokenHash: null,
         claimedAt: null,
@@ -7459,6 +7638,30 @@ export class ContextDeckStore {
    * Atomically claim a queued (or lease-expired) refresh job with a lease token and 15 min TTL (AC7.4, D19, R2-4).
    * Persists only `leaseTokenHash` on disk and returns the raw `leaseToken` once to the caller.
    */
+  public async blockJob(boardSlug: string | undefined, jobId: string, reason: string): Promise<PublicRefreshJob> {
+    return this.mutate(boardSlug, { type: 'system', label: 'worker-setup' }, async tx => {
+      const existing = await this.readJobById(tx.slug, jobId);
+      if (!existing) throw new NotFoundError('Job not found.');
+      if (existing.status !== 'queued') return redactJobLease(existing);
+      const updated = RefreshJobSchema.parse({ ...existing, status: 'blocked', blockedReason: reason.slice(0, 1000), updatedAt: nowIso() });
+      tx.stageFile(await this.safeBoardFilePath(tx.slug, 'jobs', `${jobId}.yaml`), ContextDeckStore.serializeJobForDisk(updated));
+      tx.addEvent({ kind: 'job.blocked', entityId: jobId, summary: `Refresh needs setup: ${reason}` });
+      return redactJobLease(updated);
+    });
+  }
+
+  public async retryJob(boardSlug: string | undefined, jobId: string): Promise<PublicRefreshJob> {
+    return this.mutate(boardSlug, { type: 'human' }, async tx => {
+      const existing = await this.readJobById(tx.slug, jobId);
+      if (!existing) throw new NotFoundError('Job not found.');
+      if (!['blocked', 'failed'].includes(existing.status)) throw new ConflictError('Only blocked or failed jobs can be retried.');
+      const updated = RefreshJobSchema.parse({ ...existing, status: 'queued', attempts: 0, blockedReason: undefined, result: null, updatedAt: nowIso() });
+      tx.stageFile(await this.safeBoardFilePath(tx.slug, 'jobs', `${jobId}.yaml`), ContextDeckStore.serializeJobForDisk(updated));
+      tx.addEvent({ kind: 'job.retried', entityId: jobId, summary: `Requested refresh retry ${jobId}` });
+      return redactJobLease(updated);
+    });
+  }
+
   public async claimJob(
     boardSlug: string | undefined,
     rawInput: {
@@ -7512,10 +7715,17 @@ export class ContextDeckStore {
         if (!target) return null;
       }
 
+      if (target.attempts >= 3) {
+        const blocked = RefreshJobSchema.parse({ ...target, status: 'blocked', blockedReason: 'Retry limit reached. Inspect the handler, then request an explicit retry.', leaseTokenHash: null, leaseExpiresAt: null, updatedAt: nowStr });
+        tx.stageFile(await this.safeBoardFilePath(tx.slug, 'jobs', `${target.id}.yaml`), ContextDeckStore.serializeJobForDisk(blocked));
+        tx.addEvent({ kind: 'job.blocked', entityId: target.id, summary: 'Refresh retry limit reached' });
+        return null;
+      }
       // P2 #7: Snapshot the target artifact's current version and content hash at claim time so
       // publication under this lease ALWAYS fails closed if a human or other writer edits the artifact concurrently.
       // If the target artifact is currently corrupt on disk, fall back to the job's recorded baseVersion/hash
       // so the worker can claim the job and cleanly transition it to `failed` during setup (R2-7).
+      let claimedBasedOn = target.decisionsBefore;
       let claimedBaseVersion = target.baseVersion;
       let claimedContentHash = target.inputContentHash;
       try {
@@ -7524,6 +7734,7 @@ export class ContextDeckStore {
           if (!diag) {
             throw new NotFoundError(`Target diagram "${target.artifactId}" no longer exists.`);
           }
+          claimedBasedOn = diag.basedOnDecisions;
           claimedBaseVersion = diag.version;
           claimedContentHash = ContextDeckStore.sha256Hex(diag.content);
         } else if (target.artifactType === 'media') {
@@ -7531,6 +7742,7 @@ export class ContextDeckStore {
           if (!media) {
             throw new NotFoundError(`Target media "${target.artifactId}" no longer exists.`);
           }
+          claimedBasedOn = media.basedOnDecisions;
           claimedBaseVersion = media.version;
           if (media.content !== undefined) {
             claimedContentHash = ContextDeckStore.sha256Hex(media.content);
@@ -7542,6 +7754,7 @@ export class ContextDeckStore {
           if (!quiz) {
             throw new NotFoundError(`Target quiz "${target.artifactId}" no longer exists.`);
           }
+          claimedBasedOn = [...quiz.basedOnDecisions, ...quiz.questions.flatMap(q => q.relatedDecisionIds)];
           claimedBaseVersion = quiz.version;
           claimedContentHash = ContextDeckStore.sha256Hex(JSON.stringify(quiz.questions));
         }
@@ -7551,12 +7764,18 @@ export class ContextDeckStore {
         }
       }
 
+      const claimDecisions = await this.listDecisions(tx.slug);
+      const claimDecisionMap = new Map(claimDecisions.map(d => [d.id, d]));
+      const claimReplacements = [...new Set(claimedBasedOn.map(id => resolveLatestDecision(id, claimDecisionMap)).filter(d => d?.status === 'accepted').map(d => d!.id))];
       const leaseToken = crypto.randomBytes(16).toString('hex');
       const leaseTokenHash = ContextDeckStore.sha256Hex(leaseToken);
       const leaseExpiresAt = new Date(nowMs + ttlMs).toISOString();
       const { leaseToken: _legacyToken, ...cleanTarget } = target;
       const updated = RefreshJobSchema.parse({
         ...cleanTarget,
+        contextDigest: ContextDeckStore.computeAcceptedDecisionDigest(claimDecisions),
+        decisionsBefore: claimedBasedOn, decisionsNow: claimReplacements,
+        attempts: (target.attempts ?? 0) + 1,
         claimedBaseVersion,
         ...(claimedContentHash ? { claimedContentHash } : {}),
         status: 'claimed',
@@ -7687,7 +7906,7 @@ export class ContextDeckStore {
     jobId: string,
     rawInput: {
       leaseToken: string;
-      status?: 'done' | 'failed';
+      status?: 'done' | 'failed' | 'blocked';
       artifactVersion?: number;
       summary?: string;
       error?: string;
@@ -7721,10 +7940,11 @@ export class ContextDeckStore {
 
       const { leaseToken: _legacyToken, ...cleanExisting } = existing;
 
-      if (targetStatus === 'failed') {
+      if (targetStatus === 'failed' || targetStatus === 'blocked') {
         const failed = RefreshJobSchema.parse({
           ...cleanExisting,
-          status: 'failed',
+          status: targetStatus,
+          ...(targetStatus === 'blocked' ? { blockedReason: (input.error ?? 'Needs setup: inspect the handler dependencies.').slice(0, 1000) } : {}),
           leaseTokenHash: null,
           leaseExpiresAt: null,
           result: {
@@ -7736,12 +7956,14 @@ export class ContextDeckStore {
         const jobPath = await this.safeBoardFilePath(tx.slug, 'jobs', `${failed.id}.yaml`);
         tx.stageFile(jobPath, ContextDeckStore.serializeJobForDisk(failed));
         tx.addEvent({
-          kind: 'job.failed',
+          kind: targetStatus === 'blocked' ? 'job.blocked' : 'job.failed',
           entityId: failed.id,
-          summary: `Refresh job ${failed.id} failed${input.error ? `: ${input.error}` : ''}`,
+          summary: `Refresh job ${failed.id} ${targetStatus}${input.error ? `: ${input.error}` : ''}`,
         });
         return redactJobLease(failed);
       }
+
+      if (existing.contextDigest && existing.contextDigest !== ContextDeckStore.computeAcceptedDecisionDigest(await this.listDecisions(tx.slug))) throw new ConflictError('Decisions changed during refresh.');
 
       // D19 / AC7.4 strict verification: artifact must have version > baseVersion,
       // createdByJob === job.id AND createdByClaim === fingerprint(leaseTokenHash),

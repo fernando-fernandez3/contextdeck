@@ -1,5 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fsSync from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
+import { spawnNativeGuarded } from './native-spawn.js';
 
 function resolveSystemPsBinary(): string | null {
   if (fsSync.existsSync('/bin/ps')) return '/bin/ps';
@@ -9,6 +11,10 @@ function resolveSystemPsBinary(): string | null {
 
 export interface SupervisedCommandOptions {
   argv: string[];
+  /** Linux native clients require a parent-lifetime pipe and launch handshake. */
+  parentDeathGuard?: boolean;
+  keepStdinOpen?: boolean;
+  onStdout?: (chunk: string, send: (value: string | null) => void) => void;
   cwd: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs: number;
@@ -284,11 +290,9 @@ export function executeSupervisedCommand(
     const isPosix = process.platform !== 'win32';
     const maxCapture = params.maxCaptureBytes ?? 256 * 1024;
     const useStdinPipe = params.stdin !== undefined;
-    const child = spawn(cmd, args, {
-      cwd: params.cwd,
-      env: params.env,
-      shell: false,
-      detached: isPosix,
+    const guarded = params.parentDeathGuard ? spawnNativeGuarded(cmd, args, { cwd: params.cwd, env: params.env }, true) : undefined;
+    const child = guarded?.child ?? spawn(cmd, args, {
+      cwd: params.cwd, env: params.env, shell: false, detached: isPosix,
       stdio: [useStdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
     const spawnIdentity =
@@ -302,17 +306,20 @@ export function executeSupervisedCommand(
         spawnCallbackFailed = true;
       }
     }
+    if (!spawnCallbackFailed) guarded?.start();
     if (useStdinPipe && child.stdin && !spawnCallbackFailed) {
       child.stdin.on('error', () => {
         // ignore EPIPE / ERR_STREAM_DESTROYED if child exits before reading all stdin
       });
       try {
-        child.stdin.end(params.stdin, 'utf8');
+        if (params.keepStdinOpen) child.stdin.write(params.stdin, 'utf8');
+        else child.stdin.end(params.stdin, 'utf8');
       } catch {
         // ignore write errors on immediately-closed pipe
       }
     }
 
+    const stdoutDecoder = new StringDecoder('utf8');
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
@@ -503,6 +510,7 @@ export function executeSupervisedCommand(
     child.stdout?.on('data', (chunk: Buffer | string) => {
       if (terminating) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      try { params.onStdout?.(stdoutDecoder.write(buf), value => { if (value === null) child.stdin?.end(); else child.stdin?.write(value); }); } catch { terminateTree('abort'); return; }
       if (stdoutBytes >= maxCapture) {
         stdoutTruncated = true;
         return;

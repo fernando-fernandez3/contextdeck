@@ -750,6 +750,7 @@ export function App() {
             key={snapshot.config.slug}
             boardSlug={snapshot.config.slug}
             catchUp={catchUp}
+            onSelectDecision={setInspectedDecisionId}
             onUpdated={() => void loadBoard(snapshot.config.slug)}
           />
         ) : activeLens === 'brief' ? (

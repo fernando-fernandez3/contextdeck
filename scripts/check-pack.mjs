@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './test-isolation.cjs';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -135,6 +136,26 @@ async function main() {
     console.log(`[pack:check] Installed cdeck --version => ${versionOut}`);
 
     run(cdeckBin, ['init', '--demo', '--dir', workspaceDir], workspaceDir, appEnv);
+    const portable = run(cdeckBin, ['export', '--dir', workspaceDir], workspaceDir, appEnv);
+    if (!portable.includes("default-src 'none'") || !portable.includes('<!doctype html>') || portable.includes(workspaceDir)) throw new Error('Installed portable export is missing its inert document boundary.');
+    console.log('[pack:check] SUCCESS: Installed portable export is inert and excludes runtime paths.');
+
+    // Exercise the shipped quiz handler using only synthetic content outside the monorepo.
+    run(cdeckBin, ['worker', 'starter'], workspaceDir, appEnv);
+    run(cdeckBin, ['worker', 'trust'], workspaceDir, appEnv);
+    const handlerSmoke = `
+      import { ContextDeckStore } from '@contextdeck/core';
+      const store = new ContextDeckStore({ deckDir: ${JSON.stringify(path.join(workspaceDir, '.contextdeck'))} });
+      const board = (await store.getSnapshot()).config.slug;
+      const decision = await store.recordDecision(board, { title: 'Use synthetic fixture data for packaging tests' });
+      const quiz = await store.createQuiz(board, { title: 'Installed starter quiz', basedOnDecisions: [decision.id], questions: [{ id: 'q_initial', prompt: 'Initial fixture question?', type: 'true_false', correctAnswer: 'true' }] });
+      const job = await store.createRefreshJob(board, { artifactType: 'quiz', artifactId: quiz.id });
+      console.log(JSON.stringify({ board, quiz: quiz.id, job: job.job.id }));
+    `;
+    const handlerIds = JSON.parse(run(process.execPath, ['--input-type=module', '-e', handlerSmoke], installDir, appEnv));
+    const workerResult = JSON.parse(run(cdeckBin, ['worker', '--once', '--dir', workspaceDir], workspaceDir, appEnv));
+    if (workerResult.status !== 'done' || workerResult.jobId !== handlerIds.job) throw new Error('Installed starter quiz handler did not complete its active job.');
+    console.log('[pack:check] SUCCESS: Installed starter quiz handler published a claim-bound artifact.');
 
     // Start installed cdeck serve and verify it serves the bundled web UI from web-dist
     const started = await new Promise((resolve, reject) => {
@@ -218,6 +239,10 @@ async function main() {
         });
         serverProc.kill('SIGTERM');
       });
+    }
+    if (process.env.CONTEXTDECK_PACK_RETAIN_DIR) {
+      await fsp.cp(tmpBase, process.env.CONTEXTDECK_PACK_RETAIN_DIR, { recursive: true, verbatimSymlinks: true });
+      console.log('[pack:check] Retained isolated install for separate real local-render evidence.');
     }
     // Remove generated packages/server/web-dist left behind by prepack so working tree stays clean
     await fsp.rm(path.join(repoRoot, 'packages/server/web-dist'), { recursive: true, force: true }).catch(() => {});

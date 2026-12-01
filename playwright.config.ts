@@ -1,3 +1,4 @@
+import './scripts/test-isolation.cjs';
 import { defineConfig } from '@playwright/test';
 
 export default defineConfig({

@@ -418,6 +418,9 @@ function validateEntitySegments(
   } else if (subdir === 'decisions') {
     const id = stripSuffix(file, '.md');
     if (id && ENTITY_ID_REGEX.test(id)) return { isMediaBlob: false, boardSlug: slug };
+  } else if (subdir === 'captures' || subdir === 'questions') {
+    const id = stripSuffix(file, '.json');
+    if (id && ENTITY_ID_REGEX.test(id)) return { isMediaBlob: false, boardSlug: slug };
   } else if (subdir === 'tasks') {
     const id = stripSuffix(file, '.md');
     if (id && ENTITY_ID_REGEX.test(id)) return { isMediaBlob: false, boardSlug: slug };

@@ -225,6 +225,9 @@ export function SessionsLens({
   const [cliSyncing, setCliSyncing] = useState(false);
   const [backfilling, setBackfilling] = useState(false);
   const [hookFeedback, setHookFeedback] = useState<string | null>(null);
+  const [captureAcceptance, setCaptureAcceptance] = useState(snapshot.config.automaticallyAcceptCapturedDecisions ?? true);
+  const [savingCaptureSetting, setSavingCaptureSetting] = useState(false);
+  useEffect(() => { setCaptureAcceptance(snapshot.config.automaticallyAcceptCapturedDecisions ?? true); }, [snapshot.config.automaticallyAcceptCapturedDecisions]);
   const [syncFeedback, setSyncFeedback] = useState<{ kind: 'ok' | 'error'; message: string } | null>(
     null,
   );
@@ -543,6 +546,17 @@ export function SessionsLens({
           </button>
         </div>
       </div>
+
+      <label className="cd-card rounded-xl px-4 py-3 flex items-center gap-3 text-xs">
+        <input type="checkbox" checked={captureAcceptance} disabled={savingCaptureSetting}
+          onChange={async (event) => {
+            const checked = event.target.checked; setCaptureAcceptance(checked); setSavingCaptureSetting(true);
+            try { await api.updateBoardConfig(snapshot.config.slug, { automaticallyAcceptCapturedDecisions: checked }); onRefresh(); }
+            catch (error) { setCaptureAcceptance(!checked); setHookFeedback(error instanceof Error ? error.message : 'Setting could not be saved.'); }
+            finally { setSavingCaptureSetting(false); }
+          }} />
+        Automatically accept captured decisions
+      </label>
 
       {/* Seamless Auto-Backfill Control Strip */}
       <div className="cd-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -904,27 +918,28 @@ export function SessionsLens({
       </div>
 
       {/* Recent Auto-Backfill Jobs (shown compactly when backfill has run) */}
-      {(snapshot.backfillJobs ?? []).length > 0 && (
+      {(snapshot.jobs ?? []).length > 0 && (
         <div className="cd-card rounded-xl p-4 space-y-2.5">
           <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted)] font-semibold flex items-center gap-1.5">
-            <Sparkles className="w-3 h-3 text-[var(--accent-ink)]" /> Recent Backfill Activity
+            <Sparkles className="w-3 h-3 text-[var(--accent-ink)]" /> Refresh jobs
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-            {(snapshot.backfillJobs ?? []).slice(0, 6).map((job) => (
+            {(snapshot.jobs ?? []).slice(0, 6).map((job) => (
               <div key={job.id} className="cd-well rounded-lg px-3 py-2 space-y-1 text-xs">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[var(--ink)] truncate">{job.targetTitle}</span>
-                  {job.status === 'running' ? (
+                  <span className="font-semibold text-[var(--ink)] truncate">{job.artifactTitle}</span>
+                  {job.status === 'claimed' ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-ink)] shrink-0" />
-                  ) : job.status === 'completed' ? (
+                  ) : job.status === 'done' ? (
                     <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ok)] shrink-0" />
                   ) : (
                     <span className="text-[10px] text-[var(--danger)]">{job.status}</span>
                   )}
                 </div>
                 <div className="text-[11px] text-[var(--ink-2)] line-clamp-2">
-                  {job.summary || job.error || job.triggerReason}
+                  {job.blockedReason || job.result?.error || job.result?.summary || job.reason}
                 </div>
+                {['blocked', 'failed'].includes(job.status) && <button className="cd-btn rounded-lg px-2 py-1" onClick={async () => { try { await api.retryJob(snapshot.config.slug, job.id); onRefresh(); } catch (error) { setHookFeedback(error instanceof Error ? error.message : 'Retry failed.'); } }}>Retry refresh</button>}
               </div>
             ))}
           </div>

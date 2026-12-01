@@ -375,12 +375,15 @@ export function DecisionsCanvasLens({
   const handleCreateDecision = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!decTitle.trim()) return;
+    const observedTarget = snapshot.decisions.find(d => d.id === decSupersedes);
+    if (decSupersedes && !observedTarget) { onRefresh(); return; }
     await api.recordDecision(snapshot.config.slug, {
       title: decTitle.trim(),
       summary: decSummary.trim(),
       rationale: decRationale.trim(),
       status: decStatus,
       supersedes: decSupersedes || null,
+      expectedSupersedesVersion: decSupersedes ? (observedTarget!.version ?? 1) : undefined,
       tags: decTags
         .split(',')
         .map((t) => t.trim())
@@ -596,6 +599,7 @@ export function DecisionsCanvasLens({
                   artifactType="diagram"
                   artifactId={selectedDiagram.id}
                   artifactVersion={selectedStale.artifactVersion ?? selectedDiagram.version ?? 1}
+                  evaluationId={selectedStale.evaluationId}
                   expectedAgainst={selectedStale.expectedAgainst ?? {}}
                   activeJob={selectedActiveJob}
                   onUpdated={onRefresh}
@@ -776,7 +780,7 @@ export function DecisionsCanvasLens({
                         onClick={async (e) => {
                           e.stopPropagation();
                           await api.updateDecision(snapshot.config.slug, d.id, {
-                            status: 'accepted',
+                            status: 'accepted', expectedVersion: d.version ?? 1, ...(d.supersedes ? { expectedSupersedesVersion: snapshot.decisions.find(item => item.id === d.supersedes)?.version ?? 1 } : {}),
                           });
                           onRefresh();
                         }}

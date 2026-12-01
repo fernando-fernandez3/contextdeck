@@ -1,3 +1,4 @@
+import { observeConfirmation } from './observations.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,7 +58,7 @@ describe('@contextdeck/core', () => {
 
     const d2 = await store.recordDecision('auth-redesign', {
       title: 'Switch to Stateless Signed JWTs',
-      supersedes: d1.id,
+      supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1,
       sessionId: s2.id,
     });
 
@@ -81,7 +82,7 @@ describe('@contextdeck/core', () => {
       'auth-redesign',
       'diagram',
       diag.id,
-      { note: 'Diagram still reflects high-level architecture' },
+      { ...(await observeConfirmation(store, 'auth-redesign', 'diagram', diag.id)), note: 'Diagram still reflects high-level architecture' },
       { type: 'human', label: 'reviewer' },
     );
     const afterConfirm = await store.getSnapshot('auth-redesign');

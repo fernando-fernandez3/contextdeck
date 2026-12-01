@@ -342,6 +342,7 @@ function QuizRunner({
             artifactType="quiz"
             artifactId={quiz.id}
             artifactVersion={staleNotice.artifactVersion ?? quizVersion}
+            evaluationId={staleNotice.evaluationId}
             expectedAgainst={staleNotice.expectedAgainst ?? {}}
             activeJob={activeJob ?? null}
             onUpdated={onSubmitted}
@@ -1092,6 +1093,7 @@ export function MediaMasteryLens({
                     artifactVersion={
                       staleMediaMap.get(activeMedia.id)!.artifactVersion ?? activeMedia.version ?? 1
                     }
+                    evaluationId={staleMediaMap.get(activeMedia.id)!.evaluationId}
                     expectedAgainst={staleMediaMap.get(activeMedia.id)!.expectedAgainst ?? {}}
                     activeJob={openJobsByArtifact.get(`media:${activeMedia.id}`) ?? null}
                     onUpdated={onRefresh}

@@ -63,6 +63,8 @@ export async function startServer(options: StartServerOptions): Promise<{
         defaultBoard: options.defaultBoard,
         pointerPath: options.pointerPath,
         maxMediaBytes: options.maxMediaBytes,
+        env: options.env,
+        homeDir: options.homeDir,
       })
     : new ContextDeckStore(options.rootDir ?? process.cwd());
 
@@ -126,7 +128,13 @@ export async function startServer(options: StartServerOptions): Promise<{
       if ('closeIdleConnections' in server && typeof server.closeIdleConnections === 'function') {
         server.closeIdleConnections();
       }
-      await serverClosed;
+      // Browser SSE/keep-alive sockets can become idle after the first idle sweep.
+      // Bound socket drain after application jobs have stopped so supervisor ownership is released.
+      const drainTimer = setTimeout(() => {
+        if ('closeAllConnections' in server && typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      }, 1500);
+      drainTimer.unref();
+      try { await serverClosed; } finally { clearTimeout(drainTimer); }
     },
   };
 }
