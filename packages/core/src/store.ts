@@ -1,4 +1,4 @@
-import { explicitDecisionTopic, capturedChoicesConflict } from './capture-domain.js';
+import { explicitDecisionTopic, capturedChoicesConflict, captureMessageHashes } from './capture-domain.js';
 import { semanticCaptureInput, validateSemanticCapture, type SemanticCaptureReceipt } from './semantic-capture.js';
 import { artifactDecisionReferences, evaluateArtifactCoverage, type CoverageNotice } from './coverage.js';
 import { extractCaptureCandidates, OpenQuestionSchema, type CaptureBatch, type CaptureProvenance, type OpenQuestion } from './capture-domain.js';
@@ -6153,6 +6153,32 @@ export class ContextDeckStore {
     return receipt.hashes.length;
   }
 
+  /** Archive only an already retired stream. This never creates a receipt, advances
+   * consumption, or mutates decisions. Keep publication inside the receipt lock. */
+  public async withCaptureArchiveGuard<T>(boardSlug: string, batch: CaptureBatch, disposition: 'processed' | 'ignored', publish: () => Promise<T>): Promise<T> {
+    batch = structuredClone(batch);
+    return withWorkspaceLock(this.runtimeDir, async assertActive => {
+      const key = crypto.createHash('sha256').update(batch.stream).digest('hex');
+      const raw = await readFileStrict(await this.safeBoardFilePath(boardSlug, 'captures', `cursor_${key}.json`));
+      if (disposition === 'ignored') {
+        if (raw !== null) throw new ConflictError('Ignored observation has a capture receipt. Review its retained evidence.');
+      } else {
+        if (!raw) throw new ConflictError('Completed observation has no capture receipt. Retained evidence cannot be archived.');
+        const previous = JSON.parse(raw);
+        const hashes = captureMessageHashes(batch, true);
+        if (previous.semantic !== true || Boolean(previous.finalizedNative) !== Boolean(batch.finalizedNative)
+          || previous.sourceIdentity !== batch.sourceIdentity
+          || (previous.sessionExternalRef !== undefined && previous.sessionExternalRef !== batch.sessionExternalRef)
+          || !Array.isArray(previous.hashes) || JSON.stringify(previous.hashes) !== JSON.stringify(hashes)
+          || !Array.isArray(previous.handledIds) || batch.messages.some(m => !previous.handledIds.includes(m.id))) {
+          throw new ConflictError('Capture receipt does not fully match the completed observation. Retained evidence cannot be archived.');
+        }
+      }
+      assertActive();
+      return publish();
+    }, this.deckDir);
+  }
+
   public async commitCapture(boardSlug: string | undefined, batch: CaptureBatch, revalidate: () => Promise<void> = async () => {}, semantic?: SemanticCaptureReceipt): Promise<{ decisions: Decision[]; questions: OpenQuestion[]; replay: boolean }> {
     batch = structuredClone(batch);
     if (semantic) { semantic = structuredClone(semantic); semanticCaptureInput(batch, [], semantic.input.startIndex); }
@@ -6160,9 +6186,7 @@ export class ContextDeckStore {
     const streamKey = crypto.createHash('sha256').update(batch.stream).digest('hex');
     const candidates = semantic ? validateSemanticCapture(batch, semantic) : extractCaptureCandidates(batch.messages);
     const finalized = batch.finalizedNative || Boolean(semantic);
-    const hashes = batch.messages.map(m => crypto.createHash('sha256').update(JSON.stringify(finalized
-      ? [m.id, m.role, m.text, m.branch, m.origin, m.turnId, m.promptId, m.generationId]
-      : [m.id, m.role, m.text, m.branch])).digest('hex'));
+    const hashes = captureMessageHashes(batch, finalized);
     return this.mutate(boardSlug, { type: 'system', harness: 'capture' }, async tx => {
       await revalidate();
       const cursorPath = await this.safeBoardFilePath(tx.slug, 'captures', `cursor_${streamKey}.json`);

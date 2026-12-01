@@ -135,3 +135,10 @@ export interface CaptureBatch {
   finalizedNative?: boolean;
   nativeState?: import('./native-parser.js').NativeState;
 }
+
+/** Stable receipt identity, shared by publication and read-only archive validation. */
+export function captureMessageHashes(batch: CaptureBatch, finalized: boolean): string[] {
+  return batch.messages.map(m => localHash(JSON.stringify(finalized
+    ? [m.id, m.role, m.text, m.branch, m.origin, m.turnId, m.promptId, m.generationId]
+    : [m.id, m.role, m.text, m.branch])));
+}

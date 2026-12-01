@@ -1,10 +1,10 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { ContextDeckStore, saveLocalProject, spoolCaptureHook, processObservedCaptureQueue, observationStatus, localHash, type SemanticCaptureTransport } from '../src/index.js';
 const dirs: string[] = [];
-afterEach(async () => { for (const d of dirs.splice(0)) await fs.rm(d, { recursive: true, force: true }); });
+afterEach(async () => { vi.restoreAllMocks(); for (const d of dirs.splice(0)) await fs.rm(d, { recursive: true, force: true }); });
 async function fixture(harness: 'codex' | 'cursor' | 'claude-code' = 'codex') {
   const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'observed-'))); dirs.push(dir);
   const repo = path.join(dir, 'repo'), profile = path.join(dir, 'profile'), deckDir = path.join(dir, 'deck');
@@ -239,4 +239,177 @@ it('keeps identical native session IDs in distinct enrolled projects separate an
   expect(new Set(captured.map(q => q.provenance.sessionId))).toEqual(new Set(sessions.map(s => s.id)));
   expect(captured.every(q => q.provenance.evidence[0].origin === 'unknown')).toBe(true);
   expect(sessions.every(s => s.lastSyncedRevision === 0)).toBe(true);
+});
+
+it('archives completed evidence, keeps pending input and deduplicates late callbacks after undo', async () => {
+  const f = await fixture(); calls = 0;
+  const prompt = { prompt: 'Use PostgreSQL.' }, stop = { stop_hook_active: false, last_assistant_message: 'Done.' };
+  await f.hook('UserPromptSubmit', prompt); await f.hook('Stop', stop);
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  const [decision] = await f.store.listDecisions('main');
+  await f.store.undoDecision('main', decision.id, decision.version ?? 1);
+  await f.hook('UserPromptSubmit', { turn_id: 'pending', prompt: 'Keep daily summaries.' });
+  const before = await f.store.readBoardConfig('main');
+  const { archiveObservedCapture } = await import('../src/index.js');
+  const archived = await archiveObservedCapture(f.store, { env: f.env });
+  expect(archived).toMatchObject({ archived: 1, skipped: 1, blocked: 0 });
+  expect(await f.store.readBoardConfig('main')).toEqual(before);
+  await f.hook('UserPromptSubmit', prompt); await f.hook('Stop', stop);
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).pending).toBe(1);
+  expect(calls).toBe(1); expect((await f.store.listDecisions('main'))[0].status).toBe('rejected');
+  expect(await fs.readdir(f.repo)).toEqual([]);
+});
+
+async function completedFixture() {
+  const f = await fixture();
+  await f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  const events = path.join(f.env.CONTEXTDECK_HOME, 'observations/events', localHash(f.store.deckDir));
+  const key = (await fs.readdir(events))[0];
+  const archived = path.join(f.env.CONTEXTDECK_HOME, 'observations/archive', localHash(f.store.deckDir), key.slice(0, 2), key);
+  const captureDir = path.join(f.store.deckDir, 'boards/main/captures');
+  const receipt = path.join(captureDir, (await fs.readdir(captureDir)).find(n => n.startsWith('cursor_'))!);
+  return { ...f, events, key, archived, receipt };
+}
+it.each(['missing', 'hash', 'source', 'session', 'mode', 'handled', 'malformed'] as const)('never manufactures or repairs a %s receipt while archiving', async damage => {
+  const f = await completedFixture();
+  const original = await fs.readFile(f.receipt, 'utf8'), receipt = JSON.parse(original);
+  if (damage === 'missing') await fs.unlink(f.receipt);
+  else {
+    if (damage === 'hash') receipt.hashes[0] = 'a'.repeat(64);
+    if (damage === 'source') receipt.sourceIdentity = 'another';
+    if (damage === 'session') receipt.sessionExternalRef = 'another';
+    if (damage === 'mode') receipt.semantic = false;
+    if (damage === 'handled') receipt.handledIds = [];
+    await fs.writeFile(f.receipt, damage === 'malformed' ? '{broken' : JSON.stringify(receipt));
+  }
+  const before = await fs.readFile(f.receipt, 'utf8').catch(() => null);
+  const { archiveObservedCapture } = await import('../src/index.js');
+  expect(await archiveObservedCapture(f.store, { env: f.env })).toMatchObject({ archived: 0, blocked: 1 });
+  expect(await fs.readFile(f.receipt, 'utf8').catch(() => null)).toBe(before);
+  expect(await fs.readdir(f.events)).toEqual([f.key]);
+});
+it('keeps archived source bytes and receipt unchanged, and retains late changed callbacks without replay', async () => {
+  const f = await completedFixture(); calls = 0;
+  const original = await fs.readFile(f.receipt, 'utf8');
+  const originals = await Promise.all((await fs.readdir(path.join(f.events, f.key))).map(async n => [n, await fs.readFile(path.join(f.events, f.key, n), 'utf8')]));
+  const { archiveObservedCapture } = await import('../src/index.js');
+  expect((await archiveObservedCapture(f.store, { env: f.env })).archived).toBe(1);
+  for (const [name, bytes] of originals) expect(await fs.readFile(path.join(f.archived, name), 'utf8')).toBe(bytes);
+  for (let i = 0; i < 2; i++) await expect(f.hook('UserPromptSubmit', { prompt: 'Actually choose SQLite.' })).rejects.toThrow('Late evidence');
+  expect(await fs.readdir(path.join(f.archived, 'late'))).toHaveLength(1);
+  expect(await fs.readdir(f.events)).toEqual([]);
+  expect(JSON.stringify(await observationStatus({ env: f.env }))).toContain('Late evidence');
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  expect(calls).toBe(0); expect(await fs.readFile(f.receipt, 'utf8')).toBe(original);
+  await archiveObservedCapture(f.store, { env: f.env, turn: f.key });
+  expect(JSON.stringify(await observationStatus({ env: f.env }))).toContain('Late evidence');
+});
+it('archives ignored terminal evidence without creating a receipt and retains later missing callbacks for review', async () => {
+  const f = await fixture('cursor'); calls = 0;
+  const stop = { status: 'aborted', loop_count: 0 };
+  await f.hook('stop', stop);
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).ignored).toBe(1);
+  const before = await f.store.readBoardConfig('main');
+  const { archiveObservedCapture } = await import('../src/index.js');
+  expect((await archiveObservedCapture(f.store, { env: f.env })).archived).toBe(1);
+  await f.hook('stop', stop);
+  await expect(f.hook('beforeSubmitPrompt', { prompt: 'Use PostgreSQL.' })).rejects.toThrow('Late evidence');
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).processed).toBe(0);
+  expect(calls).toBe(0); expect(await f.store.readBoardConfig('main')).toEqual(before);
+  expect(await fs.readdir(path.join(f.store.deckDir, 'boards/main/captures')).catch(() => [])).toEqual([]);
+});
+it('recovers an interrupted archive status cleanup without replay or lost source', async () => {
+  const f = await completedFixture(); calls = 0;
+  const unlink = fs.unlink.bind(fs);
+  vi.spyOn(fs, 'unlink').mockImplementation(async file => {
+    if (String(file).includes('/observations/status/')) throw new Error('simulated interruption after rename');
+    return unlink(file);
+  });
+  const { archiveObservedCapture } = await import('../src/index.js');
+  expect((await archiveObservedCapture(f.store, { env: f.env })).blocked).toBe(1);
+  vi.restoreAllMocks();
+  expect(await fs.readdir(f.events)).toEqual([]);
+  expect(await archiveObservedCapture(f.store, { env: f.env })).toMatchObject({ archived: 0, recovered: 1, blocked: 0 });
+  await f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).processed).toBe(0);
+  expect(calls).toBe(0);
+});
+it('refuses corrupt archive metadata instead of readmitting callbacks, while other turns remain writable', async () => {
+  const f = await completedFixture();
+  const { archiveObservedCapture } = await import('../src/index.js');
+  await archiveObservedCapture(f.store, { env: f.env });
+  await fs.writeFile(path.join(f.archived, 'archive.json'), '{broken');
+  await expect(f.hook('UserPromptSubmit', { prompt: 'Use PostgreSQL.' })).rejects.toThrow();
+  expect(await fs.readdir(f.events)).toEqual([]);
+  expect((await f.hook('UserPromptSubmit', { turn_id: 'new', prompt: 'Keep weekly emails.' })).status).toBe('spooled');
+});
+it('keeps pending and blocked turns active and scopes archival by workspace and opaque source', async () => {
+  const f = await completedFixture(), other = await completedFixture();
+  await f.hook('UserPromptSubmit', { turn_id: 'pending', prompt: 'Keep weekly emails.' });
+  await f.hook('UserPromptSubmit', { turn_id: 'conflicting', prompt: 'Use SQLite.' });
+  await f.hook('UserPromptSubmit', { turn_id: 'conflicting', prompt: 'Use PostgreSQL.' });
+  await f.hook('Stop', { turn_id: 'conflicting', stop_hook_active: false, last_assistant_message: 'Done.' });
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  const { archiveObservedCapture } = await import('../src/index.js');
+  await expect(archiveObservedCapture(f.store, { env: f.env, turn: '../bad' })).rejects.toThrow('source hash');
+  expect(await archiveObservedCapture(f.store, { env: f.env, turn: f.key })).toMatchObject({ archived: 1, skipped: 0, blocked: 0 });
+  expect(await fs.readdir(f.events)).toHaveLength(2); expect(await fs.readdir(other.events)).toHaveLength(1);
+  expect((await archiveObservedCapture(f.store, { env: f.env })).skipped).toBe(2);
+});
+it('serializes archive with same-turn callbacks and preserves an unrelated callback during receipt validation', async () => {
+  const f = await completedFixture(); calls = 0;
+  const original = f.store.withCaptureArchiveGuard.bind(f.store);
+  let callback: Promise<unknown> | undefined;
+  f.store.withCaptureArchiveGuard = (board, batch, status, publish) => original(board, batch, status, async () => {
+    callback = f.hook('Stop', { stop_hook_active: false, last_assistant_message: 'Done.' });
+    expect((await f.hook('UserPromptSubmit', { turn_id: 'other', prompt: 'Keep daily summaries.' })).status).toBe('spooled');
+    return publish();
+  });
+  const { archiveObservedCapture } = await import('../src/index.js');
+  expect((await archiveObservedCapture(f.store, { env: f.env })).archived).toBe(1);
+  await callback;
+  expect(await fs.readdir(f.events)).toHaveLength(1);
+  await processObservedCaptureQueue(f.store, { env: f.env, transport }); expect(calls).toBe(0);
+});
+
+it('syncs every archive ancestor before publishing the first retained turn', async () => {
+  const f = await completedFixture();
+  const root = path.join(f.env.CONTEXTDECK_HOME, 'observations');
+  const parents = [root, path.join(root, 'archive'), path.join(root, 'archive', localHash(f.store.deckDir))];
+  const synced = new Set<string>(), open = fs.open.bind(fs), rename = fs.rename.bind(fs);
+  vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    if (parents.includes(String(args[0]))) {
+      const sync = handle.sync.bind(handle);
+      vi.spyOn(handle, 'sync').mockImplementation(async () => { await sync(); synced.add(String(args[0])); });
+    }
+    return handle;
+  });
+  vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (String(from) === path.join(f.events, f.key)) expect([...synced]).toEqual(parents);
+    return rename(from, to);
+  });
+  const { archiveObservedCapture } = await import('../src/index.js');
+  expect((await archiveObservedCapture(f.store, { env: f.env })).archived).toBe(1);
+});
+it('streams stale statuses above the active limit so interrupted cleanup remains recoverable', async () => {
+  const f = await completedFixture();
+  const unlink = fs.unlink.bind(fs);
+  vi.spyOn(fs, 'unlink').mockImplementation(async file => {
+    if (String(file).includes('/observations/status/')) throw new Error('interruption');
+    return unlink(file);
+  });
+  const { archiveObservedCapture } = await import('../src/index.js');
+  expect((await archiveObservedCapture(f.store, { env: f.env })).blocked).toBe(1);
+  vi.restoreAllMocks();
+  const statuses = path.join(f.env.CONTEXTDECK_HOME, 'observations/status', localHash(f.store.deckDir));
+  // Operational statuses can outlive their active slot after interrupted cleanup.
+  for (let i = 0; i < 1000; i++) await fs.writeFile(path.join(statuses, `${i.toString(16).padStart(64, '0')}.json`), JSON.stringify({ status: 'pending' }), { mode: 0o600 });
+  expect(await fs.readdir(statuses)).toHaveLength(1001);
+  expect(await archiveObservedCapture(f.store, { env: f.env })).toMatchObject({ archived: 0, recovered: 1, skipped: 1000, blocked: 0 });
+  expect(await fs.readdir(statuses)).toHaveLength(1000);
+  expect(JSON.stringify(await observationStatus({ env: f.env }))).not.toContain('directory is unavailable');
+  expect(await fs.readFile(path.join(f.archived, 'archive.json'), 'utf8')).toContain(f.key);
 });

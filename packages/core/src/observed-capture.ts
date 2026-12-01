@@ -21,7 +21,14 @@ const ObservationSchema = z.object({
 type Observation = z.infer<typeof ObservationSchema>;
 type StoredObservation = { id: string; value: Observation };
 const filename = /^[a-f0-9]{64}\.json$/;
+const turnPattern = /^[a-f0-9]{64}$/;
+const ArchiveSchema = z.object({
+  version: z.literal(1), source: z.string().regex(turnPattern), deckDir: z.string(), board: z.string(),
+  status: z.enum(['processed', 'ignored']), evidenceHash: z.string().regex(turnPattern), at: z.string().datetime(),
+}).strict();
 const home = (options: ResolveWorkspaceOptions) => path.join(resolveContextDeckHome(options), 'observations');
+const archivePath = (root: string, deckDir: string, key: string) => path.join(root, 'archive', localHash(deckDir), key.slice(0, 2), key);
+const evidenceHash = (entries: StoredObservation[]) => localHash(JSON.stringify(entries.map(e => e.id).sort()));
 const sourceKey = (o: Observation) => localHash(JSON.stringify([o.projectRoot, o.deckDir, o.board, o.harness, o.profile, o.profileRoot, o.accountHash ?? null, o.session]));
 const turnKey = (o: Observation) => localHash(JSON.stringify([sourceKey(o), o.turn]));
 async function privateDir(dir: string): Promise<void> {
@@ -132,7 +139,22 @@ export async function spoolObservedHook(binding: LocalProject, profile: string, 
   // A separate short spool mutex bounds concurrent writers. It is never held
   // during extraction or a board transaction and never changes project files.
   try { return await withLocalProjectLock(events, options, () => withLocalProjectLock(root, options, async () => {
-  if ((await names(boardEvents, 1000, /^[a-f0-9]{64}$/)).length >= 1000 && !(await fs.lstat(events).catch(() => null))) throw new ValidationError('Observation turn retention limit reached. Export retained evidence before enrolling more sessions.');
+  const archived = archivePath(root, value.deckDir, turnKey(value));
+  if (await fs.lstat(archived).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; })) {
+    const { entries } = await readArchive(archived, turnKey(value), value.deckDir);
+    if (await fs.lstat(events).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; })) throw new ConflictError('Observation exists in both active and archived storage. Review retained evidence.');
+    if (entries.some(entry => entry.id === id)) return { status: 'spooled' as const, id };
+    // A closed archive cannot acquire new meaning. Preserve late callbacks for
+    // inspection without changing its original witnesses or consumption identity.
+    const late = path.join(archived, 'late'); await privateDir(late);
+    const retained = await names(late, 8);
+    if (!retained.includes(`${id}.json`)) {
+      if (retained.length + entries.length >= 8) throw new ValidationError('Archived observation witness retention limit reached. Review its retained late evidence.');
+      await writePrivate(path.join(late, `${id}.json`), data);
+    }
+    throw new ValidationError(`Archived observation ${turnKey(value)} received a different callback. Late evidence is retained for review; no new capture was queued.`);
+  }
+  if ((await names(boardEvents, 1000, turnPattern)).length >= 1000 && !(await fs.lstat(events).catch(() => null))) throw new ValidationError('Observation turn retention limit reached. Process pending turns, then run capture archive --dir <project> to retain completed evidence outside the active queue.');
   await privateDir(events);
   const existing = await fs.lstat(file).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
   if (existing) {
@@ -160,6 +182,15 @@ async function readTurn(directory: string, key: string, deckDir: string): Promis
     values.push({ id: name.slice(0, -5), value });
   }
   return values;
+}
+async function readArchive(directory: string, key: string, deckDir: string) {
+  await privateDir(directory);
+  const manifest = ArchiveSchema.parse(JSON.parse(await readPrivate(path.join(directory, 'archive.json'))));
+  const entries = await readTurn(directory, key, deckDir);
+  if (!entries.length || manifest.source !== key || manifest.deckDir !== deckDir || entries.some(e => e.value.board !== manifest.board) || manifest.evidenceHash !== evidenceHash(entries)) throw new SecurityError('Archived observation evidence does not match its manifest. Review retained files.');
+  const normalized = batchFor(entries);
+  if (normalized.state !== (manifest.status === 'processed' ? 'complete' : 'ignored')) throw new SecurityError('Archived observation disposition does not match its witnesses.');
+  return { manifest, entries, normalized };
 }
 function verifyBinding(value: Observation, options: ResolveWorkspaceOptions): void {
   const binding = readLocalProject(value.projectRoot, options);
@@ -189,6 +220,82 @@ function batchFor(entries: StoredObservation[]): { state: 'pending' | 'ignored' 
       { id: localHash(`${value.turn}:assistant`), role: 'assistant', origin: 'assistant', text: response?.text ?? stop.text!, branch: value.session, ...metadata },
     ],
   } };
+}
+
+/** Explicit workspace-scoped retention recovery. Archives retain all witnesses;
+ * they never expire receipts or grant human origin to observed messages. */
+export async function archiveObservedCapture(store: ContextDeckStore, options: ResolveWorkspaceOptions & { turn?: string } = {}) {
+  if (options.turn !== undefined && !turnPattern.test(options.turn)) throw new ValidationError('Select the 64-character source hash shown by capture status.');
+  const root = home(options); await privateDir(root);
+  return withLocalProjectLock(path.join(root, `processor-${localHash(store.deckDir)}`), options, async () => {
+    const events = path.join(root, 'events', localHash(store.deckDir)); await privateDir(events);
+    const statuses = path.join(root, 'status', localHash(store.deckDir)); await privateDir(statuses);
+    const result = { archived: 0, recovered: 0, skipped: 0, blocked: 0, issues: [] as { source: string; reason: string }[] };
+    // Stale statuses can outnumber active slots after a rename interruption and
+    // subsequent callbacks. Stream them instead of imposing the active bound.
+    async function* keys() {
+      if (options.turn) { yield options.turn; return; }
+      const activeKeys = new Set(await names(events, 1000, turnPattern));
+      yield* activeKeys;
+      const directory = await fs.opendir(statuses);
+      for await (const entry of directory) {
+        if (filename.test(entry.name) && !activeKeys.has(entry.name.slice(0, -5))) yield entry.name.slice(0, -5);
+      }
+    }
+    for await (const key of keys()) {
+      const active = path.join(events, key), destination = archivePath(root, store.deckDir, key), statusFile = path.join(statuses, `${key}.json`);
+      try {
+        const activeStat = await fs.lstat(active).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
+        if (!activeStat) {
+          // An interrupted rename may leave only the redundant operational status.
+          // No witness or canonical receipt is removed during recovery.
+          if (!await fs.lstat(destination).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; })) { result.skipped++; continue; }
+          await withLocalProjectLock(active, options, async () => {
+            const { manifest } = await readArchive(destination, key, store.deckDir);
+            const saved = await readPrivate(statusFile).then(raw => JSON.parse(raw)).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
+            if (saved && (saved.source !== key || saved.status !== manifest.status || saved.evidenceHash !== manifest.evidenceHash)) throw new ConflictError('Active status differs from archived disposition. Review retained evidence.');
+            if (saved) { await fs.unlink(statusFile); await syncDirectory(statuses); result.recovered++; }
+          });
+          continue;
+        }
+        const initial = await readTurn(active, key, store.deckDir);
+        if (!initial.length) { result.skipped++; continue; }
+        await withLocalProjectLock(initial[0].value.projectRoot, options, () => withLocalProjectLock(active, options, async () => {
+          const entries = await readTurn(active, key, store.deckDir), digest = evidenceHash(entries);
+          for (const entry of entries) verifyBinding(entry.value, options);
+          const saved = await readPrivate(statusFile).then(raw => JSON.parse(raw)).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
+          if (!saved || !['processed', 'ignored'].includes(saved.status)) { result.skipped++; return; }
+          if (saved.source !== key || saved.evidenceHash !== digest) throw new ConflictError('Observation status does not match retained evidence. Process or review this turn first.');
+          const normalized = batchFor(entries), value = entries[0].value;
+          if (normalized.state !== (saved.status === 'processed' ? 'complete' : 'ignored')) throw new ConflictError('Observation is not eligible for terminal archival.');
+          const batch = normalized.batch ?? { stream: `observed-v1:${key}`, sourceIdentity: sourceKey(value), harness: value.harness, profile: value.profile, session: value.session, parserVersion: value.contract, messages: [] };
+          await store.withCaptureArchiveGuard(value.board, batch, saved.status, () => withLocalProjectLock(root, options, async () => {
+            // Persist every new directory link before moving the only active copy.
+            let parent = root;
+            for (const segment of ['archive', localHash(store.deckDir), key.slice(0, 2)]) {
+              await privateDir(path.join(parent, segment));
+              await syncDirectory(parent);
+              parent = path.join(parent, segment);
+            }
+            if (await fs.lstat(destination).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; })) throw new ConflictError('Observation archive already exists. Both copies are retained for review.');
+            await writePrivate(path.join(active, 'archive.json'), JSON.stringify(ArchiveSchema.parse({ version: 1, source: key, deckDir: store.deckDir, board: value.board, status: saved.status, evidenceHash: digest, at: new Date().toISOString() })));
+            await fs.rename(active, destination);
+            await syncDirectory(path.dirname(destination)); await syncDirectory(events);
+            await fs.unlink(statusFile); await syncDirectory(statuses);
+          }));
+          result.archived++;
+        }));
+      } catch (error) {
+        result.blocked++;
+        if (result.issues.length < 20) result.issues.push({ source: key, reason: observationError(error) });
+      }
+    }
+    return result;
+  });
+}
+async function syncDirectory(directory: string) {
+  const handle = await fs.open(directory, constants.O_RDONLY);
+  try { await handle.sync(); } finally { await handle.close(); }
 }
 
 /** A shared content-only pipeline for observed hooks. No grammar fallback and no

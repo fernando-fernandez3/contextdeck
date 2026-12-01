@@ -17,7 +17,7 @@ import {
   findLocalProject,
   spoolCaptureHook,
   processCaptureQueue, retryAbandonedCapture,
-  observationStatus, retryObservedCapture,
+  observationStatus, retryObservedCapture, archiveObservedCapture,
   exportPortableSnapshot,
   exportCursorCanvas,
   writeCursorCanvas,
@@ -214,6 +214,10 @@ capture.command('retry').description('Explicitly retry blocked capture ranges').
   const directory = path.join(resolveContextDeckHome(), 'capture-spool');
   for (const file of await fs.readdir(directory).catch(() => [])) if (/^[a-f0-9]{64}\.json\.status$/.test(file)) await fs.unlink(path.join(directory, file));
   console.log(JSON.stringify({ restored: await retryAbandonedCapture(), observationsRestored: await retryObservedCapture(opts.dir ? { deckDir: resolveStore(opts.dir).store.deckDir } : {}) }));
+});
+capture.command('archive').description('Retain completed observations outside the active queue; never delete evidence or receipts').requiredOption('--dir <path>').option('--turn <source-hash>', 'Select the source hash shown by capture status').action(async opts => {
+  const { store } = resolveStore(opts.dir);
+  console.log(JSON.stringify(await archiveObservedCapture(store, { turn: opts.turn })));
 });
 capture.command('process').option('--dir <path>').action(async opts => {
   const { store } = resolveStore(opts.dir); console.log(JSON.stringify({ ...await processCaptureQueue(store), observations: await observationStatus({ deckDir: store.deckDir }) }));
