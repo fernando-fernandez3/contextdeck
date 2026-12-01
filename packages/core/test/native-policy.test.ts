@@ -6,9 +6,10 @@ import { nativePolicyArgs, verifyNativeExecutable } from '../src/native-policy.j
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true }); });
 it('requires the pinned native executable, not a version string or launcher', async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'native-policy-')); roots.push(root);
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'native-policy-'))); roots.push(root);
   const file = path.join(root, 'codex'); await fs.writeFile(file, 'codex-cli 0.164.0', { mode: 0o700 });
-  await expect(verifyNativeExecutable(file)).rejects.toThrow(/digest/);
+  const expected = process.platform === 'linux' && process.arch === 'x64' ? /digest/ : /Linux x86_64/;
+  await expect(verifyNativeExecutable(file)).rejects.toThrow(expected);
 });
 it('produces named bounded-read policy, preserves project writes only in interactive mode', () => {
   const args = nativePolicyArgs({ binary: '/opt/codex', project: '/work/project', protectedRoots: ['/private/profile', '/private/store'], mode: 'interactive' });
