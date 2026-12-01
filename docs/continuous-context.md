@@ -192,3 +192,17 @@ cdeck capture setup grok-build local --dir /absolute/project
 Setup owns only `~/.grok/hooks/contextdeck-local.json`, containing `SessionStart` and `UserPromptSubmit`. It preserves unrelated files and refuses to overwrite edited entries. Remove that file through `capture setup grok-build local --dir /absolute/project --uninstall`. Nondefault `GROK_HOME` is rejected because its hook-directory semantics have not been verified. Use the native client's normal hook inspection/trust flow; no provider request is needed for installation.
 
 Both supplied paths must resolve to the same enrolled canonical project; nested repositories, other profiles, and sessions rebound to a different board are rejected. Prompt text, parent claims and actor claims are discarded. The hook emits no context stdout. Project-scoped `setup grok` MCP remains available separately; user-global MCP routing is still unresolved because inherited cwd and per-board scope need verification. Neither configuration installation nor fixture callbacks establish native host consumption.
+
+### Named Grok MCP registrations
+
+For an enrolled Grok Build profile, install one explicitly named server per canonical project and board:
+
+```sh
+cdeck capture setup-grok-mcp local --dir /absolute/project
+# Remove by the exact name printed during setup, including after enrollment revocation:
+cdeck capture remove-grok-mcp contextdeck-main-0123456789abcdef
+```
+
+Setup merges only its owned table into `~/.grok/config.toml` and records the fixed project, profile, board ID and enrollment revision privately under the ContextDeck home. It does not infer the target from host CWD, repository URLs or environment board settings. Each named server can read and update only its enrolled board. Re-enrollment requires deliberate setup and reconnection. Unrelated configuration and edited registrations are preserved. No project files or Grok subprocess are created by setup.
+
+Select the appropriate named server in the host. This is explicit board access, not automatic routing from the current chat's project. Scoped MCP preserves same-board session links and checks membership under mutation/cursor locks. Local file import, repository mirrors and resource subscriptions are unavailable in this scoped mode; URL media and normal board tools remain available. Native Grok host loading and model consumption require separate verification. This does not expose a public endpoint or enable Grok Bot cloud connectivity.

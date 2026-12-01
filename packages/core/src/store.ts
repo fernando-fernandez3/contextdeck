@@ -1555,6 +1555,9 @@ export class ContextDeckStore {
    *   stage temp files (fsync) -> write .runtime/txn.json -> rename/link entities
    *   -> append events + fdatasync -> atomically write board.yaml LAST -> delete txn.json.
    */
+  /** Optional adapter policy, checked inside the canonical mutation/cursor lock. */
+  protected async validateBoardAccess(_slug: string, _config: BoardConfig): Promise<void> {}
+
   public async mutate<T>(
     boardSlug: string | undefined,
     actor: Actor,
@@ -1577,6 +1580,7 @@ export class ContextDeckStore {
         const slug = await this.resolveBoardSlug(boardSlug);
         const boardDir = this.boardPath(slug);
         const initialConfig = await this.readBoardConfig(slug);
+        await this.validateBoardAccess(slug, initialConfig);
         const eventsPath = await this.safeBoardFilePath(slug, 'events.jsonl');
         const boardYamlPath = await this.safeBoardFilePath(slug, 'board.yaml');
 
@@ -3914,7 +3918,7 @@ export class ContextDeckStore {
       const txnAfter = await this.txnJournalExists(txnPath);
       if (!txnAfter) {
         const configAfter = await this.readBoardConfig(validSlug);
-        if (configAfter.revision === snapshot.config.revision) {
+        if (configAfter.id === snapshot.config.id && configAfter.revision === snapshot.config.revision) {
           return snapshot;
         }
       }
@@ -3974,7 +3978,7 @@ export class ContextDeckStore {
       const txnAfter = await this.txnJournalExists(txnPath);
       if (!txnAfter) {
         const configAfter = await this.readBoardConfig(slug);
-        if (configAfter.revision === snapshot.config.revision) {
+        if (configAfter.id === snapshot.config.id && configAfter.revision === snapshot.config.revision) {
           return snapshot;
         }
       }
@@ -5471,6 +5475,7 @@ export class ContextDeckStore {
 
         const slug = boardSlug ? validateBoardSlug(boardSlug) : validateBoardSlug(existing.board);
         const config = await this.readBoardConfig(slug);
+        await this.validateBoardAccess(slug, config);
         const existingCursor = await this.readSessionCursor(existing.id);
 
         const currentRevision = config.revision;

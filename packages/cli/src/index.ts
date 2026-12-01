@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
+import { setupScopedGrokMcp, removeScopedGrokMcp, scopedMcpStore } from './scoped-mcp.js';
 import {
   ContextDeckStore,
   ValidationError,
@@ -210,6 +211,13 @@ capture.command('bind-lifecycle <harness> <id> <profileRoot>').requiredOption('-
   const prior = readLocalProject(resolved.projectRoot), existing = prior?.profiles.find(p => p.id === id);
   if (existing && !existing.lifecycle) throw new ValidationError('Choose a separate lifecycle profile ID; existing capture enrollment is preserved.');
   console.log(JSON.stringify(await saveLocalProject({ projectRoot: resolved.projectRoot, deckDir: resolved.deckDir, board: resolved.defaultBoard ?? 'main', zeroFootprint: prior?.zeroFootprint ?? false, profiles: [...(prior?.profiles ?? []).filter(p => p.id !== id), { harness: 'grok-build', id, transcriptRoot: await fs.realpath(profileRoot), lifecycle: { contract: 'grok-build-hooks-v1' } }] })));
+});
+capture.command('setup-grok-mcp <profile>').requiredOption('--dir <path>').description('Install one named user-local Grok MCP registration bound to this enrolled project and board').action(async (profile, opts) => { console.log(JSON.stringify(await setupScopedGrokMcp(opts.dir, profile), null, 2)); });
+capture.command('remove-grok-mcp <name>').description('Remove only an unchanged owned named registration, including after enrollment revocation').action(async name => { console.log(JSON.stringify(await removeScopedGrokMcp(name))); });
+program.command('scoped-mcp <registration>').description('Launch an enrolled board-scoped MCP server from a private user-local registration').action(async registration => {
+  const store = await scopedMcpStore(path.resolve(registration));
+  const { startStdioMcpServer } = await import('@contextdeck/server');
+  await startStdioMcpServer(store, store.scope.board);
 });
 const subscription = capture.command('subscription').description('Select app-owned ChatGPT subscription capture; native source logins remain separate');
 subscription.command('login <account>').description('Continue with ChatGPT using normal browser authorization').action(async account => {
