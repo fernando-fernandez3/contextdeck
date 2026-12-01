@@ -405,9 +405,9 @@ export function BoardLens({
 
   return (
     <div className="space-y-5">
-      {/* ── SLIM HEADER: Board Switcher Title + Sync/Backfill Pill + Global Depth Control ── */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
-        <div className="min-w-0">
+      {/* ── SLIM HEADER: Board Switcher Title + 1-Line Goal + Sync/Backfill Pill + Global Depth Control ── */}
+      <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[var(--border)]">
+        <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2.5 flex-wrap">
             {boardOptions.length > 1 && onSelectBoard ? (
               <>
@@ -416,7 +416,7 @@ export function BoardLens({
                     aria-label="Select board"
                     value={snapshot.config.slug}
                     onChange={(e) => onSelectBoard(e.target.value)}
-                    className="appearance-none bg-transparent pr-7 py-0.5 text-xl font-bold tracking-tight text-[var(--ink)] cursor-pointer focus:outline-none hover:text-[var(--accent-ink)] transition max-w-[420px] truncate"
+                    className="appearance-none bg-transparent pr-7 py-0.5 text-xl font-bold tracking-tight text-[var(--ink)] cursor-pointer focus:outline-none hover:text-[var(--accent-ink)] transition max-w-[560px] truncate"
                   >
                     {boardOptions.map((opt) => (
                       <option
@@ -424,7 +424,8 @@ export function BoardLens({
                         value={opt.board.slug}
                         className="bg-[var(--surface)] text-[var(--ink)] text-sm"
                       >
-                        {opt.label}
+                        {opt.depth > 0 ? `${'  '.repeat(opt.depth)}↳ ` : ''}
+                        {opt.board.title}
                       </option>
                     ))}
                   </select>
@@ -477,10 +478,23 @@ export function BoardLens({
               </Tooltip>
             )}
           </div>
-          {globalDepth >= 2 && snapshot.config.description && (
-            <p className="text-xs text-[var(--ink-2)] mt-1 max-w-2xl leading-relaxed">
-              {snapshot.config.description}
-            </p>
+          {snapshot.config.description && (
+            <div
+              data-cd-region="board-goal"
+              className="mt-1.5 flex items-baseline gap-2 min-w-0 max-w-5xl"
+            >
+              <span className="text-[10px] font-mono font-semibold uppercase tracking-wider text-[var(--muted)] shrink-0">
+                Goal
+              </span>
+              <p
+                title={snapshot.config.description}
+                className={`text-xs text-[var(--ink-2)] leading-relaxed ${
+                  globalDepth === 1 ? 'truncate' : ''
+                }`}
+              >
+                {snapshot.config.description}
+              </p>
+            </div>
           )}
         </div>
 
