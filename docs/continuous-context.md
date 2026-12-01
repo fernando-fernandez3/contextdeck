@@ -70,6 +70,8 @@ Models are explicit per mode under the existing user-local trust hash. There is 
 ```sh
 cdeck export --dir /absolute/project --output /outside/project/context.html
 cdeck export --capabilities
+cdeck export --dir /absolute/project --format cursor-canvas --output /outside/project/context.canvas.tsx
+cdeck export --dir /absolute/project --format cursor-canvas --output /outside/project/context.canvas.tsx --watch
 cdeck daemon install --dir /absolute/project
 cdeck daemon start --dir /absolute/project
 cdeck daemon status --dir /absolute/project
@@ -78,7 +80,13 @@ cdeck daemon stop --dir /absolute/project
 cdeck daemon uninstall --dir /absolute/project
 ```
 
-Portable export is an inert HTML snapshot with board revision and a content hash. Exported content has no command authority. No public Cursor Canvas create/update API has been established; direct integration is explicitly unsupported.
+Portable export is an inert HTML snapshot with board revision and a content hash. Exported content has no command authority.
+
+The Canvas format generates native `.canvas.tsx` source using the public `cursor/canvas` authoring SDK. It shows the canonical revision, decisions, tasks, diagram sources, media, quiz attempt counts and refresh status. Live sessions and their hierarchy remain on the board because their activity does not increment the canonical board revision. Content is rendered as plain text; it cannot supply imports, actions, network requests or commands. Quiz answers and runtime paths are omitted. This is a read-only projection, not a second board or an HTML webview.
+
+Choose a destination explicitly, outside the project in zero-footprint mode. Repeating the export updates only a matching managed projection. Manual edits, another board's file and older snapshots are rejected. Prior files are retained in the adjacent `.canvas.tsx.history` directory, including edits made during publication. Review and remove old recovery directories when the 100-entry bound is reached. `--watch` polls the canonical board once per second and regenerates source on revision changes; Ctrl-C stops it. An error exits visibly and preserves existing content; any recovery path is printed. Its displayed revision remains a snapshot, not a delivery acknowledgment.
+
+The installed Cursor version must support the public SDK and native Canvas authoring. The [vendor Canvas documentation](https://cursor.com/docs/agent/tools/canvas) describes **View: Open Canvas**; the [vendor plugin](https://github.com/cursor/plugins/blob/main/pr-review-canvas/skills/pr-review-canvas/SKILL.md) points to its local Canvas skill for creation and file-path conventions. Follow those installed instructions for discovery/opening. ContextDeck does not assume a private registry path or an undocumented reveal command. Source generation alone does not establish that the host has discovered, rendered or refreshed a Canvas; those capabilities need native verification for the installed version.
 
 Daemon installation is an explicit action. Linux uses a user systemd unit; macOS uses a LaunchAgent. The unit contains canonical installed resource paths, a minimal environment and no bearer token. The service binds loopback and uses existing private authentication. Restart reloads the installed definition and starts a stopped service. On macOS, status distinguishes a running PID from a loaded job waiting to start or recovering from a failure. WSL without a user service manager must use the foreground server. Unit tests inject service executors and never operate host daemons. Native lifecycle verification must use a disposable workspace and its own service identity. The supervisor polls capture independently of refresh handlers, with one in-flight operation per loop. Private `.runtime/daemon-health.json` records each loop's latest activity and bounded error; capture continues while a video renders. Shutdown waits for both loops and cancels active handlers before releasing the supervisor lock.
 

@@ -18,6 +18,8 @@ import {
   spoolCaptureHook,
   processCaptureQueue, retryAbandonedCapture,
   exportPortableSnapshot,
+  exportCursorCanvas,
+  writeCursorCanvas,
   EXTERNAL_SURFACES,
   manageDaemon,
   acquireSupervisor,
@@ -131,16 +133,32 @@ program.command('capture-hook <harness> <profile> <event>').description('Spool a
   } catch { /* No continuation, stdout prompt, or model invocation from a hook. */ }
   finally { clearTimeout(timer); clearTimeout(deadline); }
 });
-program.command('export').description('Export a portable read-only board snapshot').option('--dir <path>').option('--board <slug>').option('--output <path>').option('--capabilities').action(async opts => {
+program.command('export').description('Export a read-only board snapshot').option('--dir <path>').option('--board <slug>').option('--output <path>').option('--format <format>', 'html or cursor-canvas', 'html').option('--watch', 'Regenerate managed Canvas source when the board changes').option('--capabilities').action(async opts => {
   if (opts.capabilities) { console.log(JSON.stringify(EXTERNAL_SURFACES, null, 2)); return; }
+  if (!['html', 'cursor-canvas'].includes(opts.format)) throw new ValidationError('Choose html or cursor-canvas.');
+  if (opts.watch && (opts.format !== 'cursor-canvas' || !opts.output)) throw new ValidationError('--watch requires --format cursor-canvas and --output.');
   const { store, resolved } = resolveStore(opts.dir);
-  const html = exportPortableSnapshot(await store.getSnapshot(opts.board));
-  if (!opts.output) { console.log(html); return; }
+  if (!opts.output) { const snapshot = await store.getSnapshot(opts.board); console.log(opts.format === 'html' ? exportPortableSnapshot(snapshot) : exportCursorCanvas(snapshot)); return; }
   const requestedOutput = path.resolve(opts.output);
   const output = path.join(await fs.realpath(path.dirname(requestedOutput)), path.basename(requestedOutput));
   if (resolved.zeroFootprint && resolved.projectRoot && (output === resolved.projectRoot || output.startsWith(resolved.projectRoot + path.sep))) throw new ValidationError('Choose an export destination outside the zero-footprint project.');
-  await fs.writeFile(output, html, { flag: 'wx', mode: 0o600 });
-  console.log(`Exported ${output}`);
+  if (opts.format === 'html') {
+    await fs.writeFile(output, exportPortableSnapshot(await store.getSnapshot(opts.board)), { flag: 'wx', mode: 0o600 });
+    console.log(`Exported ${output}`); return;
+  }
+  const abort = new AbortController();
+  const stop = () => abort.abort();
+  process.once('SIGINT', stop); process.once('SIGTERM', stop);
+  try {
+    do {
+      const snapshot = await store.getSnapshot(opts.board);
+      const status = await writeCursorCanvas(snapshot, output, await fs.realpath(store.deckDir));
+      if (status !== 'unchanged' || !opts.watch) console.log(JSON.stringify({ status, output, board: snapshot.config.slug, revision: snapshot.config.revision }));
+      if (!opts.watch) break;
+      const { setTimeout: delay } = await import('node:timers/promises');
+      await delay(1000, undefined, { signal: abort.signal }).catch(error => { if (!abort.signal.aborted) throw error; });
+    } while (!abort.signal.aborted);
+  } finally { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
 });
 const daemon = program.command('daemon').description('Manage an explicitly installed local user service');
 for (const action of ['install', 'status', 'start', 'restart', 'stop', 'uninstall'] as const) {
@@ -1189,7 +1207,7 @@ runnerCmd.command('configure <harness> <mode>').requiredOption('--model <model>'
   const settings = RunnerModelSettingsSchema.parse({ model: opts.model, ...(opts.reasoning ? { reasoning: opts.reasoning } : {}) });
   console.log(JSON.stringify(await configureRunnerMode({ harness: RunnerHarnessIdSchema.parse(harness), mode: RunnerModeSchema.parse(mode), ...settings, enable: Boolean(opts.enable) }), null, 2));
 });
-runnerCmd.command('capabilities').action(() => console.log(JSON.stringify({ codex: { version: '0.164.0', execution: 'disabled', compatibility: 'installed help checked', enforcement: 'native isolation validation required' }, 'claude-code': { execution: 'disabled', compatibility: 'documented flags', native: 'unverified' }, grok: { execution: 'disabled', reason: 'Installed binary and OS sandbox enforcement unverified. MCP and portable transfer remain available.' }, cursor: { discovery: 'bound user-hook evidence', canvas: 'unsupported direct API; use portable export' } }, null, 2)));
+runnerCmd.command('capabilities').action(() => console.log(JSON.stringify({ codex: { version: '0.164.0', execution: 'disabled', compatibility: 'installed help checked', enforcement: 'native isolation validation required' }, 'claude-code': { execution: 'disabled', compatibility: 'documented flags', native: 'unverified' }, grok: { execution: 'disabled', reason: 'Installed binary and OS sandbox enforcement unverified. MCP and portable transfer remain available.' }, cursor: { discovery: 'bound user-hook evidence', canvas: 'public cursor/canvas source projection; native discovery/reveal requires installed vendor support' } }, null, 2)));
 
 runnerCmd
   .command('trust')

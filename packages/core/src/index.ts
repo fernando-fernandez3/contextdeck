@@ -24,6 +24,7 @@ export * from './native-runner.js';
 export * from './native-boundary.js';
 export * from './coverage.js';
 export * from './surfaces.js';
+export * from './canvas.js';
 export * from './daemon.js';
 
 export * from './native-auth.js';
