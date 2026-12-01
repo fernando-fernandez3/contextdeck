@@ -234,3 +234,28 @@ it('validates UTF-8 across split byte chunks and records no empty successful ext
   f.state.inference = () => stream(events().slice(0, 4));
   await expect(transport!.extract({ prompt: 'Synthetic', inputHash: 'fixture' })).rejects.toThrow('incomplete');
 });
+it('sends Accept headers, parses SSE Content-Type case-insensitively, and preserves bounded diagnostics on expected_sse', async () => {
+  const f = await fixture(); await f.login(); await f.enable();
+  const seenHeaders: Record<string, { accept: string | null; contentType: string | null; authorization: string | null }> = {};
+  const inspectingFetcher: typeof fetch = async (input, init) => {
+    const url = String(input), headers = new Headers(init?.headers);
+    if (url.endsWith('/models')) seenHeaders.models = { accept: headers.get('accept'), contentType: headers.get('content-type'), authorization: headers.get('authorization') };
+    if (url.endsWith('/responses')) seenHeaders.responses = { accept: headers.get('accept'), contentType: headers.get('content-type'), authorization: headers.get('authorization') };
+    return f.fetcher(input, init);
+  };
+  f.state.inference = () => new Response(wire(events()), { headers: { 'Content-Type': 'TEXT/EVENT-STREAM; charset=utf-8' } });
+  const transport = await resolveSubscriptionTransport(f.scope, { env: f.env, fetcher: inspectingFetcher });
+  expect(await transport!.extract({ prompt: 'Synthetic', inputHash: 'fixture' })).toEqual(empty);
+  expect(seenHeaders.models).toEqual({ accept: 'application/json', contentType: null, authorization: 'Bearer fixture-access' });
+  expect(seenHeaders.responses).toEqual({ accept: 'text/event-stream', contentType: 'application/json', authorization: 'Bearer fixture-access' });
+  // Non-SSE response preserves HTTP status, sanitized media type, and bounded request ID without leaking body or parameters.
+  f.state.inference = () => new Response('PRIVATE_HTML_BODY', { status: 200, headers: { 'Content-Type': 'application/json; secret=PRIVATE_PARAM', 'x-request-id': '550e8400-e29b-41d4-a716-446655440000' } });
+  let err: unknown;
+  try { await transport!.extract({ prompt: 'Synthetic', inputHash: 'fixture' }); } catch (e) { err = e; }
+  expect(String(err)).toContain('expected_sse');
+  expect(String(err)).toContain('HTTP 200');
+  expect(String(err)).toContain('content-type: application/json');
+  expect(String(err)).toContain('[550e8400-e29b-41d4-a716-446655440000]');
+  expect(String(err)).not.toContain('PRIVATE_HTML_BODY');
+  expect(String(err)).not.toContain('PRIVATE_PARAM');
+});

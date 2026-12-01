@@ -3,6 +3,7 @@ import path from 'node:path';
 import { constants } from 'node:fs';
 import { z } from 'zod';
 import { localHash, assertCanonicalOwnedDirectory, withLocalProjectLock } from './local-projects.js';
+import type { ResolveWorkspaceOptions } from './workspace.js';
 import { ConflictError, SecurityError, ValidationError } from './errors.js';
 import type { BoardSnapshot } from './schemas.js';
 
@@ -52,14 +53,14 @@ export default function ContextDeckCanvas() {
 
 /** An explicitly selected destination, never an assumed private Cursor database path.
  * Managed header checks prevent stale publishers, cross-board replacement and loss of edits. */
-export async function writeCursorCanvas(snapshot: BoardSnapshot, output: string, sourceIdentity: string): Promise<'created' | 'updated' | 'unchanged'> {
+export async function writeCursorCanvas(snapshot: BoardSnapshot, output: string, sourceIdentity: string, options: ResolveWorkspaceOptions = {}): Promise<'created' | 'updated' | 'unchanged'> {
   if (!path.isAbsolute(output) || !output.endsWith('.canvas.tsx')) throw new ValidationError('Choose an absolute .canvas.tsx destination.');
   assertCanonicalOwnedDirectory(path.dirname(output));
   const body = exportCursorCanvas(snapshot);
   const source = localHash(JSON.stringify([sourceIdentity, snapshot.config.id, snapshot.config.slug]));
   const header = { source, revision: snapshot.config.revision, sha256: localHash(body) };
   const next = PREFIX + JSON.stringify(header) + '\n' + body;
-  return withLocalProjectLock(output, {}, async () => {
+  return withLocalProjectLock(output, options, async () => {
     const stat = await fs.lstat(output).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
     if (!stat) {
       const temporaryDir = await fs.mkdtemp(path.join(path.dirname(output), '.contextdeck-canvas-'));

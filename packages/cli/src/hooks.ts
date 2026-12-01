@@ -531,7 +531,19 @@ export async function runHookCli(
     if (options.profile) {
       if (payload.hook_event_name !== rawEvent) throw new Error('Hook event does not match the installed delivery contract.');
       const roots = rawHarness === 'cursor' ? payload.workspace_roots : [payload.cwd];
-      if (!Array.isArray(roots) || roots.length !== 1 || typeof roots[0] !== 'string' || !path.isAbsolute(roots[0])) throw new Error('Context delivery needs one explicit enrolled project.');
+      if (!Array.isArray(roots)) throw new Error('Context delivery needs one explicit enrolled project.');
+      if (rawHarness === 'cursor' && roots.length === 0) return;
+      if (roots.length !== 1) {
+        const enrolledAny = roots.some(r => {
+          if (typeof r !== 'string' || !path.isAbsolute(r)) return false;
+          const found = findLocalProject(r, { env });
+          return Boolean(found?.profiles.some(p => p.harness === rawHarness && p.id === options.profile));
+        });
+        // User-scoped hooks run for unrelated multi-root workspaces too; stay silent unless an enrolled project is present.
+        if (!enrolledAny) return;
+        throw new Error('Context delivery needs one explicit enrolled project.');
+      }
+      if (typeof roots[0] !== 'string' || !path.isAbsolute(roots[0])) throw new Error('Context delivery needs one explicit enrolled project.');
       enrollment = findLocalProject(roots[0], { env });
       const profile = enrollment?.profiles.find(p => p.harness === rawHarness && p.id === options.profile);
       // User-scoped hooks run for unrelated projects too; those remain silent.
@@ -617,9 +629,13 @@ export async function runHookCli(
           // revision whose changed entities were cut off by a character/line cap.
           let deliveredRevision = session.lastSyncedRevision;
           let digest = '';
-          for (const revision of [...new Set(events.map(e => e.revision))].sort((a, b) => a - b).slice(0, 8)) {
+          let visibleRevisions = 0;
+          let lastDigestCount = 0;
+          for (const revision of [...new Set(events.map(e => e.revision))].sort((a, b) => a - b)) {
             const page = events.filter(e => e.revision <= revision);
             const result = buildSessionDriftDigest({ sessionId: session.id, lastSyncedRevision: session.lastSyncedRevision, currentRevision: revision, events: page, maxLines: page.length + 1 });
+            const hasNewVisible = result.digest.length > lastDigestCount;
+            if (hasNewVisible && visibleRevisions >= 8) break;
             // Event labels identify a change but omit its actual decision content.
             // Deliver the exact event-time state, never a newer snapshot under an
             // older page revision. Do not acknowledge silently truncated summaries.
@@ -633,9 +649,19 @@ export async function runHookCli(
             }
             const candidate = result.digestText + (decisions.length ? `\n${UNTRUSTED_BOARD_CONTENT_HEADER}\nDecision content at the listed revisions:\n${decisions.join('\n')}\n${UNTRUSTED_BOARD_CONTENT_FOOTER}` : '');
             if (!complete || candidate.length > budget) break;
-            digest = candidate; deliveredRevision = revision;
+            digest = candidate;
+            deliveredRevision = revision;
+            if (hasNewVisible) { visibleRevisions++; lastDigestCount = result.digest.length; }
           }
           acknowledge = deliveredRevision > session.lastSyncedRevision;
+          if (acknowledge && !digest) {
+            const current = readLocalProject(enrollment.projectRoot, { env });
+            if (!current || current.revision !== enrollment.revision) throw new Error('Context enrollment changed during delivery.');
+            pendingAck.revision = deliveredRevision;
+            await store.commitHookDelivery(pendingAck, { maxWaitMs: Math.max(50, Math.min(HOOK_LOCK_WAIT_MS, deadlineAt - Date.now())) });
+            await spoolLineage();
+            return;
+          }
           if (acknowledge) {
             pendingAck.revision = deliveredRevision;
             content = `[ContextDeck] Board ${boardSlug}: updates through rev ${deliveredRevision} (current rev ${snapshot.config.revision}).\n${digest}`;

@@ -169,7 +169,11 @@ export class SubscriptionAccounts {
       return a.tokens!.access;
     });
     init.signal?.throwIfAborted();
-    const send = () => this.fetcher(RESOURCE + '/' + endpoint, { ...init, redirect: 'error', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + access } });
+    const headers = new Headers(init.headers);
+    if (init.body !== undefined && !headers.has('content-type')) headers.set('content-type', 'application/json');
+    if (!headers.has('accept')) headers.set('accept', endpoint === 'responses' ? 'text/event-stream' : 'application/json');
+    headers.set('authorization', 'Bearer ' + access);
+    const send = () => this.fetcher(RESOURCE + '/' + endpoint, { ...init, redirect: 'error', headers });
     try { return dispatch ? await dispatch(send) : await send(); }
     catch (error) { init.signal?.throwIfAborted(); if (error instanceof SubscriptionError) throw error; throw new SubscriptionError(endpoint, 'network_error'); }
   }

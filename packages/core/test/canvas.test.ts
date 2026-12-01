@@ -112,3 +112,10 @@ it('serializes competing publishers without allowing revision rollback', async (
   const header = JSON.parse((await fs.readFile(output, 'utf8')).split('\n')[0].slice('// ContextDeck Canvas v1 '.length));
   expect(header.revision).toBe(next.config.revision);
 });
+
+it('forwards ResolveWorkspaceOptions to the canvas lock directory', async () => {
+  const customHome = path.join(root, 'isolated-home');
+  expect(await writeCursorCanvas(await store.getSnapshot('main'), output, store.deckDir, { env: { CONTEXTDECK_HOME: customHome } })).toBe('created');
+  const sentinels = await fs.readdir(path.join(customHome, 'projects'));
+  expect(sentinels.some(n => n.endsWith('.sentinel'))).toBe(true);
+});

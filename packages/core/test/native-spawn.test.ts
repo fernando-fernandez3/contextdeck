@@ -54,3 +54,10 @@ it('does not execute native code during the spawn-to-registration boundary', asy
   expect(await fs.readFile(marker, 'utf8')).toBe('synthetic');
  } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
+it('ignores stdin for parent-death-guarded commands when stdin is omitted so readers reach EOF immediately', async () => {
+ const result = await executeSupervisedCommand({
+  argv: [process.execPath, '-e', 'process.stdin.resume(); process.stdin.on("end", () => process.stdout.write("eof"));'],
+  cwd: os.tmpdir(), env: process.env, timeoutMs: 2000, parentDeathGuard: true,
+ });
+ expect(result).toMatchObject({ ok: true, timedOut: false, stdout: 'eof' });
+});

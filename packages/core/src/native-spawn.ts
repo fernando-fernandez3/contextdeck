@@ -23,8 +23,8 @@ control.on('data', data => {
  child.on('exit', (code, signal) => { if (signal) stop(); else process.exit(code ?? 125); });
 });
 `;
-export function spawnNativeGuarded(binary: string, args: string[], options: SpawnOptionsWithoutStdio, deferStart = false) {
-  const child = spawn(process.execPath, ['-e', guardian, String(process.pid), binary, ...args], { ...options, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
+export function spawnNativeGuarded(binary: string, args: string[], options: SpawnOptionsWithoutStdio, deferStart = false, useStdinPipe = true) {
+  const child = spawn(process.execPath, ['-e', guardian, String(process.pid), binary, ...args], { ...options, shell: false, detached: true, stdio: [useStdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe', 'pipe'] });
   const control = child.stdio[3] as Writable;
   control.on('error', () => {});
   const start = () => control.write('GO');

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { SubscriptionAccounts, type SubscriptionOptions } from './subscription-auth.js';
-import { SubscriptionError, subscriptionFailure, readSubscriptionBody } from './subscription-http.js';
+import { SubscriptionError, subscriptionFailure, readSubscriptionBody, parseSubscriptionMediaType, sanitizeSubscriptionMediaType } from './subscription-http.js';
 import { readSubscriptionFile, writeSubscriptionFile } from './subscription-storage.js';
 import { localHash, readLocalProject, withLocalProjectLock } from './local-projects.js';
 import { SecurityError, ValidationError } from './errors.js';
@@ -118,10 +118,11 @@ export class SubscriptionResponseStream {
 
 export async function subscriptionModels(accounts: SubscriptionAccounts, account: string, selected?: { identity: string; epoch: string }, signal?: AbortSignal): Promise<{ model: string; name: string }[]> {
   const expected = selected ?? await accounts.selectedIdentity(account);
-  const response = await accounts.request(account, expected, 'models', { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000) });
-  let value: any; try { value = JSON.parse(await readSubscriptionBody(response)); } catch { throw new SubscriptionError('models', 'invalid_catalog'); }
-  if (!response.ok) throw subscriptionFailure('models', value, response.status, response.headers.get('x-request-id'));
-  if (!Array.isArray(value?.models) || value.models.length > 1000 || value.models.some((m: any) => typeof m?.slug !== 'string' || typeof m?.display_name !== 'string')) throw new SubscriptionError('models', 'invalid_catalog');
+  const response = await accounts.request(account, expected, 'models', { headers: { Accept: 'application/json' }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000) });
+  const requestId = response.headers.get('x-request-id');
+  let value: any; try { value = JSON.parse(await readSubscriptionBody(response)); } catch { throw new SubscriptionError('models', 'invalid_catalog', response.status, requestId); }
+  if (!response.ok) throw subscriptionFailure('models', value, response.status, requestId);
+  if (!Array.isArray(value?.models) || value.models.length > 1000 || value.models.some((m: any) => typeof m?.slug !== 'string' || typeof m?.display_name !== 'string')) throw new SubscriptionError('models', 'invalid_catalog', response.status, requestId);
   return value.models.filter((m: any) => m.visibility === 'list').map((m: any) => ({ model: m.slug as string, name: m.display_name as string }));
 }
 export async function configureSubscriptionCapture(scope: SubscriptionScope, choice: { account: string; model: string; reasoning: string } | null, options: SubscriptionOptions = {}) {
@@ -164,7 +165,7 @@ export async function resolveSubscriptionTransport(scope: SubscriptionScope, opt
       try {
         await revalidate(); combined.throwIfAborted();
         if (!(await subscriptionModels(accounts, selection.account, selection, combined)).some(m => m.model === selection.model)) throw new SubscriptionError('models', 'selected_model_unavailable');
-        const response = await accounts.request(selection.account, selection, 'responses', { method: 'POST', signal: combined, body: JSON.stringify(subscriptionRequest(prompt, selection.model, selection.reasoning)) }, send =>
+        const response = await accounts.request(selection.account, selection, 'responses', { method: 'POST', headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' }, signal: combined, body: JSON.stringify(subscriptionRequest(prompt, selection.model, selection.reasoning)) }, send =>
           withLocalProjectLock(scope.projectRoot, options, () => accounts.withSelection(selection.account, selection, async () => {
             // Authorize dispatch against disable/rebind under the same lock; release
             // immediately after issuing HTTP so disable can abort the ongoing stream.
@@ -175,7 +176,11 @@ export async function resolveSubscriptionTransport(scope: SubscriptionScope, opt
           let body: unknown; try { body = JSON.parse(await readSubscriptionBody(response)); } catch { body = null; }
           throw subscriptionFailure('inference', body, response.status, response.headers.get('x-request-id'));
         }
-        if (!response.headers.get('content-type')?.startsWith('text/event-stream') || !response.body) { await response.body?.cancel(); throw new SubscriptionError('stream', 'expected_sse'); }
+        if (parseSubscriptionMediaType(response.headers.get('content-type')) !== 'text/event-stream' || !response.body) {
+          await response.body?.cancel();
+          const detail = !response.body ? 'missing_body' : `content-type: ${sanitizeSubscriptionMediaType(response.headers.get('content-type'))}`;
+          throw new SubscriptionError('stream', 'expected_sse', response.status, response.headers.get('x-request-id'), detail);
+        }
         const parser = new SubscriptionResponseStream(selection.model, selection.reasoning), decoder = new TextDecoder('utf-8', { fatal: true }), reader = response.body.getReader();
         try {
           while (true) { combined.throwIfAborted(); const { done, value } = await reader.read(); if (done) break; parser.accept(decoder.decode(value, { stream: true })); }

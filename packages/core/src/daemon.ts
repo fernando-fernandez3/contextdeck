@@ -22,7 +22,8 @@ export function daemonDefinition(options: DaemonOptions) {
   const platform = options.platform ?? process.platform;
   if (!['linux', 'darwin'].includes(platform)) throw new SecurityError('User services support Linux systemd and macOS launchd only.');
   const id = `contextdeck.${digest(options.deckDir).slice(0, 16)}`;
-  const env = { HOME: options.home, CONTEXTDECK_HOME: options.contextHome ?? resolveContextDeckHome({ homeDir: options.home, env: {} }), PATH: `${path.dirname(options.node)}:/usr/bin:/bin` };
+  const pathParts = [path.dirname(options.node), ...(platform === 'darwin' ? ['/opt/homebrew/bin', '/usr/local/bin'] : []), '/usr/bin', '/bin'];
+  const env = { HOME: options.home, CONTEXTDECK_HOME: options.contextHome ?? resolveContextDeckHome({ homeDir: options.home, env: {} }), PATH: [...new Set(pathParts)].join(':') };
   // User managers merge their environment into jobs. Clear it before Node can
   // interpret NODE_OPTIONS or provider/config variables, not inside daemon run.
   const loaderEnv = { LD_PRELOAD: '', LD_AUDIT: '', LD_LIBRARY_PATH: '', DYLD_INSERT_LIBRARIES: '', DYLD_LIBRARY_PATH: '', DYLD_FRAMEWORK_PATH: '', DYLD_FALLBACK_LIBRARY_PATH: '', DYLD_FALLBACK_FRAMEWORK_PATH: '' };

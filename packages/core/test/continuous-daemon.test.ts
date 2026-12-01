@@ -82,3 +82,21 @@ it('reloads systemd definitions before restarting only the owned unit', async ()
   expect(calls).toEqual([['/usr/bin/systemctl', '--user', 'daemon-reload'], ['/usr/bin/systemctl', '--user', 'restart', daemonDefinition(options).id + '.service']]);
  } finally { await fs.rm(home, { recursive: true, force: true }); }
 });
+
+it('includes standard macOS Homebrew binary directories in LaunchAgent PATH even when node resolves inside Cellar', () => {
+  const def = daemonDefinition({
+    deckDir: '/Users/dev/.contextdeck/workspaces/demo',
+    node: '/opt/homebrew/Cellar/node/22.0.0/bin/node',
+    entry: '/opt/homebrew/lib/node_modules/contextdeck/dist/index.js',
+    home: '/Users/dev',
+    platform: 'darwin',
+  });
+  expect(def.env.PATH.split(':')).toEqual([
+    '/opt/homebrew/Cellar/node/22.0.0/bin',
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+  ]);
+  expect(def.content).toContain('/opt/homebrew/bin:/usr/local/bin');
+});

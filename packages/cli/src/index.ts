@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { setupScopedGrokMcp, removeScopedGrokMcp, scopedMcpStore } from './scoped-mcp.js';
@@ -70,6 +71,12 @@ if (process.argv[2] === 'hook') {
   void runHookCli(process.argv[3], process.argv[4], process.env, {
     exitOnHardDeadline: true,
   }).catch(() => {});
+} else if (process.argv[2] === 'scoped-hook' && process.argv.length === 6) {
+  process.exitCode = 0;
+  void runHookCli(process.argv[3], process.argv[5], process.env, {
+    profile: process.argv[4],
+    exitOnHardDeadline: true,
+  }).catch(() => {});
 } else {
 const program = new Command();
 
@@ -128,11 +135,17 @@ program
   });
 
 program.command('capture-hook <harness> <profile> <event>').description('Spool a bounded passive capture event').action(async (harness, profile, event) => {
-  let raw = ''; const deadline = setTimeout(() => process.exit(0), 1500); deadline.unref();
+  const chunks: Buffer[] = []; let bytes = 0;
+  const deadline = setTimeout(() => process.exit(0), 1500); deadline.unref();
   const timer = setTimeout(() => { process.stdin.destroy(); }, 750); timer.unref();
   try {
-    for await (const chunk of process.stdin) { raw += chunk.toString(); if (Buffer.byteLength(raw) > 32768) throw new Error('Capture hook payload exceeds limit.'); }
-    await spoolCaptureHook(harness, profile, event, JSON.parse(raw));
+    for await (const chunk of process.stdin) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.byteLength;
+      if (bytes > 32768) throw new Error('Capture hook payload exceeds limit.');
+      chunks.push(buf);
+    }
+    await spoolCaptureHook(harness, profile, event, JSON.parse(Buffer.concat(chunks).toString('utf8')));
   } catch { /* No continuation, stdout prompt, or model invocation from a hook. */ }
   finally { clearTimeout(timer); clearTimeout(deadline); }
 });
@@ -141,11 +154,17 @@ program.command('scoped-hook <harness> <profile> <event>').description('Deliver 
 });
 program.command('lifecycle-hook <harness> <profile> <event>').description('Observe session activity without acknowledging context delivery').action(async (harness, profile, event) => {
   if (harness !== 'grok-build') return;
-  let raw = ''; const deadline = setTimeout(() => process.exit(0), 1500); deadline.unref();
+  const chunks: Buffer[] = []; let bytes = 0;
+  const deadline = setTimeout(() => process.exit(0), 1500); deadline.unref();
   const timer = setTimeout(() => process.stdin.destroy(), 750); timer.unref();
   try {
-    for await (const chunk of process.stdin) { raw += chunk.toString(); if (Buffer.byteLength(raw) > 32768) throw new Error('Lifecycle payload exceeds limit.'); }
-    await observeGrokLifecycle(profile, event, JSON.parse(raw));
+    for await (const chunk of process.stdin) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.byteLength;
+      if (bytes > 32768) throw new Error('Lifecycle payload exceeds limit.');
+      chunks.push(buf);
+    }
+    await observeGrokLifecycle(profile, event, JSON.parse(Buffer.concat(chunks).toString('utf8')));
   } catch { process.stderr.write('[ContextDeck] Grok Build lifecycle observation unavailable. Check enrollment and the installed hook schema; context delivery was not acknowledged.\n'); }
   finally { clearTimeout(timer); clearTimeout(deadline); }
 });
@@ -199,7 +218,18 @@ daemon.command('run').option('--dir <path>').option('--port <port>', 'Loopback p
         const result = await runWorkerOnce(store, { signal, skipCapture: true });
         if (result.status === 'blocked' || result.status === 'failed') throw new Error(result.message ?? `Refresh job ${result.status}.`);
       },
-      publishHealth: health => atomicWriteFile(path.join(store.runtimeDir, 'daemon-health.json'), JSON.stringify(health) + '\n', 0o600),
+      publishHealth: async health => {
+        const healthPath = path.join(store.runtimeDir, 'daemon-health.json');
+        await fs.mkdir(store.runtimeDir, { recursive: true, mode: 0o700 });
+        const tmp = `${healthPath}.${randomUUID()}.tmp`;
+        try {
+          await fs.writeFile(tmp, JSON.stringify(health) + '\n', { mode: 0o600 });
+          await fs.rename(tmp, healthPath);
+        } catch (err) {
+          await fs.rm(tmp, { force: true }).catch(() => {});
+          throw err;
+        }
+      },
     });
   } finally { if (srv) await srv.close(); await release(); process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop); }
 });

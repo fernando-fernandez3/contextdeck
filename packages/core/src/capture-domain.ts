@@ -41,8 +41,8 @@ function directCommitment(text: string): string | null {
   if (/\b(investigat\w*|compar\w*|discuss\w*|revisit\w*|research\w*|explor\w*|evaluat\w*|ask|check|test|benchmark|tools?|tomorrow|whether)\b/i.test(text)) return null;
   const words = text.trim().split(/\s+/);
   const lower = words.map(w => w.toLowerCase().replace(/[.,!:]$/, ''));
-  const prefixes = [['use'], ['choose'], ['keep'], ['adopt'], ['switch', 'to'], ['we', 'will', 'use'], ['we', 'will', 'keep'], ['we', 'will', 'adopt'], ['we', 'will', 'not', 'use'], ['we', 'decided', 'to', 'use'], ['we', 'decided', 'to', 'keep'], ['we', 'decided', 'to', 'adopt'], ['i', 'decided', 'to', 'use'], ["let's", 'use'], ["let's", 'keep'], ['decision:'], ['decision']];
-  if (!prefixes.some(prefix => prefix.every((word, i) => lower[i] === word.replace(':', '')) && words.length > prefix.length)) return null;
+  const prefixes = [['use'], ['choose'], ['keep'], ['adopt'], ['switch', 'to'], ['we', 'will', 'use'], ['we', 'will', 'keep'], ['we', 'will', 'adopt'], ['we', 'will', 'not', 'use'], ['we', 'decided', 'to', 'use'], ['we', 'decided', 'to', 'keep'], ['we', 'decided', 'to', 'adopt'], ['i', 'decided', 'to', 'use'], ["let's", 'use'], ["let's", 'keep'], ['decision:']];
+  if (!prefixes.some(prefix => prefix.every((word, i) => word.endsWith(':') ? words[i]?.toLowerCase() === word : lower[i] === word) && words.length > prefix.length)) return null;
   if (lower.includes('or') || lower.includes('ignore') || lower.includes('pretend')) return null;
   return text.trim().replace(/[.!]$/, '').slice(0, 300);
 }

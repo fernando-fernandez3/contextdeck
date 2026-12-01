@@ -89,3 +89,28 @@ it('retains a corrupt record without blocking other sessions and schedules oldes
   expect(new Set(calls).size).toBe(6);
   expect((await sessionLineageStatus(f.store.deckDir, { env: f.env })).some(s => s.reason.includes('Unreadable retained'))).toBe(true);
 });
+
+it('backs off repeated blocked lineage failures and serializes spool and processor on the same directory lock', async () => {
+  const f = await fixture(); let calls = 0;
+  await spoolSessionLineage(f.binding, 'test', 'failing', { env: f.env });
+  const reader = async () => { calls++; throw new Error('unavailable'); };
+  await processSessionLineage(f.store, { env: f.env, reader, now: 1000 });
+  expect(calls).toBe(1);
+  // First retry is due at 60s (1000 + 60000 = 61000).
+  await processSessionLineage(f.store, { env: f.env, reader, now: 62000 });
+  expect(calls).toBe(2);
+  // Second failure doubles backoff to 120s (62000 + 120000 = 182000), so 125000 is skipped.
+  await processSessionLineage(f.store, { env: f.env, reader, now: 125000 });
+  expect(calls).toBe(2);
+  await processSessionLineage(f.store, { env: f.env, reader, now: 185000 });
+  expect(calls).toBe(3);
+  // Contention on the same directory lock blocks spool while processor holds it.
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(r => { entered = r; }), gate = new Promise<void>(r => { release = r; });
+  await spoolSessionLineage(f.binding, 'test', 'contended', { env: f.env });
+  const running = processSessionLineage(f.store, { env: f.env, now: 500000, reader: async () => { entered(); await gate; return f.evidence; } });
+  await started;
+  await expect(spoolSessionLineage(f.binding, 'test', 'during-lock', { env: f.env })).rejects.toThrow();
+  release();
+  await running;
+});
