@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module';
+createRequire(import.meta.url)('../../scripts/test-isolation.cjs');
 import { defineConfig } from 'vitest/config';
 
 // Core tests perform durable fsync-backed transactions; under parallel workspace `pnpm -r test`

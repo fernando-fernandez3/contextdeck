@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module';
+createRequire(import.meta.url)('../../scripts/test-isolation.cjs');
 import { defineConfig } from 'vitest/config';
 
 // Every CLI test spawns several real `node dist/...` processes (H6 runs seven in sequence).

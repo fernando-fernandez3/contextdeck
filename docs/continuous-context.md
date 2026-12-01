@@ -1,0 +1,113 @@
+# Continuous context
+
+Native capture has a narrowly enrolled Linux x86_64 Codex 0.164.0 path. It uses the official interactive TUI, native hook trust, a protected dedicated profile, the normal queue processor and the existing store journal. Independent implementation review is required before shipping this path. Other native adapters remain unsupported; portable human ingest remains available. The existing workspace setting **Automatically accept captured decisions** defaults to ON. Turning it OFF makes new evidenced commitments proposed. Turning it ON does not accept existing proposals.
+
+Start without changing project files:
+
+```sh
+cdeck init --dir /absolute/project --zero-footprint my-project
+cdeck serve --dir /absolute/project
+```
+
+This starts the shared board, not automatic capture. Follow **Protected Codex enrollment** below for the supported native path, or use explicit portable ingest. Claude/Cursor native capture is unsupported; hook setup alone does not enable it.
+
+The profile root must be a canonical owned directory. Use separate bindings for each local clone, linked worktree and account profile. Nested repositories do not inherit an ancestor binding. Global hooks ignore unmapped or ambiguous multiroot projects. User setup merges owned entries only. Uninstall those entries with `cdeck capture setup claude-code personal --uninstall --dir /absolute/project`.
+
+Hooks spool bounded owner-only events. The server or `cdeck capture process` processes them outside the chat. The fixture-tested Claude hook-native pipeline requires the documented `prompt_id` shared by `UserPromptSubmit` and `Stop`, an explicit non-continuation Stop, and canonical project/session metadata in the owned source. Prompt, turn, generation and branch references are retained when supplied. Text equality and transcript role labels never establish authority. The documented hook contract does not establish native source-account identity, so production native capture currently reports unsupported for Claude as well. No user setting or transcript field bypasses this capability gate. Synthetic fixture tests do not establish native compatibility.
+
+Unenrolled Codex and Cursor native capture remain unsupported. Cursor discovery remains available independently. The enrolled Codex path below is separate from the legacy hook adapters. Native contextual approvals remain unprocessed when their antecedent cannot be established; direct commitments retain default-ON acceptance. No private stores or invented Cursor role/content adapters are used.
+
+The deterministic extractor recognizes bounded commitments such as “Use SQLite”, “We will keep local storage”, and “We decided to keep SQLite for the local cache”. Investigation, hypothetical and conditional instructions remain unprocessed. Competing choices with the same explicit “for” topic are visible proposed conflicts. This is a bounded grammar, not general language understanding. Catch up exposes provenance and conflict review; corrections require the displayed version, and activating a supersession requires the displayed target version. Undo is audited compensation and preserves receipts.
+
+Direct human ingest does not trust role labels embedded in pasted text:
+
+```sh
+cdeck capture ingest --dir /absolute/project --request-id stable-request-001 --text 'Use SQLite for local storage.'
+cdeck capture status
+cdeck capture process --dir /absolute/project
+cdeck capture retry
+```
+
+Capture receipts, cursor state, decisions and question records use the existing workspace transaction journal. Replacement or truncation of source history conflicts instead of resetting identity. Late sources and witnesses retry with bounded exponential backoff without another Stop. Twelve unsuccessful attempts produce a visible blocked status with explicit retry. Hook-native prompts avoid dependence on final transcript flushing; a bounded source header supports long sessions. All processed prompts, including nondecisions, retire from the spool; durable receipts and discovery registrations are separate.
+
+## Artifact review and refresh
+
+Catch up keeps artifact coverage review reachable after acknowledging changes. **Needs review** means evaluation coverage is missing or changed. **Outdated** means a referenced decision was superseded, deprecated or rejected. Still accurate checks the exact displayed artifact and relevant decision identity. Tagged dependencies define an inferred relevance scope; unknown scope includes all accepted decisions. Untagged decisions have unknown relevance and remain reviewable even when an artifact has a tagged scope.
+
+```sh
+cdeck coverage list --dir /absolute/project
+cdeck coverage confirm diagram diag_001 DISPLAYED_EVALUATION_HASH --dir /absolute/project
+cdeck job retry job_001 --dir /absolute/project
+```
+
+RefreshJob is the worker claim/publication authority. Missing handlers or reported local dependencies produce blocked status. Queueing a video does not mean it has rendered. Accepted decisions do not authorize automatic narration. Existing automatic document/Mermaid choices remain separate. Claims guard artifact content/version and accepted-decision context; stale results cannot publish after a decision correction or undo.
+
+## Local starter handlers
+
+```sh
+cdeck worker starter
+# Review the generated user-local worker.yaml.
+cdeck worker trust
+cdeck starter --dir /absolute/project
+cdeck worker --once --dir /absolute/project
+```
+
+The starter quiz uses current accepted decisions and preserves attempts during refresh. The narrated slide-video handler needs `ffmpeg`, `ffprobe`, a local font, and a loopback narration endpoint. Defaults are `http://127.0.0.1:8880/v1/audio/speech`, voice `af_heart`, and DejaVu Sans. Trusted worker environment settings can set `CONTEXTDECK_NARRATION_URL`, `CONTEXTDECK_NARRATION_VOICE` and `CONTEXTDECK_VIDEO_FONT`. No remote or paid narration fallback exists. Segments are at most 500 characters. WAV format, non-silence, duration and rendered audio/video streams are validated. Narration is cached by content and settings.
+
+## Runner configuration and limits
+
+```sh
+cdeck runner configure codex question --model gpt-6-astra --reasoning high --enable
+cdeck runner configure codex backfill --model gpt-6-astra --reasoning high
+cdeck runner trust
+cdeck runner capabilities
+```
+
+Models are explicit per mode under the existing user-local trust hash. There is no cheaper-model substitution or extra argv field. Configuration changes invalidate trust. A separately configured native Codex transport supports fresh question/backfill with ChatGPT subscription auth, an explicit per-mode model and reasoning, validated effective configuration, bounded filesystem reads and denied tool writes/network. It pins the native executable digest below. Resume, session_sync and change_request remain disabled. Deterministic fixture capabilities do not enable this transport. Final independent implementation review remains a release gate. Grok execution stays disabled until a real binary and OS permission boundary have been established. Its documented `--sandbox read-only` alone is not a proof of enforcement. MCP and portable context transfer remain available. Claude reasoning flags and Antigravity model selection are not enabled without a verified command contract.
+
+## Portable surfaces and services
+
+```sh
+cdeck export --dir /absolute/project --output /outside/project/context.html
+cdeck export --capabilities
+cdeck daemon install --dir /absolute/project
+cdeck daemon start --dir /absolute/project
+cdeck daemon status --dir /absolute/project
+cdeck daemon stop --dir /absolute/project
+cdeck daemon uninstall --dir /absolute/project
+```
+
+Portable export is an inert HTML snapshot with board revision and a content hash. Exported content has no command authority. No public Cursor Canvas create/update API has been established; direct integration is explicitly unsupported.
+
+Daemon installation is an explicit action. Linux uses a user systemd unit; macOS uses a LaunchAgent. The unit contains canonical installed resource paths, a minimal environment and no bearer token. The service binds loopback and uses existing private authentication. WSL without a user service manager must use the foreground server. Tests inject service executors and never operate host daemons. macOS runtime is unverified unless separate native evidence is recorded.
+
+
+## Protected Codex enrollment
+
+Use a canonical Git repository with its own `.git` directory and no `.codex` project layer. Linked worktrees, inherited Git roots, resume/fork/import/rollback/compaction and ambiguous steering are explicitly unsupported in this lane. The native executable must be the Linux x86_64 0.164.0 build with SHA-256 `b93f6811d3f653f0fb83be4050d857fb9abbb111dfa2ce160563327daff7f306` (upstream source `6aaac694803004a63c6f393d153c96d22521a6b9`). A version label or JavaScript launcher is insufficient.
+
+```sh
+cdeck init --dir /absolute/project --zero-footprint project-name
+cdeck capture enroll-codex work /private/dedicated-codex-profile \
+  --dir /absolute/project --binary /absolute/pinned/native/codex \
+  --model YOUR_MODEL --reasoning YOUR_REASONING
+# Log into this dedicated profile using the official client and ChatGPT.
+CODEX_HOME=/private/dedicated-codex-profile /absolute/pinned/native/codex login
+cdeck capture launch-codex work --dir /absolute/project
+```
+
+Review the two installer-generated hooks in the native hook-review UI. Do not bypass hook trust. The installed launcher starts the ordinary capture processor in the background while the official TUI owns the terminal; it installs no daemon. Normal project writes remain available. Profile, store, mapping, spool and receipts stay outside the writable project, with denied tool filesystem and socket access. No repository instructions or configuration files are installed. Use an owner-private ContextDeck home and profile, outside runtime/system directories. Install ContextDeck itself and its runtime dependencies outside every registered writable project. Enrollment, re-enrollment and launch require exactly the two generated ContextDeck observer hooks. Dedicated-profile `config.toml` accepts only the existing narrow native-persisted project trust, hook trust state and presentation preferences; extra configuration, events, commands or hook options are rejected rather than merged or blessed by a new hash. The observer installation, dependency trees (including resolved workspace/pnpm links) and Node executable are checked against all registered writable projects again on launch. This protects installed code from the restricted model, not from replacement by the trusted owner. After moving an installation or changing Node paths, remove the old generated hooks with the user-scoped hook uninstaller and enroll a fresh dedicated profile; arbitrary hook definitions are never imported.
+
+This is a trusted local OS-owner/client contract. It establishes submission through the enrolled local interface, not remote account attestation. Root, a malicious owner, a compromised unsandboxed same-UID process, replaced trusted code or an owner-authorized removal of the protection are outside that contract. Sandboxed model tools remain inside the threat model. Do not switch accounts or edit the dedicated profile outside the controlled owner workflow; after an account switch, re-enroll to rotate authority epoch. Routine credential refresh does not change message identity.
+
+Only explicit `cli` sessions, `user` turn triggers, aligned native user-content provenance and matching prompt witnesses authorize input. Exec, subagent and hook/harness messages cannot authorize decisions. Terminal completion is required; partial tails and late witnesses remain pending and retry without another hook. Parsing is incremental in 256 KiB chunks with a 1 MiB record bound, 32 pending turns, 20,000 normalized messages and a 16 MiB fresh-thread limit. Historical prefixes are rehashed within that bound to detect same-inode edits. Rewritten, replaced, oversized or unsupported history blocks explicitly. Both native prompt and Stop events schedule durable work. After 32 failed attempts, or an unsupported/unsafe source, the event receives an abandoned disposition and leaves the active spool. Its complete private witness and reason remain in `capture-abandoned`, with a replay tombstone in `capture-receipts`; `capture status` reports the count and `capture retry` restores retained evidence without another human message. Retention is capped at 10,000 events; at that bound new terminal work remains visibly blocked until the owner exports and reviews the evidence. There is no silent evidence deletion. Keep the foreground server or worker running for retries after the TUI exits.
+
+The journal atomically stores pending progress, terminal receipts, all retired message identities and resulting entities. Retired nondecisions cannot be reconsidered on parser upgrades. Undo/rejection and epoch changes do not reset the replay namespace. Contextual approvals require the actual adjacent native assistant message; intervening tool/hook content prevents inferred adjacency.
+
+## Ephemeral subscription transport
+
+In the existing trusted user-local `runners.yaml`, configure `runners.codex.binary` to the pinned native executable, `runners.codex.native.scratchRoot` to the dedicated owner-private `CONTEXTDECK_HOME/native-runs` directory (create it with mode 0700), and `runners.codex.native.authFile` to an owner-private ChatGPT credential file. Set both `model` and `reasoning` explicitly under each enabled `modes.question` and `modes.backfill`. Run the existing `cdeck runner trust` after editing. No model is selected as a product default.
+
+The transport uses a fresh private profile and empty context directory, a minimal environment, disabled hooks/extensions/skills and project documentation, and `project_root_markers=[]`. Native effective layers and mandatory requirements are checked before a thread starts; incompatible hosts fail without stripping policy or retrying unsandboxed. Empty MCP tables are not used as deletion overrides. The transport provisions only a non-refreshing `chatgptAuthTokens` access snapshot, never the source refresh token. It requires a JWT expiry beyond the requested timeout, preflight allowance and clock margin, checks again before starting the request, and fails closed when expiry is missing or too near. Refresh the source in its dedicated persistent login owner and retry; do not copy a refresh-capable login into disposable profiles. Concurrent runner snapshots cannot rotate that owner’s refresh token. Canonical descriptor, owner, private mode and single-link checks reject credential symlinks, hardlinks and parent aliases. Interactive enrollment and launch use the same checks. Native profiles and runner state must be outside every mapped writable project. Tools have only runtime and supplied-context reads. A guardian pipe prevents native startup until lease registration and kills its process group when the parent dies, including SIGKILL; preflights use the same parent-lifetime guard. Access copies are removed on ordinary completion/cancellation, and the next runner invocation recovers private dead leases. `/tmp` is not a fallback. Native acceptance evidence uses separate, operator-local synthetic workspaces. Machine-specific acceptance harnesses and credential paths are not distributed in the repository. Guarded deterministic tests require no provider credentials.
+
+The question/backfill transport uses the pinned native app-server stdio protocol with a fresh ephemeral thread, explicit model/reasoning, and the same effective permission configuration used by preflight. Publication requires a complete `final_answer` agent item and a matching successfully completed thread/turn; malformed, truncated, interrupted, commentary-only and tool-only responses fail. Answers above the existing 190,000-character consumer ceiling also fail instead of being published after truncation. The pinned `exec --json` and `--output-last-message` serializers discard assistant phase and cannot establish that contract, so they are not publication transports. Normal question, document and Mermaid consumers receive plain final text through the existing dispatch and claim/CAS publication paths. [Official app-server protocol](https://learn.chatgpt.com/docs/app-server) describes agent message phases and external ChatGPT tokens; the exact pinned implementation is checked separately.

@@ -57,7 +57,7 @@ async function makeTempDir(prefix = 'contextdeck-audit-'): Promise<string> {
 
 async function writeFakeCli(dir: string, name: string, scriptBody: string): Promise<string> {
   const filePath = path.join(dir, name);
-  await fs.writeFile(filePath, `#!/usr/bin/env node\n${scriptBody}\n`, { mode: 0o755 });
+  await fs.writeFile(filePath, `#!/usr/bin/env node\nif (process.argv.includes('--version')) { process.stdout.write('codex-cli 0.164.0'); process.exit(0); }\n${scriptBody}\n`, { mode: 0o755 });
   await fs.chmod(filePath, 0o755);
   return filePath;
 }
@@ -67,6 +67,9 @@ async function setupTrustedRunners(
   config: Record<string, unknown>,
   trust = true,
 ): Promise<void> {
+  for (const entry of Object.values((config.runners ?? {}) as Record<string, Record<string, unknown>>)) {
+    entry.modes ??= Object.fromEntries(['question', 'backfill', 'session_sync', 'change_request'].map(mode => [mode, { model: 'fixture-model' }]));
+  }
   const env = isolatedEnv(homeDir);
   const { configPath } = resolveRunnerConfigPaths({ env, homeDir });
   await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
@@ -234,7 +237,7 @@ describe('Codex Audit P1 & P2 Hardening Verification', () => {
         {
           enabled: true,
           runners: {
-            antigravity: {
+            codex: {
               enabled: true,
               binary: fakeAgy,
               allowQuestion: true,
@@ -259,7 +262,7 @@ describe('Codex Audit P1 & P2 Hardening Verification', () => {
       }
       const lines2 = (await fs.readFile(logFile, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
       expect(lines2).toHaveLength(2);
-      expect(lines2[1].argv).not.toContain('--dangerously-skip-permissions');
+      expect(lines2[1].argv).not.toContain('--dangerously-bypass-approvals-and-sandbox');
 
       // 5. Verify Claude read-only flags disable tools, MCP, hooks, and plugins, and Codex never emits removed --full-auto
       const claudeArgs = buildRunnerArgs(
@@ -533,7 +536,7 @@ describe('Codex Audit P1 & P2 Hardening Verification', () => {
     await store.recordDecision('bf-board', {
       title: 'Use v2',
       status: 'accepted',
-      supersedes: d1.id,
+      supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1,
     });
 
     // Direct store-level version & existence gates:
@@ -1415,7 +1418,7 @@ describe('Codex Audit P1 & P2 Hardening Verification', () => {
           Authorization: `Bearer ${appCtx.token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ supersedes: d1.id }),
+        body: JSON.stringify({ supersedes: d1.id, expectedVersion: d2.version ?? 1, expectedSupersedesVersion: d1.version ?? 1 }),
       });
       expect(patchRes.status).toBe(200);
       await new Promise((r) => setTimeout(r, 150));
@@ -1611,7 +1614,7 @@ describe('Codex Audit P1 & P2 Hardening Verification', () => {
         await externalStore.recordDecision('healthy-board', {
           title: 'Superseding D2',
           status: 'accepted',
-          supersedes: d1.id,
+          supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1,
         });
         // Immediately follow with an ordinary local brief edit via REST (triggering commit-gap scan concurrently with watcher)
         const briefRes = await srvCtx.app.request('http://127.0.0.1:4310/api/boards/healthy-board/brief', {
@@ -1766,7 +1769,7 @@ describe('Codex Audit P1 & P2 Hardening Verification', () => {
       {
         enabled: true,
         runners: {
-          antigravity: {
+          codex: {
             enabled: true,
             binary: verboseCli,
             allowChangeRequest: true,
@@ -2318,7 +2321,7 @@ describe('Codex Audit P1 & P2 Hardening Verification', () => {
       await store.recordDecision('p2-board', {
         title: `Decision ${i}`,
         status: 'accepted',
-        ...(i === 105 ? { supersedes: dFirst.id } : {}),
+        ...(i === 105 ? { supersedes: dFirst.id, expectedSupersedesVersion: dFirst.version ?? 1 } : {}),
       });
     }
     const bf105 = await runSeamlessBackfill({
@@ -2390,7 +2393,7 @@ describe('Codex Audit P1 & P2 Hardening Verification', () => {
     await store.recordDecision('offline-board', {
       title: 'Offline D2',
       status: 'accepted',
-      supersedes: offD1.id,
+      supersedes: offD1.id, expectedSupersedesVersion: offD1.version ?? 1,
     });
     const offlineSrv = createApp({ store, port: 4310, env, homeDir });
     try {
@@ -2697,4 +2700,30 @@ describe('Codex Audit P1 & P2 Hardening Verification', () => {
     expect(preserved).toContain('Editor Save 2');
     expect(preserved).not.toContain('contextdeck:live-context');
   });
+});
+
+it('serializes burst backfill generation across overlapping requests without weakening claim races', async () => {
+  const project = await makeTempDir('backfill-lane-');
+  const homeDir = await makeTempDir('backfill-lane-home-');
+  const bin = await makeTempDir('backfill-lane-bin-');
+  const lock = path.join(bin, 'active'); const log = path.join(bin, 'runs');
+  const fake = await writeFakeCli(bin, 'codex', `
+    const fs = require('node:fs');
+    try { fs.writeFileSync(${JSON.stringify(lock)}, 'running', { flag: 'wx' }); }
+    catch { fs.appendFileSync(${JSON.stringify(log)}, 'OVERLAP\\n'); process.exit(1); }
+    fs.appendFileSync(${JSON.stringify(log)}, 'start\\n');
+    setTimeout(() => { fs.unlinkSync(${JSON.stringify(lock)}); process.stdout.write('graph TD; New-->Policy;'); }, 80);
+  `);
+  const env = isolatedEnv(homeDir);
+  await setupTrustedRunners(homeDir, { enabled: true, runners: { codex: { enabled: true, binary: fake, allowBackfill: true } } });
+  const store = new ContextDeckStore(project); await store.createBoard({ slug: 'main', title: 'Lane' });
+  await saveBoardBinding({ boardSlug: 'main', projectPath: project, deckDir: store.deckDir, env, homeDir });
+  const a = await store.recordDecision('main', { title: 'Old policy' });
+  for (let i = 0; i < 3; i++) await store.upsertDiagram('main', { title: `View ${i}`, content: 'graph TD; Old-->Policy;', basedOnDecisions: [a.id] });
+  await store.recordDecision('main', { title: 'New policy', supersedes: a.id, expectedSupersedesVersion: a.version ?? 1 });
+  const tasks: Promise<unknown>[] = [];
+  await Promise.all([1, 2].map(() => runSeamlessBackfill({ store, boardSlug: 'main', triggerReason: 'Burst fixture', broadcast: () => {}, env, homeDir, onTrackTask: task => tasks.push(task) })));
+  await Promise.all(tasks);
+  const runs = await fs.readFile(log, 'utf8'); expect(runs).not.toContain('OVERLAP'); expect(runs.match(/start/g)).toHaveLength(3);
+  expect((await store.listJobs('main')).filter(job => job.status === 'done')).toHaveLength(3);
 });

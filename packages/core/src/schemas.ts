@@ -1,3 +1,5 @@
+import { ArtifactCoverageSchema } from './coverage.js';
+import { CaptureProvenanceSchema, type CaptureProvenance } from './capture-domain.js';
 import { z } from 'zod';
 import { BOARD_SLUG_REGEX, ENTITY_ID_REGEX } from './ids.js';
 
@@ -81,6 +83,7 @@ export const BoardConfigSchema = z.object({
   revision: z.number().int().min(1).default(1),
   projectPath: z.string().optional(),
   autoBackfill: z.boolean().default(false),
+  automaticallyAcceptCapturedDecisions: z.boolean().default(true),
   lenses: z.array(LensConfigSchema).default(DEFAULT_LENSES),
   parentBoard: BoardSlugSchema.nullable().optional(),
   paths: z.array(BoardPathGlobSchema).max(100).optional(),
@@ -176,16 +179,19 @@ export const SessionSchema = z.object({
 
 export type Session = z.infer<typeof SessionSchema>;
 
-export const NonSupersededDecisionStatusSchema = z.enum(['proposed', 'accepted', 'deprecated']);
+export const NonSupersededDecisionStatusSchema = z.enum(['proposed', 'accepted', 'deprecated', 'rejected']);
 export type NonSupersededDecisionStatus = z.infer<typeof NonSupersededDecisionStatusSchema>;
 
-export const DecisionStatusSchema = z.enum(['proposed', 'accepted', 'superseded', 'deprecated']);
+export const DecisionStatusSchema = z.enum(['proposed', 'accepted', 'superseded', 'deprecated', 'rejected']);
 export type DecisionStatus = z.infer<typeof DecisionStatusSchema>;
 
 export const DecisionSchema = z.object({
   id: EntityIdSchema,
+  version: z.number().int().min(1).optional(),
   title: z.string().min(1),
   status: DecisionStatusSchema.default('accepted'),
+  provenance: CaptureProvenanceSchema.optional(),
+  conflictsWith: z.array(EntityIdSchema).optional(),
   statusBeforeSupersede: NonSupersededDecisionStatusSchema.optional(),
   supersedes: EntityIdSchema.nullable().optional(),
   supersededBy: EntityIdSchema.nullable().optional(),
@@ -274,6 +280,7 @@ export const DiagramSchema = z.object({
   version: z.number().int().min(1).default(1),
   history: z.array(ArtifactVersionEntrySchema).max(10).default([]),
   confirmations: z.record(EntityIdSchema, ArtifactConfirmationSchema).default({}),
+  coverage: ArtifactCoverageSchema.optional(),
   sessionId: EntityIdSchema.nullable().optional(),
   boardRevisionAtUpdate: z.number().int().min(1).default(1),
   createdAt: IsoDateTimeSchema,
@@ -322,6 +329,7 @@ export const QuizSchema = z.object({
   version: z.number().int().min(1).default(1),
   history: z.array(ArtifactVersionEntrySchema).max(10).default([]),
   confirmations: z.record(EntityIdSchema, ArtifactConfirmationSchema).default({}),
+  coverage: ArtifactCoverageSchema.optional(),
   sessionId: EntityIdSchema.nullable().optional(),
   boardRevisionAtUpdate: z.number().int().min(1).default(1),
   createdAt: IsoDateTimeSchema,
@@ -356,6 +364,7 @@ export const MediaArtifactSchema = z.object({
   version: z.number().int().min(1).default(1),
   history: z.array(ArtifactVersionEntrySchema).max(10).default([]),
   confirmations: z.record(EntityIdSchema, ArtifactConfirmationSchema).default({}),
+  coverage: ArtifactCoverageSchema.optional(),
   sessionId: EntityIdSchema.nullable().optional(),
   boardRevisionAtUpdate: z.number().int().min(1).default(1),
   customLensId: EntityIdSchema.optional(),
@@ -369,7 +378,7 @@ export type MediaArtifact = z.infer<typeof MediaArtifactSchema>;
 export const RefreshJobArtifactTypeSchema = z.enum(['diagram', 'media', 'quiz']);
 export type RefreshJobArtifactType = z.infer<typeof RefreshJobArtifactTypeSchema>;
 
-export const RefreshJobStatusSchema = z.enum(['queued', 'claimed', 'done', 'failed']);
+export const RefreshJobStatusSchema = z.enum(['queued', 'claimed', 'done', 'failed', 'blocked']);
 export type RefreshJobStatus = z.infer<typeof RefreshJobStatusSchema>;
 
 export const RefreshJobResultSchema = z
@@ -398,6 +407,10 @@ export const RefreshJobSchema = z.object({
   inputFilePath: z.string().optional(),
   inputContentHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   claimedContentHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  inputIdentity: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  contextDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  attempts: z.number().int().min(0).default(0),
+  blockedReason: z.string().max(1000).optional(),
   status: RefreshJobStatusSchema.default('queued'),
   claimedBy: z.string().max(200).nullable().default(null),
   // R2-4: Persist only a SHA-256 verifier hash in git-trackable board YAML, never the raw leaseToken.
@@ -440,6 +453,7 @@ export function redactJobsLeases(
 export const ReaderBoardCursorSchema = z
   .object({
     lastReviewedRevision: z.number().int().min(0),
+    historyIdentity: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     lastReviewedAt: IsoDateTimeSchema,
   })
   .strict();
@@ -558,6 +572,7 @@ export const CreateBoardInputSchema = z
     paths: z.array(BoardPathGlobSchema).max(100).optional(),
     projectPath: z.string().max(1000).optional(),
     autoBackfill: z.boolean().optional(),
+    automaticallyAcceptCapturedDecisions: z.boolean().optional(),
     setAsDefault: z.boolean().optional(),
   })
   .strict();
@@ -571,6 +586,7 @@ export const UpdateBoardInputSchema = z
     paths: z.array(BoardPathGlobSchema).max(100).optional(),
     projectPath: z.string().max(1000).optional(),
     autoBackfill: z.boolean().optional(),
+    automaticallyAcceptCapturedDecisions: z.boolean().optional(),
     actor: ActorSchema.optional(),
   })
   .strict();
@@ -671,6 +687,7 @@ export const RecordDecisionInputSchema = z
     title: z.string().min(1).max(300),
     status: DecisionStatusSchema.optional(),
     supersedes: EntityIdSchema.nullable().optional(),
+    expectedSupersedesVersion: z.number().int().min(1).optional(),
     sessionId: EntityIdSchema.nullable().optional(),
     tags: z.array(z.string().max(100)).max(50).optional(),
     summary: z.string().max(20 * 1024).optional(),
@@ -681,6 +698,8 @@ export const RecordDecisionInputSchema = z
 
 export const UpdateDecisionPatchSchema = z
   .object({
+    expectedVersion: z.number().int().min(1),
+    expectedSupersedesVersion: z.number().int().min(1).optional(),
     title: z.string().min(1).max(300).optional(),
     status: DecisionStatusSchema.optional(),
     summary: z.string().max(20 * 1024).optional(),
@@ -827,27 +846,22 @@ export const ConfirmArtifactInputSchema = z
   .object({
     note: z.string().trim().min(1).max(1000).optional(),
     decisionIds: z.array(EntityIdSchema).max(100).optional(),
-    artifactVersion: z.number().int().min(1).optional(),
-    expectedAgainst: z.record(EntityIdSchema, EntityIdSchema).optional(),
+    artifactVersion: z.number().int().min(1),
+    expectedAgainst: z.record(EntityIdSchema, EntityIdSchema),
+    evaluationId: z.string().regex(/^[a-f0-9]{64}$/),
     actor: ActorSchema.optional(),
   })
   .strict();
 
-export const RestConfirmArtifactInputSchema = z
-  .object({
-    note: z.string().trim().min(1).max(1000).optional(),
-    decisionIds: z.array(EntityIdSchema).max(100).optional(),
-    artifactVersion: z.number().int().min(1),
-    expectedAgainst: z.record(EntityIdSchema, EntityIdSchema),
-    actor: ActorSchema.optional(),
-  })
-  .strict();
+export const RestConfirmArtifactInputSchema = ConfirmArtifactInputSchema;
 
 export const CreateRefreshJobInputSchema = z
   .object({
     artifactType: RefreshJobArtifactTypeSchema,
     artifactId: EntityIdSchema,
+    expectedVersion: z.number().int().min(1).optional(),
     reason: z.string().max(2000).optional(),
+    evaluationId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     actor: ActorSchema.optional(),
   })
   .strict();
@@ -882,7 +896,7 @@ export const ReleaseJobInputSchema = z
 export const CompleteJobInputSchema = z
   .object({
     leaseToken: z.string().min(1).max(128),
-    status: z.enum(['done', 'failed']).optional(),
+    status: z.enum(['done', 'failed', 'blocked']).optional(),
     artifactVersion: z.number().int().min(1).optional(),
     summary: z.string().max(2000).optional(),
     error: z.string().max(2000).optional(),
@@ -893,12 +907,14 @@ export const CompleteJobInputSchema = z
 export const AckReaderCursorInputSchema = z
   .object({
     revision: z.number().int().min(0),
+    historyIdentity: z.string().regex(/^[a-f0-9]{64}$/),
     reviewedAt: IsoDateTimeSchema.optional(),
     readerId: EntityIdSchema.optional(),
   })
   .strict();
 
 export interface StaleArtifactNotice {
+  evaluationId?: string;
   artifactType: 'diagram' | 'media' | 'quiz' | 'task';
   artifactId: string;
   title: string;
@@ -946,6 +962,8 @@ export interface DriftReport {
 }
 
 export interface CatchUpDecisionChange {
+  provenance?: CaptureProvenance;
+  conflictsWith?: string[];
   decisionId: string;
   title: string;
   status: DecisionStatus;
@@ -958,6 +976,7 @@ export interface CatchUpDecisionChange {
 }
 
 export interface CatchUpStaleArtifact {
+  evaluationId?: string;
   artifactType: RefreshJobArtifactType;
   artifactId: string;
   title: string;
@@ -995,6 +1014,7 @@ export interface CatchUpOtherChange {
 }
 
 export interface CatchUpReport {
+  historyIdentity?: string;
   fromRevision: number;
   toRevision: number;
   lastReviewedAt: string | null;
@@ -1043,6 +1063,7 @@ export const ContextUpdatePayloadSchema = z
             rationale: z.string().max(50 * 1024).default(''),
             status: DecisionStatusSchema.optional(),
             supersedes: EntityIdSchema.nullable().optional(),
+            expectedSupersedesVersion: z.number().int().min(1).optional(),
             tags: z.array(z.string().max(100)).optional(),
           })
           .strict(),

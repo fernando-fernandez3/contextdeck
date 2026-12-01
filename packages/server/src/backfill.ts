@@ -3,6 +3,8 @@ import fs from 'node:fs/promises';
 import { constants as fsConstants, existsSync } from 'node:fs';
 import path from 'node:path';
 import {
+  readLocalProject,
+  SecurityError,
   ConflictError,
   ContextDeckStore,
   NotFoundError,
@@ -159,6 +161,19 @@ async function withRefreshJobLeaseRenewal<T>(
   }
 }
 
+// One generation lane per workspace across automatic and manual backfill requests.
+// Reserve before claiming, so waiting jobs remain claimable and do not burn their lease.
+const backfillLanes = new Map<string, Promise<void>>();
+async function acquireBackfillLane(key: string): Promise<() => void> {
+  const prior = backfillLanes.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => { release = resolve; });
+  backfillLanes.set(key, current);
+  await prior;
+  let released = false;
+  return () => { if (released) return; released = true; release(); if (backfillLanes.get(key) === current) backfillLanes.delete(key); };
+}
+
 export async function runSeamlessBackfill(options: {
   store: ContextDeckStore;
   boardSlug: string;
@@ -228,28 +243,22 @@ export async function runSeamlessBackfill(options: {
   }
 
   const staleDocsAndDiagrams = snapshot.drift.staleArtifacts.filter(
-    (s) => s.artifactType === 'media' || s.artifactType === 'diagram',
+    (s) => s.artifactType === 'media' || s.artifactType === 'diagram' || s.artifactType === 'quiz',
   );
 
   for (const stale of staleDocsAndDiagrams) {
+    if (stale.artifactType === 'quiz' || (stale.artifactType === 'diagram' && (!runner || !trustedCwd || snapshot.diagrams.find(d => d.id === stale.artifactId)?.kind !== 'mermaid'))) {
+      const queued = await store.createRefreshJob(boardSlug, { artifactType: stale.artifactType, artifactId: stale.artifactId, reason: triggerReason }, { type: 'system', label: 'auto-backfill' });
+      await store.blockJob(boardSlug, queued.job.id, 'Needs setup: configure a trusted handler and request a refresh.');
+      continue;
+    }
     if (stale.artifactType === 'media') {
       const mediaItem = snapshot.media.find((m) => m.id === stale.artifactId);
       if (!mediaItem) continue;
 
-      if (mediaItem.kind === 'video' || mediaItem.kind === 'audio') {
-        const videoJob: BackfillJob = {
-          id: shortId('bf'),
-          status: 'completed',
-          targetType: 'media',
-          targetId: mediaItem.id,
-          targetTitle: mediaItem.title,
-          triggerReason,
-          summary: `Flagged video script for re-render via /idea-to-video (${stale.reasons.join('; ')}).`,
-          startedAt: nowIso(),
-          finishedAt: nowIso(),
-        };
-        await store.upsertBackfillJob(boardSlug, videoJob);
-        createdJobs.push(videoJob);
+      if (mediaItem.kind !== 'doc' || !runner || !trustedCwd) {
+        const queued = await store.createRefreshJob(boardSlug, { artifactType: 'media', artifactId: mediaItem.id, reason: triggerReason }, { type: 'system', label: 'auto-backfill' });
+        await store.blockJob(boardSlug, queued.job.id, 'Configure a trusted handler and request a refresh. Automatic acceptance does not authorize rendering.');
         continue;
       }
 
@@ -264,6 +273,9 @@ export async function runSeamlessBackfill(options: {
           },
           { type: 'system', label: 'auto-backfill' },
         );
+        const releaseLane = await acquireBackfillLane(store.deckDir);
+        let transferred = false;
+        try {
         let claimed: ClaimedRefreshJob | null = null;
         try {
           claimed = await store.claimJob(
@@ -352,26 +364,15 @@ export async function runSeamlessBackfill(options: {
                   { type: 'system', label: 'auto-backfill' },
                 )
                 .catch(() => {});
-              if (retryDepth < 1 && !signal?.aborted) {
-                const followUp = runSeamlessBackfill({
-                  store,
-                  boardSlug,
-                  triggerReason: `Follow-up after concurrent decision update`,
-                  broadcast,
-                  pushToCliSessions: false,
-                  signal,
-                  onTrackTask,
-                  env,
-                  homeDir,
-                  retryDepth: retryDepth + 1,
-                }).catch(() => {});
-                onTrackTask?.(followUp);
-              }
+
             }
           }
           broadcast('board.changed', boardSlug);
         });
-        onTrackTask?.(docTask);
+        transferred = true;
+        const trackedDocTask = docTask.finally(releaseLane);
+        onTrackTask?.(trackedDocTask);
+        } finally { if (!transferred) releaseLane(); }
       }
     } else if (stale.artifactType === 'diagram' && runner && trustedCwd) {
       const diag = snapshot.diagrams.find((d) => d.id === stale.artifactId);
@@ -386,6 +387,9 @@ export async function runSeamlessBackfill(options: {
         },
         { type: 'system', label: 'auto-backfill' },
       );
+      const releaseLane = await acquireBackfillLane(store.deckDir);
+      let transferred = false;
+      try {
       let claimed: ClaimedRefreshJob | null = null;
       try {
         claimed = await store.claimJob(
@@ -474,26 +478,15 @@ export async function runSeamlessBackfill(options: {
                 { type: 'system', label: 'auto-backfill' },
               )
               .catch(() => {});
-            if (retryDepth < 1 && !signal?.aborted) {
-              const followUp = runSeamlessBackfill({
-                store,
-                boardSlug,
-                triggerReason: `Follow-up after concurrent decision update`,
-                broadcast,
-                pushToCliSessions: false,
-                signal,
-                onTrackTask,
-                env,
-                homeDir,
-                retryDepth: retryDepth + 1,
-              }).catch(() => {});
-              onTrackTask?.(followUp);
-            }
+
           }
         }
         broadcast('board.changed', boardSlug);
       });
-      onTrackTask?.(diagTask);
+      transferred = true;
+      const trackedDiagTask = diagTask.finally(releaseLane);
+      onTrackTask?.(trackedDiagTask);
+      } finally { if (!transferred) releaseLane(); }
     }
   }
 
@@ -513,6 +506,7 @@ export async function runSeamlessBackfill(options: {
         homeDir,
       }).catch(() => {});
       onTrackTask?.(syncTask);
+      await syncTask;
     }
   }
 
@@ -1073,8 +1067,11 @@ export async function installAutoSyncHooks(
   mirrorRelPath = `.contextdeck/boards/${boardSlug}/LIVE_CONTEXT.md`,
   options?: {
     onBeforeWrite?: (filePath: string, attempt: number) => Promise<void> | void;
+    env?: NodeJS.ProcessEnv;
+    homeDir?: string;
   },
 ): Promise<{ updatedFiles: string[]; mirrorPath: string }> {
+  if (readLocalProject(await fs.realpath(projectPath), options)?.zeroFootprint) throw new SecurityError('Zero-footprint projects use user-scoped capture hooks.');
   const marker = `<!-- contextdeck:live-context:${boardSlug} -->`;
   const escapedMarker = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // P2 #14: Point hooks at the exact published mirror path for this board (in-workspace or external bound).

@@ -375,18 +375,19 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
     await expect(page.locator('main')).toContainText('Now out of date');
 
     // 1-tap Queue refresh on first stale artifact
-    await page.getByRole('button', { name: 'Queue refresh' }).first().click();
+    const outdatedSection = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Now out of date' }) });
+    await outdatedSection.getByRole('button', { name: 'Queue refresh' }).first().click();
     await expect(page.locator('main')).toContainText('Refreshing');
 
     // Confirm second stale artifact ("Still accurate")
-    await page.getByRole('button', { name: 'Still accurate' }).last().click();
+    await outdatedSection.getByRole('button', { name: 'Still accurate' }).last().click();
     await page.locator('input[placeholder="Optional note"]').fill('Verified accurate for WebSockets');
     await page.getByRole('button', { name: 'Confirm', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'Still accurate' })).toHaveCount(1);
+    await expect(outdatedSection.getByRole('button', { name: 'Still accurate' })).toHaveCount(1);
 
     // Mark caught up -> empty state
     await page.getByRole('button', { name: 'Mark caught up' }).click();
-    await expect(page.locator('main')).toContainText("You're caught up.");
+    await expect(page.locator('main')).toContainText("You're caught up on changes.");
 
     // H17: Reload after Mark caught up MUST land on Brief with zero unseen badge
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -394,7 +395,10 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
     await expect(page.locator('main')).toContainText('Realtime Sync Engine v2');
     await expect(page.locator('header button[aria-label*="unseen updates"]')).toHaveCount(0);
 
-    // Mutate board via real CLI after first visit (supersedes dec_003 -> makes quiz q1 & q2 stale, q3 stays fresh)
+    // Mutate board via real CLI using the observed target version.
+    const observedBoard = await (await fetch(`${BASE_URL}/api/boards/realtime-sync-v2`, { headers: { Authorization: `Bearer ${bearerToken}` } })).json();
+    const observedTarget = observedBoard.decisions.find((d: { id: string }) => d.id === 'dec_003');
+    expect(observedTarget).toBeDefined();
     runCli([
       'decision',
       'add',
@@ -405,6 +409,8 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
       'realtime-sync-v2',
       '--supersedes',
       'dec_003',
+      '--expected-supersedes-version',
+      String(observedTarget.version ?? 1),
       '--summary',
       'Upgrade transport for lower tail latency',
     ]);

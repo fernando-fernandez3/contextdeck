@@ -174,7 +174,8 @@ export function computeCatchUp(
     if (
       ev.kind !== 'decision.recorded' &&
       ev.kind !== 'decision.superseded' &&
-      ev.kind !== 'decision.updated'
+      ev.kind !== 'decision.updated' &&
+      ev.kind !== 'decision.undone'
     ) {
       continue;
     }
@@ -184,10 +185,10 @@ export function computeCatchUp(
     representedDecisionEventIds.add(ev.id);
     changedDecisionIds.add(dec.id);
 
-    const supersedesId =
+    const supersedesId = dec.status === 'accepted' || dec.status === 'superseded' ? (
       (typeof ev.details?.supersedes === 'string' ? ev.details.supersedes : null) ??
       dec.supersedes ??
-      null;
+      null) : null;
     const prevDec = supersedesId ? decisionMap.get(supersedesId) : undefined;
     const beforeObj =
       ev.details?.before && typeof ev.details.before === 'object'
@@ -207,6 +208,7 @@ export function computeCatchUp(
     const existing = rawDecChanges.get(dec.id);
     rawDecChanges.set(dec.id, {
       decisionId: dec.id,
+      provenance: dec.provenance, conflictsWith: dec.conflictsWith,
       title: dec.title,
       status: dec.status,
       summary: dec.summary,
@@ -301,6 +303,7 @@ export function computeCatchUp(
           }
         }
         staleArtifacts.push({
+          evaluationId: notice.evaluationId,
           artifactType: notice.artifactType,
           artifactId: notice.artifactId,
           title: notice.title,

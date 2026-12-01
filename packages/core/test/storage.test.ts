@@ -1,3 +1,4 @@
+import { observeConfirmation } from './observations.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -195,7 +196,7 @@ describe('E1 safe concurrent storage engine', () => {
     // Inject fault right after first entity rename during superseding decision (writes dec_002 AND updates dec_001)
     process.env.CONTEXTDECK_FAULT = 'after-rename-1';
     await expect(
-      store.recordDecision('main', { title: 'Second Decision', supersedes: d1.id }),
+      store.recordDecision('main', { title: 'Second Decision', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 }),
     ).rejects.toThrow(/fault/i);
     delete process.env.CONTEXTDECK_FAULT;
 
@@ -296,14 +297,14 @@ describe('E1 safe concurrent storage engine', () => {
       sessionTitle: 'Web Chat',
       harness: 'grok',
       brief: '# Updated via Context Update\n',
-      decisions: [{ title: 'New choice', summary: 's', rationale: 'r', supersedes: d1.id }],
+      decisions: [{ title: 'New choice', summary: 's', rationale: 'r', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 }],
       tasks: [{ title: 'Follow-up task' }],
     });
 
     expect(res.appliedCount).toBe(4);
     expect(res.snapshot.drift.staleArtifacts).toHaveLength(1);
 
-    await store.confirmArtifact('main', 'diagram', diag.id, { note: 'Still holds' });
+    await store.confirmArtifact('main', 'diagram', diag.id, { ...(await observeConfirmation(store, 'main', 'diagram', diag.id)), note: 'Still holds' });
     const confirmed = await store.getSnapshot('main');
     expect(confirmed.drift.staleArtifacts).toHaveLength(0);
   }, FSYNC_TEST_TIMEOUT_MS);
@@ -682,11 +683,11 @@ describe('E1 safe concurrent storage engine', () => {
       store.recordDecision('main', { id: 'dec_self', title: 'Self', supersedes: 'dec_self' }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
     await expect(
-      store.updateDecision('main', d1.id, { supersedes: d1.id }),
+      observedUpdate(store, 'main', d1.id, { supersedes: d1.id }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
 
     // updateDecision with supersedes marks d1 superseded and emits supersession event details
-    await store.updateDecision('main', d2.id, { supersedes: d1.id });
+    await observedUpdate(store, 'main', d2.id, { supersedes: d1.id });
     const snap = await store.getSnapshot('main');
     const updatedD1 = snap.decisions.find((d) => d.id === d1.id)!;
     expect(updatedD1.status).toBe('superseded');
@@ -701,12 +702,12 @@ describe('E1 safe concurrent storage engine', () => {
     expect(supEvent?.details?.after).toMatchObject({ id: d2.id, status: 'accepted' });
 
     // Cycle detection: d2 -> d1 and d3 -> d2, so d1 -> d3 (and d1 -> d2) must be rejected
-    await store.updateDecision('main', d3.id, { supersedes: d2.id });
+    await observedUpdate(store, 'main', d3.id, { supersedes: d2.id });
     await expect(
-      store.updateDecision('main', d1.id, { supersedes: d2.id }),
+      observedUpdate(store, 'main', d1.id, { supersedes: d2.id }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
     await expect(
-      store.updateDecision('main', d1.id, { supersedes: d3.id }),
+      observedUpdate(store, 'main', d1.id, { supersedes: d3.id }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
   }, FSYNC_TEST_TIMEOUT_MS);
 
@@ -720,11 +721,11 @@ describe('E1 safe concurrent storage engine', () => {
     const b = await store.recordDecision('main', {
       title: 'B auth',
       summary: 'sessions',
-      supersedes: a.id,
+      supersedes: a.id, expectedSupersedesVersion: a.version ?? 1,
     });
     const revBeforeClear = (await store.getSnapshot('main')).config.revision;
 
-    await store.updateDecision('main', b.id, { supersedes: null });
+    await observedUpdate(store, 'main', b.id, { supersedes: null });
     const snapAfterClear = await store.getSnapshot('main');
     const aAfterClear = snapAfterClear.decisions.find((d) => d.id === a.id)!;
     const bAfterClear = snapAfterClear.decisions.find((d) => d.id === b.id)!;
@@ -746,20 +747,20 @@ describe('E1 safe concurrent storage engine', () => {
     const d = await store.recordDecision('main', {
       title: 'D cache',
       summary: 'memcached',
-      supersedes: c.id,
+      supersedes: c.id, expectedSupersedesVersion: c.version ?? 1,
     });
     const eDec = await store.recordDecision('main', { title: 'E cache', summary: 'in-memory' });
     const revBeforeReassign = (await store.getSnapshot('main')).config.revision;
 
     // Self-supersede / cycle during reassignment must fail without restoring C
     await expect(
-      store.updateDecision('main', d.id, { supersedes: d.id }),
+      observedUpdate(store, 'main', d.id, { supersedes: d.id }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
     const snapAfterRejected = await store.getSnapshot('main');
     expect(snapAfterRejected.decisions.find((x) => x.id === c.id)?.status).toBe('superseded');
     expect(snapAfterRejected.decisions.find((x) => x.id === c.id)?.supersededBy).toBe(d.id);
 
-    await store.updateDecision('main', d.id, { supersedes: eDec.id });
+    await observedUpdate(store, 'main', d.id, { supersedes: eDec.id });
     const snapAfterReassign = await store.getSnapshot('main');
     const cAfter = snapAfterReassign.decisions.find((x) => x.id === c.id)!;
     const dAfter = snapAfterReassign.decisions.find((x) => x.id === d.id)!;
@@ -786,10 +787,10 @@ describe('E1 safe concurrent storage engine', () => {
     const rep = await store.recordDecision('main', {
       title: 'Replacement',
       summary: 'new',
-      supersedes: dep.id,
+      supersedes: dep.id, expectedSupersedesVersion: dep.version ?? 1,
     });
-    await store.updateDecision('main', dep.id, { status: 'deprecated' });
-    await store.updateDecision('main', rep.id, { supersedes: null });
+    await observedUpdate(store, 'main', dep.id, { status: 'deprecated' });
+    await observedUpdate(store, 'main', rep.id, { supersedes: null });
     const snapDep = await store.getSnapshot('main');
     const depAfter = snapDep.decisions.find((x) => x.id === dep.id)!;
     expect(depAfter.supersededBy).toBeNull();
@@ -874,6 +875,12 @@ describe('E1 safe concurrent storage engine', () => {
     const store = new core.ContextDeckStore(dir);
     await store.createBoard({ title: 'Main', slug: 'main' });
 
+    const observedQuizzes: Record<string, Awaited<ReturnType<typeof observeConfirmation>>> = {};
+    for (const id of ['quiz_bad', 'quiz_bad_schema']) {
+      await store.createQuiz('main', { id, title: 'Observed before corruption', questions: [{ id: 'q1', prompt: 'Policy?', type: 'true_false', correctAnswer: 'true', explanation: 'Current' }] });
+      observedQuizzes[id] = await observeConfirmation(store, 'main', 'quiz', id);
+    }
+
     const badTaskPath = path.join(store.boardPath('main'), 'tasks', 'task_bad.md');
     await fs.writeFile(badTaskPath, '---\nnot: [valid: yaml\n---\n', 'utf8');
 
@@ -899,14 +906,14 @@ describe('E1 safe concurrent storage engine', () => {
     ).rejects.toMatchObject({ code: 'CORRUPT_DATA' });
 
     await expect(
-      store.confirmArtifact('main', 'quiz', 'quiz_bad', { note: 'check' }),
+      store.confirmArtifact('main', 'quiz', 'quiz_bad', { ...observedQuizzes['quiz_bad'], note: 'check' }),
     ).rejects.toBeInstanceOf(core.CorruptDataError);
     await expect(
-      store.confirmArtifact('main', 'quiz', 'quiz_bad', { note: 'check' }),
+      store.confirmArtifact('main', 'quiz', 'quiz_bad', { ...observedQuizzes['quiz_bad'], note: 'check' }),
     ).rejects.toMatchObject({ code: 'CORRUPT_DATA' });
 
     await expect(
-      store.confirmArtifact('main', 'quiz', 'quiz_bad_schema', { note: 'check' }),
+      store.confirmArtifact('main', 'quiz', 'quiz_bad_schema', { ...observedQuizzes['quiz_bad_schema'], note: 'check' }),
     ).rejects.toBeInstanceOf(core.CorruptDataError);
 
     // Deleting a corrupt task file must succeed and log task.deleted with entityId only
@@ -1097,17 +1104,17 @@ describe('E1 safe concurrent storage engine', () => {
     const b = await store.recordDecision('main', {
       title: 'Choice B',
       summary: 'second',
-      supersedes: a.id,
+      supersedes: a.id, expectedSupersedesVersion: a.version ?? 1,
     });
 
     // Third decision attempting to supersede A (already superseded by B) must reject
     await expect(
-      store.recordDecision('main', { title: 'Choice C', summary: 'conflict', supersedes: a.id }),
+      store.recordDecision('main', { title: 'Choice C', summary: 'conflict', supersedes: a.id, expectedSupersedesVersion: a.version ?? 1 }),
     ).rejects.toThrow(
       new RegExp(`Decision ${a.id} is already superseded by ${b.id}; supersede ${b.id} instead\\.`),
     );
     await expect(
-      store.recordDecision('main', { title: 'Choice C', summary: 'conflict', supersedes: a.id }),
+      store.recordDecision('main', { title: 'Choice C', summary: 'conflict', supersedes: a.id, expectedSupersedesVersion: a.version ?? 1 }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
 
     // Graph must be completely unchanged (only A and B exist, A still superseded by B)
@@ -1121,7 +1128,7 @@ describe('E1 safe concurrent storage engine', () => {
     // updateDecision path must also reject superseding A by another decision
     const d = await store.recordDecision('main', { title: 'Choice D', summary: 'independent' });
     await expect(
-      store.updateDecision('main', d.id, { supersedes: a.id }),
+      observedUpdate(store, 'main', d.id, { supersedes: a.id }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
 
     // applyContextUpdate (inMemoryExisting) path must reject two decisions superseding the same target
@@ -1129,8 +1136,8 @@ describe('E1 safe concurrent storage engine', () => {
     await expect(
       store.applyContextUpdate('main', {
         decisions: [
-          { title: 'Batch One', supersedes: targetForBatch.id },
-          { title: 'Batch Two', supersedes: targetForBatch.id },
+          { title: 'Batch One', supersedes: targetForBatch.id, expectedSupersedesVersion: targetForBatch.version ?? 1 },
+          { title: 'Batch Two', supersedes: targetForBatch.id, expectedSupersedesVersion: targetForBatch.version ?? 1 },
         ],
       }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
@@ -1141,9 +1148,9 @@ describe('E1 safe concurrent storage engine', () => {
     });
 
     // Re-applying the SAME edge (same supersedingId) remains idempotent
-    const bUpdated = await store.updateDecision('main', b.id, {
+    const bUpdated = await observedUpdate(store, 'main', b.id, {
       title: 'Choice B Revised',
-      supersedes: a.id,
+      supersedes: a.id, expectedSupersedesVersion: a.version ?? 1,
     });
     expect(bUpdated.title).toBe('Choice B Revised');
     expect(bUpdated.supersedes).toBe(a.id);
@@ -1151,7 +1158,7 @@ describe('E1 safe concurrent storage engine', () => {
     // Extending the linear chain (superseding B instead of A) succeeds
     const cLinear = await store.recordDecision('main', {
       title: 'Choice C Linear',
-      supersedes: b.id,
+      supersedes: b.id, expectedSupersedesVersion: bUpdated.version ?? 1,
     });
     snap = await store.getSnapshot('main');
     expect(snap.decisions.find((x) => x.id === a.id)?.supersededBy).toBe(b.id);
@@ -1176,15 +1183,15 @@ describe('E1 safe concurrent storage engine', () => {
 
     const supProp = await store.recordDecision('main', {
       title: 'Replacement for Proposal',
-      supersedes: prop.id,
+      supersedes: prop.id, expectedSupersedesVersion: prop.version ?? 1,
     });
     // Idempotent re-apply must preserve statusBeforeSupersede = 'proposed'
-    await store.updateDecision('main', supProp.id, {
+    await observedUpdate(store, 'main', supProp.id, {
       title: 'Replacement for Proposal v2',
-      supersedes: prop.id,
+      supersedes: prop.id, expectedSupersedesVersion: prop.version ?? 1,
     });
 
-    await store.updateDecision('main', supProp.id, { supersedes: null });
+    await observedUpdate(store, 'main', supProp.id, { supersedes: null });
     const snapAfterProp = await store.getSnapshot('main');
     const restoredProp = snapAfterProp.decisions.find((d) => d.id === prop.id)!;
     expect(restoredProp.status).toBe('proposed');
@@ -1205,9 +1212,9 @@ describe('E1 safe concurrent storage engine', () => {
     });
     const supDep = await store.recordDecision('main', {
       title: 'Replacement for Deprecated',
-      supersedes: dep.id,
+      supersedes: dep.id, expectedSupersedesVersion: dep.version ?? 1,
     });
-    await store.updateDecision('main', supDep.id, { supersedes: null });
+    await observedUpdate(store, 'main', supDep.id, { supersedes: null });
     const snapAfterDep = await store.getSnapshot('main');
     const restoredDep = snapAfterDep.decisions.find((d) => d.id === dep.id)!;
     expect(restoredDep.status).toBe('deprecated');
@@ -1218,7 +1225,7 @@ describe('E1 safe concurrent storage engine', () => {
     const legacy = await store.recordDecision('main', { title: 'Legacy Accepted' });
     const supLegacy = await store.recordDecision('main', {
       title: 'Supersedes Legacy',
-      supersedes: legacy.id,
+      supersedes: legacy.id, expectedSupersedesVersion: legacy.version ?? 1,
     });
     const legacyPath = path.join(store.boardPath('main'), 'decisions', `${legacy.id}.md`);
     const rawLegacy = await fs.readFile(legacyPath, 'utf8');
@@ -1227,7 +1234,7 @@ describe('E1 safe concurrent storage engine', () => {
       rawLegacy.replace(/^statusBeforeSupersede:.*\n/m, ''),
       'utf8',
     );
-    await store.updateDecision('main', supLegacy.id, { supersedes: null });
+    await observedUpdate(store, 'main', supLegacy.id, { supersedes: null });
     const snapAfterLegacy = await store.getSnapshot('main');
     const restoredLegacy = snapAfterLegacy.decisions.find((d) => d.id === legacy.id)!;
     expect(restoredLegacy.status).toBe('accepted');
@@ -1385,3 +1392,9 @@ describe('E1 safe concurrent storage engine', () => {
     expect(rmCalls2).toEqual([]);
   }, FSYNC_TEST_TIMEOUT_MS);
 });
+
+async function observedUpdate(store: ContextDeckStore, slug: string, id: string, patch: Parameters<ContextDeckStore['updateDecision']>[2]) {
+ const decisions = await store.listDecisions(slug); const current = decisions.find(d => d.id === id)!;
+ const target = patch.supersedes ?? current.supersedes;
+ return store.updateDecision(slug, id, { expectedVersion: current.version ?? 1, ...(target ? { expectedSupersedesVersion: decisions.find(d => d.id === target)?.version ?? 1 } : {}), ...patch });
+}

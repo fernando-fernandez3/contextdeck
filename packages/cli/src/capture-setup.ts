@@ -1,0 +1,65 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { atomicWriteFile, findLocalProject, withLocalProjectLock, SecurityError } from '@contextdeck/core';
+
+const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+// Parse only the single-quoted argv emitted by this installer, including escaped quotes.
+// Do not execute shell text or treat arbitrary commands containing capture-hook as owned.
+function installedHookArgs(command: string): string[] | null {
+  const args: string[] = []; let word = ''; let quoted = false; let started = false;
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i];
+    if (char === "'") { quoted = !quoted; started = true; }
+    else if (!quoted && char === '\\' && command[i + 1] === "'") { word += "'"; i++; }
+    else if (!quoted && char === ' ') { if (started) { args.push(word); word = ''; started = false; } }
+    else if (quoted || /[a-z-]/.test(char)) { word += char; started = true; }
+    else return null;
+  }
+  if (quoted) return null;
+  if (started) args.push(word);
+  return args;
+}
+/** Shared exact document for the dedicated native profile and generic installer. */
+export function generatedCaptureHooks(harness: string, profile: string): { hooks: Record<string, any[]>; version?: number } {
+  const cli = fileURLToPath(new URL('./index.js', import.meta.url));
+  const prefix = `${quote(process.execPath)} ${quote(cli)} capture-hook ${quote(harness)} ${quote(profile)} `;
+  return { ...(harness === 'cursor' ? { version: 1 } : {}), hooks: Object.fromEntries((harness === 'cursor' ? ['beforeSubmitPrompt', 'stop'] : ['UserPromptSubmit', 'Stop']).map(event => [event, [harness === 'cursor' ? { command: prefix + quote(event) } : { hooks: [{ type: 'command', command: prefix + quote(event), timeout: 2 }] }]])) };
+}
+/** User-scoped hooks merge only the owned capture command, including prior install paths. */
+export async function setupCaptureHooks(projectRoot: string, harness: string, profile: string, uninstall = false): Promise<string> {
+  const binding = findLocalProject(projectRoot);
+  if (!binding?.profiles.some(p => p.harness === harness && p.id === profile)) throw new SecurityError('Bind the capture profile before installing hooks.');
+  const home = process.env.HOME;
+  if (!home) throw new SecurityError('Explicit user HOME is required.');
+  const generated = generatedCaptureHooks(harness, profile);
+  const file = harness === 'claude-code' ? path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(home, '.claude'), 'settings.json') : harness === 'codex' ? path.join(process.env.CODEX_HOME ?? path.join(home, '.codex'), 'hooks.json') : harness === 'cursor' ? path.join(process.env.CURSOR_CONFIG_DIR ?? path.join(home, '.cursor'), 'hooks.json') : null;
+  if (!file) throw new SecurityError('Unsupported hook harness.');
+  return withLocalProjectLock(path.dirname(file), {}, async () => {
+  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  if (await fs.realpath(path.dirname(file)) !== path.dirname(file)) throw new SecurityError('Hook configuration crosses a symlink.');
+  const stat = await fs.lstat(file).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error; });
+  if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 1024 * 1024 || (process.getuid && stat.uid !== process.getuid()))) throw new SecurityError('Unsafe hook configuration.');
+  const raw = await fs.readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return '{}'; throw error; });
+  const data = JSON.parse(raw);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new SecurityError('Invalid user hooks document.');
+  data.hooks ??= {};
+  for (const event of harness === 'cursor' ? ['beforeSubmitPrompt', 'stop'] : ['UserPromptSubmit', 'Stop']) {
+    const current = data.hooks[event] ?? [];
+    if (!Array.isArray(current)) throw new SecurityError('Invalid existing hook list.');
+    const ownedCommand = (command: unknown) => {
+      if (typeof command !== 'string') return false;
+      const args = installedHookArgs(command);
+      return args?.length === 6 && path.isAbsolute(args[0]) && path.isAbsolute(args[1]) && ['index.js', 'index.ts'].includes(path.basename(args[1])) && args[2] === 'capture-hook' && args[3] === harness && args[4] === profile && args[5] === event;
+    };
+    const owned = (entry: any) => harness === 'cursor' ? ownedCommand(entry.command) : Array.isArray(entry.hooks) && entry.hooks.length === 1 && ownedCommand(entry.hooks[0].command);
+    data.hooks[event] = current.filter((entry: any) => !owned(entry));
+    if (!uninstall) data.hooks[event].push(...generated.hooks[event]);
+    if (!data.hooks[event].length) delete data.hooks[event];
+  }
+  if (harness === 'cursor') data.version ??= 1;
+  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  await atomicWriteFile(file, JSON.stringify(data, null, 2) + '\n', 0o600);
+  return file;
+  });
+}

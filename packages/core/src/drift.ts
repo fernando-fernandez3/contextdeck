@@ -113,6 +113,7 @@ export function isHousekeepingEvent(kind: string): boolean {
     kind.startsWith('session.') ||
     kind === 'quiz.attempted' ||
     kind.startsWith('reader.') ||
+    kind === 'capture.received' ||
     kind === 'job.claimed' ||
     kind === 'job.renewed' ||
     kind === 'job.released'
@@ -291,14 +292,14 @@ export function evaluateDecisionStaleness(
       } else {
         reasons.push(`${dec.id} ("${dec.title}") was superseded`);
       }
-    } else if (dec.status === 'deprecated') {
+    } else if ((dec.status === 'deprecated' || dec.status === 'rejected')) {
       const conf = confirmations?.[dec.id];
       if (conf && conf.againstDecisionId === dec.id) {
         continue;
       }
       staleIds.push(dec.id);
       expectedAgainst[dec.id] = dec.id;
-      reasons.push(`${dec.id} ("${dec.title}") was deprecated`);
+      reasons.push(`${dec.id} ("${dec.title}") was ${dec.status}`);
     }
   }
   return { staleIds, reasons, expectedAgainst };

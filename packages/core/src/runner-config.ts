@@ -16,16 +16,24 @@ export const RUNNER_CONFIG_FILENAME = 'runners.yaml';
 export const RUNNER_TRUST_FILENAME = 'runners-trust.json';
 export const BOARD_BINDINGS_FILENAME = 'bindings.yaml';
 
-export const RunnerHarnessIdSchema = z.enum(['antigravity', 'claude-code', 'codex']);
+export const RunnerHarnessIdSchema = z.enum(['antigravity', 'claude-code', 'codex', 'grok']);
 export type RunnerHarnessId = z.infer<typeof RunnerHarnessIdSchema>;
 
 export const RunnerModeSchema = z.enum(['question', 'backfill', 'session_sync', 'change_request']);
 export type RunnerMode = z.infer<typeof RunnerModeSchema>;
 
+export const RunnerModelSettingsSchema = z.object({
+  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/),
+  reasoning: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+}).strict();
+export const RunnerModesSchema = z.object({ question: RunnerModelSettingsSchema.optional(), backfill: RunnerModelSettingsSchema.optional(), session_sync: RunnerModelSettingsSchema.optional(), change_request: RunnerModelSettingsSchema.optional() }).strict();
+
 export const RunnerEntrySchema = z
   .object({
     enabled: z.boolean().default(true),
+    modes: RunnerModesSchema.optional(),
     binary: z.string().min(1).max(1000).optional(),
+    native: z.object({ scratchRoot: z.string().min(1), authFile: z.string().min(1) }).strict().optional(),
     allowQuestion: z.boolean().default(true),
     allowBackfill: z.boolean().default(true),
     allowSessionSync: z.boolean().default(true),
@@ -54,6 +62,7 @@ export const RunnerConfigSchema = z
         antigravity: RunnerEntrySchema.optional(),
         'claude-code': RunnerEntrySchema.optional(),
         codex: RunnerEntrySchema.optional(),
+        grok: RunnerEntrySchema.optional(),
       })
       .strict()
       .default({}),
@@ -596,6 +605,7 @@ const KNOWN_HARNESS_PREFIXES: Record<string, string> = {
   claude: 'claude-code',
   codex: 'codex',
   cursor: 'cursor',
+  grok: 'grok',
 };
 
 const NATIVE_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
@@ -669,11 +679,28 @@ export function sameSessionExternalRef(
 }
 
 export function defaultExtraBinaryPaths(harness: RunnerHarnessId, homeDir = os.homedir()): string[] {
+  if (harness === 'grok') return [path.join(homeDir, '.local/bin/grok')];
   if (harness === 'antigravity') {
-    return [path.join(homeDir, '.local/bin/agy'), '/opt/homebrew/bin/agy'];
+    return [path.join(homeDir, '.local/bin/agy')];
   }
   if (harness === 'claude-code') {
-    return [path.join(homeDir, '.local/bin/claude'), '/opt/homebrew/bin/claude'];
+    return [path.join(homeDir, '.local/bin/claude')];
   }
-  return ['/opt/homebrew/bin/codex', path.join(homeDir, '.local/bin/codex')];
+  return [path.join(homeDir, '.local/bin/codex')];
+}
+
+export async function configureRunnerMode(input: { harness: RunnerHarnessId; mode: RunnerMode; model: string; reasoning?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'; enable?: boolean }, options: { env?: NodeJS.ProcessEnv; homeDir?: string } = {}) {
+  const harness = RunnerHarnessIdSchema.parse(input.harness); const mode = RunnerModeSchema.parse(input.mode);
+  const settings = RunnerModelSettingsSchema.parse({ model: input.model, ...(input.reasoning ? { reasoning: input.reasoning } : {}) });
+  const paths = resolveRunnerConfigPaths(options);
+  return withBindingsLock(paths.homeDir, async assertOwned => {
+    const loaded = await loadRunnerConfig(options).catch(error => { if (error instanceof NotFoundError) return null; throw error; });
+    const config = loaded?.config ?? RunnerConfigSchema.parse({});
+    const entry = config.runners[harness] ?? RunnerEntrySchema.parse({});
+    config.runners[harness] = { ...entry, modes: { ...entry.modes, [mode]: settings } };
+    if (input.enable) config.enabled = true;
+    await assertOwned();
+    await atomicWriteFile(paths.configPath, yaml.dump(config, { noRefs: true }), 0o600);
+    return { configPath: paths.configPath, harness, mode, settings, trusted: false, message: 'Review the config and run cdeck runner trust.' };
+  });
 }

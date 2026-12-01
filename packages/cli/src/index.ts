@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import {
   ContextDeckStore,
@@ -10,6 +12,16 @@ import {
   ensureContextDeckGitignore,
   generateContextPack,
   initGlobalWorkspacePointer,
+  saveLocalProject,
+  readLocalProject,
+  findLocalProject,
+  spoolCaptureHook,
+  processCaptureQueue, retryAbandonedCapture,
+  exportPortableSnapshot,
+  EXTERNAL_SURFACES,
+  manageDaemon,
+  acquireSupervisor,
+  resolveContextDeckHome,
   neutralizeUntrustedDelimiters,
   removeBoardBinding,
   resolveTrustedRunnerConfig,
@@ -17,7 +29,14 @@ import {
   saveBoardBinding,
   seedDemoBoard,
   trustRunnerConfig,
+  configureRunnerMode,
+  RunnerHarnessIdSchema,
+  RunnerModeSchema,
+  RunnerModelSettingsSchema,
   trustWorkerConfig,
+  loadWorkerConfig,
+  resolveWorkerConfigPaths,
+  atomicWriteFile,
   updateGlobalWorkspacePointerBoard,
   validateBoardSlug,
   type Actor,
@@ -30,6 +49,9 @@ import {
   type TaskColumn,
   type TaskPriority,
 } from '@contextdeck/core';
+import { runStarterHandler, starterQuizQuestions } from './starter-handlers.js';
+import { setupCaptureHooks } from './capture-setup.js';
+import { enrollNativeCodex, launchNativeCodex } from './native-codex.js';
 import { runHookCli } from './hooks.js';
 import { HARNESS_TARGETS, setupHarness, type HarnessTarget } from './setup.js';
 import { runWorkerLoop, runWorkerOnce } from './worker.js';
@@ -99,6 +121,83 @@ program
     await runHookCli(harness, event);
   });
 
+program.command('capture-hook <harness> <profile> <event>').description('Spool a bounded passive capture event').action(async (harness, profile, event) => {
+  let raw = ''; const deadline = setTimeout(() => process.exit(0), 1500); deadline.unref();
+  const timer = setTimeout(() => { process.stdin.destroy(); }, 750); timer.unref();
+  try {
+    for await (const chunk of process.stdin) { raw += chunk.toString(); if (Buffer.byteLength(raw) > 32768) throw new Error('Capture hook payload exceeds limit.'); }
+    await spoolCaptureHook(harness, profile, event, JSON.parse(raw));
+  } catch { /* No continuation, stdout prompt, or model invocation from a hook. */ }
+  finally { clearTimeout(timer); clearTimeout(deadline); }
+});
+program.command('export').description('Export a portable read-only board snapshot').option('--dir <path>').option('--board <slug>').option('--output <path>').option('--capabilities').action(async opts => {
+  if (opts.capabilities) { console.log(JSON.stringify(EXTERNAL_SURFACES, null, 2)); return; }
+  const { store, resolved } = resolveStore(opts.dir);
+  const html = exportPortableSnapshot(await store.getSnapshot(opts.board));
+  if (!opts.output) { console.log(html); return; }
+  const requestedOutput = path.resolve(opts.output);
+  const output = path.join(await fs.realpath(path.dirname(requestedOutput)), path.basename(requestedOutput));
+  if (resolved.zeroFootprint && resolved.projectRoot && (output === resolved.projectRoot || output.startsWith(resolved.projectRoot + path.sep))) throw new ValidationError('Choose an export destination outside the zero-footprint project.');
+  await fs.writeFile(output, html, { flag: 'wx', mode: 0o600 });
+  console.log(`Exported ${output}`);
+});
+const daemon = program.command('daemon').description('Manage an explicitly installed local user service');
+for (const action of ['install', 'status', 'start', 'stop', 'uninstall'] as const) {
+  daemon.command(action).option('--dir <path>').option('--port <port>', 'Loopback port', '4310').action(async opts => {
+    const { store } = resolveStore(opts.dir);
+    console.log(JSON.stringify(await manageDaemon(action, { deckDir: store.deckDir, node: await fs.realpath(process.execPath), entry: await fs.realpath(fileURLToPath(import.meta.url)), home: process.env.HOME ?? os.homedir(), contextHome: resolveContextDeckHome(), port: Number(opts.port) }), null, 2));
+  });
+}
+daemon.command('run').option('--dir <path>').option('--port <port>', 'Loopback port', '4310').action(async opts => {
+  const { store } = resolveStore(opts.dir); const release = await acquireSupervisor(store.deckDir);
+  let stopped = false; let srv: Awaited<ReturnType<typeof import('@contextdeck/server')['startServer']>> | undefined;
+  const controller = new AbortController();
+  const stop = () => { stopped = true; controller.abort(); }; process.once('SIGTERM', stop); process.once('SIGINT', stop);
+  try {
+    const { startServer } = await import('@contextdeck/server');
+    srv = await startServer({ deckDir: store.deckDir, projectRoot: store.projectRoot, port: Number(opts.port), host: '127.0.0.1' });
+    console.log('ContextDeck user service started on loopback. Use cdeck open for access.');
+    while (!stopped) {
+      try { await runWorkerOnce(store, { signal: controller.signal }); } catch { /* Missing or untrusted handlers never prevent context delivery. */ }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  } finally { if (srv) await srv.close(); await release(); process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop); }
+});
+const capture = program.command('capture').description('Capture human decisions and inspect pending input');
+capture.command('enroll-codex <id> <profileRoot>').requiredOption('--binary <path>').requiredOption('--model <model>').requiredOption('--reasoning <effort>').requiredOption('--dir <path>').description('Enroll a protected dedicated official Codex profile; owner trust does not exempt sandboxed model tools').action(async (id, profileRoot, opts) => {
+  await enrollNativeCodex(path.resolve(opts.dir), id, path.resolve(profileRoot), path.resolve(opts.binary), opts.model, opts.reasoning);
+  console.log('Enrolled. Launch with capture launch-codex and review the installed hooks using native /hooks.');
+});
+capture.command('launch-codex <id>').requiredOption('--dir <path>').description('Launch the enrolled official TUI with protected authority and normal project writes; fresh threads only').action(async (id, opts) => { process.exitCode = await launchNativeCodex(path.resolve(opts.dir), id); });
+capture.command('ingest').requiredOption('--text <text>', 'Direct human input').requiredOption('--request-id <id>', 'Stable id for safe retries').option('--dir <path>').option('--board <slug>').action(async opts => {
+  const { store } = resolveStore(opts.dir); console.log(JSON.stringify(await store.ingestHumanText(opts.board, opts.requestId, opts.text), null, 2));
+});
+capture.command('setup <harness> <profile>').option('--dir <path>').option('--uninstall').action(async (harness, profile, opts) => {
+  const { resolved } = resolveStore(opts.dir);
+  if (!resolved.projectRoot) throw new ValidationError('Explicit project root required.');
+  console.log(await setupCaptureHooks(resolved.projectRoot, harness, profile, Boolean(opts.uninstall)));
+});
+capture.command('status').action(async () => {
+  const directory = path.join(resolveContextDeckHome(), 'capture-spool');
+  const files = await fs.readdir(directory).catch(() => []);
+  console.log(JSON.stringify({ nativeCapture: { 'claude-code': 'unsupported: source-account identity unverified', codex: 'supported only via enrolled protected fresh TUI: pinned Codex 0.164.0 Linux x86_64; unsupported history and steering fail closed', cursor: 'unsupported: native transcript serialization/account contract unverified' }, portableIngest: 'supported', abandoned: (await fs.readdir(path.join(resolveContextDeckHome(), 'capture-abandoned')).catch(() => [])).filter(f => f.endsWith('.json')).length, pending: files.filter(f => f.endsWith('.json')).length, blocked: await Promise.all(files.filter(f => f.endsWith('.status')).map(async f => JSON.parse(await fs.readFile(path.join(directory, f), 'utf8')))) }, null, 2));
+});
+capture.command('retry').description('Explicitly retry blocked capture ranges').action(async () => {
+  const directory = path.join(resolveContextDeckHome(), 'capture-spool');
+  for (const file of await fs.readdir(directory).catch(() => [])) if (/^[a-f0-9]{64}\.json\.status$/.test(file)) await fs.unlink(path.join(directory, file));
+  console.log(JSON.stringify({ restored: await retryAbandonedCapture() }));
+});
+capture.command('process').option('--dir <path>').action(async opts => {
+  const { store } = resolveStore(opts.dir); console.log(JSON.stringify(await processCaptureQueue(store)));
+});
+capture.command('bind-profile <harness> <id> <transcriptRoot>').option('--dir <path>').option('--account-hash <sha256>', 'Bind a SHA-256 account identifier without storing the address').action(async (harness, id, transcriptRoot, opts) => {
+  const { resolved } = resolveStore(opts.dir);
+  if (!resolved.projectRoot) throw new ValidationError('Capture needs an explicit canonical project root.');
+  const prior = readLocalProject(resolved.projectRoot);
+  const profile = { harness, id, transcriptRoot: await fs.realpath(transcriptRoot), ...(opts.accountHash ? { accountHash: opts.accountHash } : {}) };
+  console.log(JSON.stringify(await saveLocalProject({ projectRoot: resolved.projectRoot, deckDir: resolved.deckDir, board: resolved.defaultBoard ?? 'main', zeroFootprint: prior?.zeroFootprint ?? false, profiles: [...(prior?.profiles ?? []).filter(p => p.id !== id), profile] })));
+});
+
 program
   .command('init')
   .description('Initialize a .contextdeck workspace (in-repo or via --global <name> pointer)')
@@ -106,10 +205,26 @@ program
   .option('-t, --title <title>', 'Default board title', 'Project Context')
   .option('-s, --slug <slug>', 'Default board slug', 'main')
   .option('-g, --global <name>', 'Store workspace under ~/.contextdeck/workspaces/<name> and write .contextdeck.yaml pointer')
+  .option('--zero-footprint <name>', 'Store workspace and project binding in the user profile only')
   .option('--demo', 'Also seed the interactive Realtime Sync Engine v2 demo board')
   .action(async (opts) => {
     const targetDir = opts.dir ? path.resolve(opts.dir) : process.cwd();
     const boardSlug = opts.demo ? 'realtime-sync-v2' : validateBoardSlug(opts.slug);
+
+    if (opts.zeroFootprint) {
+      if (!/^[a-zA-Z0-9_-]{1,80}$/.test(opts.zeroFootprint)) throw new ValidationError('Invalid workspace name.');
+      const deckDir = path.join(resolveContextDeckHome(), 'workspaces', opts.zeroFootprint);
+      await fs.mkdir(deckDir, { recursive: true, mode: 0o700 });
+      const store = new ContextDeckStore({ deckDir, projectRoot: targetDir });
+      if (opts.demo) await seedDemoBoard(store);
+      else if (!(await store.listBoards()).some(b => b.slug === boardSlug)) await store.createBoard({ title: opts.title, slug: boardSlug, setAsDefault: true });
+      await saveLocalProject({ projectRoot: targetDir, deckDir, board: boardSlug, zeroFootprint: true, profiles: [] });
+      await saveBoardBinding({ boardSlug, projectPath: targetDir, deckDir });
+      console.log(`Initialized user-local workspace ${opts.zeroFootprint} (${boardSlug}).`);
+      return;
+    }
+
+    if (findLocalProject(targetDir)?.zeroFootprint) throw new ValidationError('This project already uses zero-footprint setup. Resolve the existing workspace instead of creating repository files.');
 
     if (opts.global) {
       const resolved = await initGlobalWorkspacePointer({
@@ -205,6 +320,7 @@ program
       : [];
 
     const { startServer } = await import('@contextdeck/server');
+    const release = await acquireSupervisor(store.deckDir);
     const srv = await startServer({
       deckDir: store.deckDir,
       projectRoot: store.projectRoot,
@@ -214,7 +330,7 @@ program
       host: opts.host,
       allowRemote: Boolean(opts.allowRemote),
       allowedHosts,
-    });
+    }).catch(async error => { await release(); throw error; });
     console.log(`ContextDeck running:`);
     console.log(`  Launch URL   : ${srv.launchUrl}`);
     console.log(`  Web UI & API : ${srv.url}`);
@@ -228,6 +344,7 @@ program
       shuttingDown = true;
       try {
         await srv.close();
+        await release();
         process.exit(0);
       } catch (err) {
         console.error('Error during ContextDeck shutdown:', err);
@@ -508,8 +625,9 @@ decisionCmd
   .option('-b, --board <slug>', 'Board slug')
   .option('--summary <text>', 'One-line summary', '')
   .option('--rationale <text>', 'Detailed rationale', '')
-  .option('--status <status>', 'proposed | accepted | deprecated', 'accepted')
+  .option('--status <status>', 'proposed | accepted | rejected | deprecated', 'accepted')
   .option('--supersedes <decisionId>', 'Decision ID superseded by this decision')
+  .option('--expected-supersedes-version <n>', 'Observed target version, required for accepted supersession')
   .option('--session <sessionId>', 'Originating session ID')
   .option('--tags <csv>', 'Comma-separated tags')
   .action(async (title, opts) => {
@@ -526,6 +644,7 @@ decisionCmd
         rationale: opts.rationale,
         status: opts.status as DecisionStatus,
         supersedes: opts.supersedes ?? null,
+        expectedSupersedesVersion: opts.expectedSupersedesVersion === undefined ? undefined : parseStrictIntFlag(opts.expectedSupersedesVersion, '--expected-supersedes-version', 1),
         sessionId: opts.session ?? null,
         tags: opts.tags ? String(opts.tags).split(',').map((t) => t.trim()).filter(Boolean) : [],
       },
@@ -839,7 +958,7 @@ jobCmd
   .command('list')
   .option('-d, --dir <path>', 'Workspace directory')
   .option('-b, --board <slug>', 'Board slug')
-  .option('--status <status>', 'Filter by status (queued | claimed | done | failed)')
+  .option('--status <status>', 'Filter by status (queued | claimed | done | failed | blocked)')
   .option('--type <artifactType>', 'Filter by artifactType (diagram | media | quiz)')
   .action(async (opts) => {
     const { store } = resolveStore(opts.dir);
@@ -932,6 +1051,7 @@ jobCmd
   .option('--artifact-version <n>', 'Artifact version created by this job')
   .option('--summary <text>', 'Completion summary')
   .option('--fail <error>', 'Mark the job failed with an error message')
+  .option('--blocked <reason>', 'Mark the job blocked pending dependency setup')
   .action(async (jobId: string, opts) => {
     const { store } = resolveStore(opts.dir);
     const artifactVersion =
@@ -940,15 +1060,27 @@ jobCmd
         : undefined;
     const completed = await store.completeJob(opts.board, jobId, {
       leaseToken: String(opts.lease),
-      status: opts.fail ? 'failed' : 'done',
+      status: opts.blocked ? 'blocked' : opts.fail ? 'failed' : 'done',
       ...(artifactVersion !== undefined ? { artifactVersion } : {}),
       ...(opts.summary ? { summary: String(opts.summary) } : {}),
-      ...(opts.fail ? { error: String(opts.fail) } : {}),
+      ...(opts.blocked || opts.fail ? { error: String(opts.blocked ?? opts.fail) } : {}),
     });
     console.log(JSON.stringify(completed, null, 2));
   });
 
 // Local human-started refresh job worker (AC7.5, D18)
+jobCmd.command('retry <id>').option('--dir <path>').option('--board <slug>').action(async (id, opts) => {
+  const { store } = resolveStore(opts.dir); console.log(JSON.stringify(await store.retryJob(opts.board, id), null, 2));
+});
+const coverageCmd = program.command('coverage').description('Review artifact evaluation coverage');
+coverageCmd.command('list').option('--dir <path>').option('--board <slug>').action(async opts => {
+  const { store } = resolveStore(opts.dir); console.log(JSON.stringify(await store.getCoverageNotices(opts.board), null, 2));
+});
+coverageCmd.command('confirm <type> <id> <evaluationId>').option('--dir <path>').option('--board <slug>').action(async (type, id, evaluationId, opts) => {
+  if (!['diagram', 'media', 'quiz'].includes(type)) throw new ValidationError('Invalid artifact type.');
+  const { store } = resolveStore(opts.dir); await store.acknowledgeCoverage(opts.board, type, id, evaluationId); console.log('Coverage confirmed.');
+});
+
 const workerCmd = program
   .command('worker')
   .description('Run user-local refresh job handlers from ~/.contextdeck/worker.yaml')
@@ -1020,9 +1152,38 @@ workerCmd
     console.log(`  handlers: ${res.handlers.length > 0 ? res.handlers.join(', ') : '(none)'}`);
   });
 
+workerCmd.command('starter').description('Write packaged starter handler configuration for review').action(async () => {
+  const paths = resolveWorkerConfigPaths();
+  const existing = await loadWorkerConfig().catch(error => { if (error.code === 'NOT_FOUND') return null; throw error; });
+  const config = existing?.config ?? { handlers: {} };
+  const entry = await fs.realpath(fileURLToPath(import.meta.url));
+  const node = await fs.realpath(process.execPath);
+  for (const [key, kind] of [['quiz', 'quiz'], ['media:video', 'video']]) {
+    if (!config.handlers[key]) config.handlers[key] = { argv: [node, entry, 'starter-handler', kind], timeoutSec: 600, cwd: process.env.HOME ?? os.homedir() };
+  }
+  await fs.mkdir(paths.homeDir, { recursive: true, mode: 0o700 });
+  await atomicWriteFile(paths.configPath, JSON.stringify(config, null, 2) + '\n', 0o600);
+  console.log('Starter handlers configured. Review worker.yaml, then run cdeck worker trust. Video needs ffmpeg and a loopback narration server.');
+});
+program.command('starter-handler <kind>').description('Run a packaged handler under an active worker claim').action(async kind => runStarterHandler(kind));
+program.command('starter').description('Create a runnable quiz and queue a local narrated video').option('--dir <path>').option('--board <slug>').action(async opts => {
+  const { store } = resolveStore(opts.dir); const snapshot = await store.getSnapshot(opts.board);
+  const accepted = snapshot.decisions.filter(d => d.status === 'accepted');
+  const quiz = await store.createQuiz(opts.board, { title: 'Current decisions', questions: starterQuizQuestions(accepted), basedOnDecisions: accepted.slice(0, 100).map(d => d.id) });
+  const video = await store.addMedia(opts.board, { title: 'Current decisions walkthrough', kind: 'video', basedOnDecisions: accepted.slice(0, 100).map(d => d.id), transcript: 'Awaiting local narration and rendering.' });
+  const queued = await store.createRefreshJob(opts.board, { artifactType: 'media', artifactId: video.id }, { type: 'human' });
+  console.log(JSON.stringify({ quiz: quiz.id, video: video.id, job: queued.job.id }, null, 2));
+});
+
 const runnerCmd = program
   .command('runner')
   .description('Manage opt-in user-local CLI runner trust (~/.contextdeck/runners.yaml)');
+
+runnerCmd.command('configure <harness> <mode>').requiredOption('--model <model>').option('--reasoning <level>').option('--enable').action(async (harness, mode, opts) => {
+  const settings = RunnerModelSettingsSchema.parse({ model: opts.model, ...(opts.reasoning ? { reasoning: opts.reasoning } : {}) });
+  console.log(JSON.stringify(await configureRunnerMode({ harness: RunnerHarnessIdSchema.parse(harness), mode: RunnerModeSchema.parse(mode), ...settings, enable: Boolean(opts.enable) }), null, 2));
+});
+runnerCmd.command('capabilities').action(() => console.log(JSON.stringify({ codex: { version: '0.164.0', execution: 'disabled', compatibility: 'installed help checked', enforcement: 'native isolation validation required' }, 'claude-code': { execution: 'disabled', compatibility: 'documented flags', native: 'unverified' }, grok: { execution: 'disabled', reason: 'Installed binary and OS sandbox enforcement unverified. MCP and portable transfer remain available.' }, cursor: { discovery: 'bound user-hook evidence', canvas: 'unsupported direct API; use portable export' } }, null, 2)));
 
 runnerCmd
   .command('trust')

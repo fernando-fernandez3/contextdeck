@@ -228,7 +228,7 @@ describe('E3 honest drift, bounded digest, fast tail reader, and context pack', 
     await store.createBoard({ title: 'BeforeAfter', slug: 'main' });
 
     const d1 = await store.recordDecision('main', { title: 'Choice A', summary: 'Use A' });
-    await store.updateDecision('main', d1.id, { status: 'deprecated', summary: 'Deprecated A' });
+    await observedUpdate(store, 'main', d1.id, { status: 'deprecated', summary: 'Deprecated A' });
     const t1 = await store.upsertTask('main', { title: 'Build A', column: 'backlog' });
     await store.patchTask('main', t1.id, { column: 'done' });
 
@@ -730,3 +730,9 @@ describe('E3 honest drift, bounded digest, fast tail reader, and context pack', 
     expect(syncedLine).toContain('_active, synced_');
   });
 });
+
+async function observedUpdate(store: ContextDeckStore, slug: string, id: string, patch: Parameters<ContextDeckStore['updateDecision']>[2]) {
+ const decisions = await store.listDecisions(slug); const current = decisions.find(d => d.id === id)!;
+ const target = patch.supersedes ?? current.supersedes;
+ return store.updateDecision(slug, id, { expectedVersion: current.version ?? 1, ...(target ? { expectedSupersedesVersion: decisions.find(d => d.id === target)?.version ?? 1 } : {}), ...patch });
+}

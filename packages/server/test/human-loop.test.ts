@@ -1,3 +1,4 @@
+import { observeConfirmation } from '../../core/test/observations.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,7 +36,7 @@ describe('B3 Server: REST catchup, confirmations, jobs, and versioned updates', 
       content: 'flowchart LR\nA-->Polling',
       basedOnDecisions: [d1.id],
     });
-    const d2 = await store.recordDecision('main', { title: 'Use SSE', supersedes: d1.id });
+    const d2 = await store.recordDecision('main', { title: 'Use SSE', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
 
     const { app, token, close } = createApp({ store, port: 4310 });
     const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
@@ -56,6 +57,7 @@ describe('B3 Server: REST catchup, confirmations, jobs, and versioned updates', 
       expect(cu1Res.status).toBe(200);
       const cu1 = (await cu1Res.json()) as {
         hasUnseen: boolean;
+        historyIdentity: string;
         toRevision: number;
         staleArtifacts: Array<{ artifactId: string }>;
       };
@@ -66,7 +68,7 @@ describe('B3 Server: REST catchup, confirmations, jobs, and versioned updates', 
       const ackRes = await app.request('http://127.0.0.1:4310/api/boards/main/reader/ack', {
         method: 'POST',
         headers: auth,
-        body: JSON.stringify({ revision: cu1.toRevision, readerId: 'reader_test' }),
+        body: JSON.stringify({ revision: cu1.toRevision, historyIdentity: cu1.historyIdentity, readerId: 'reader_test' }),
       });
       expect(ackRes.status).toBe(200);
       const ackBody = (await ackRes.json()) as { catchUp: { hasUnseen: boolean } };
@@ -111,6 +113,7 @@ describe('B3 Server: REST catchup, confirmations, jobs, and versioned updates', 
           headers: auth,
           body: JSON.stringify({
             note: 'Wrong replacement',
+            ...(await observeConfirmation(store, 'main', 'diagram', diag.id)),
             artifactVersion: 1,
             expectedAgainst: { [d1.id]: d1.id },
           }),
@@ -126,6 +129,7 @@ describe('B3 Server: REST catchup, confirmations, jobs, and versioned updates', 
           headers: auth,
           body: JSON.stringify({
             note: '   ',
+            ...(await observeConfirmation(store, 'main', 'diagram', diag.id)),
             artifactVersion: 1,
             expectedAgainst: { [d1.id]: d2.id },
           }),
@@ -141,6 +145,7 @@ describe('B3 Server: REST catchup, confirmations, jobs, and versioned updates', 
           headers: auth,
           body: JSON.stringify({
             note: 'Still accurate for overview',
+            ...(await observeConfirmation(store, 'main', 'diagram', diag.id)),
             artifactVersion: 1,
             expectedAgainst: { [d1.id]: d2.id },
           }),
@@ -163,6 +168,7 @@ describe('B3 Server: REST catchup, confirmations, jobs, and versioned updates', 
           headers: auth,
           body: JSON.stringify({
             note: 'Nothing stale',
+            ...(await observeConfirmation(store, 'main', 'diagram', diag.id)),
             artifactVersion: 1,
             expectedAgainst: { [d1.id]: d2.id },
           }),
@@ -253,7 +259,7 @@ describe('B3 Server: MCP artifact_confirm, job_*, media_update, quiz_update', ()
     await store.createBoard({ title: 'MCP B3', slug: 'main' });
 
     const d1 = await store.recordDecision('main', { title: 'Legacy Auth' });
-    const d2 = await store.recordDecision('main', { title: 'OAuth PKCE', supersedes: d1.id });
+    const d2 = await store.recordDecision('main', { title: 'OAuth PKCE', supersedes: d1.id, expectedSupersedesVersion: d1.version ?? 1 });
     const mediaV1File = path.join(dir, 'explainer-v1.mp4');
     const mediaV2File = path.join(dir, 'explainer-v2.mp4');
     await fs.writeFile(mediaV1File, Buffer.from('v1-video'));
@@ -304,14 +310,14 @@ describe('B3 Server: MCP artifact_confirm, job_*, media_update, quiz_update', ()
       // artifact_confirm requires note and records actorType === 'agent' (D14, AC7.3)
       const missingNote = await client.callTool({
         name: 'artifact_confirm',
-        arguments: { artifactType: 'media', artifactId: media.id },
+        arguments: { ...(await observeConfirmation(store, 'main', 'media', media.id)), artifactType: 'media', artifactId: media.id },
       });
       expect(missingNote.isError).toBe(true);
 
       // H10: whitespace-only note rejected over MCP
       const blankNote = await client.callTool({
         name: 'artifact_confirm',
-        arguments: { artifactType: 'media', artifactId: media.id, note: '   ' },
+        arguments: { ...(await observeConfirmation(store, 'main', 'media', media.id)), artifactType: 'media', artifactId: media.id, note: '   ' },
       });
       expect(blankNote.isError).toBe(true);
 
@@ -321,6 +327,7 @@ describe('B3 Server: MCP artifact_confirm, job_*, media_update, quiz_update', ()
         arguments: {
           artifactType: 'media',
           artifactId: media.id,
+          ...(await observeConfirmation(store, 'main', 'media', media.id)),
           note: 'Checked against stale id',
           artifactVersion: 1,
           expectedAgainst: { [d1.id]: d1.id },
@@ -333,6 +340,7 @@ describe('B3 Server: MCP artifact_confirm, job_*, media_update, quiz_update', ()
         arguments: {
           artifactType: 'media',
           artifactId: media.id,
+          ...(await observeConfirmation(store, 'main', 'media', media.id)),
           note: 'Checked video concepts against PKCE',
           harness: 'codex',
         },

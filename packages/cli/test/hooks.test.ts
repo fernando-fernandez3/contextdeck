@@ -168,6 +168,7 @@ describe('AC5.1-AC5.4 + AC5.9 + D11/D12/D14 cdeck hook contract fixtures and cro
         title: 'Switch to SSE push',
         summary: 'Push updates over SSE',
         supersedes: 'dec_001',
+        expectedSupersedesVersion: (await store.listDecisions('main')).find(d => d.id === 'dec_001')!.version ?? 1,
         sessionId: sessB.id,
       },
       { type: 'agent', harness: 'codex', sessionId: sessB.id },

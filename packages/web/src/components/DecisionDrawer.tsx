@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { ArrowRight, CheckCircle2, FileText, Film, GripVertical, HelpCircle, Kanban, Layers, X } from 'lucide-react';
 import type { BoardSnapshot } from '../types';
 import { api } from '../api';
@@ -22,6 +22,7 @@ export function DecisionDrawer({
   onNavigateLens,
   onRefresh,
 }: DecisionDrawerProps) {
+  const [correctionError, setCorrectionError] = useState('');
   const { width, resizing, onResizeStart } = useDrawerWidth(
     'contextdeck-drawer-width-decision',
     540,
@@ -89,8 +90,8 @@ export function DecisionDrawer({
           </div>
         </div>
         <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border)] bg-[var(--surface-2)]">
-          <div className="flex items-center gap-2.5">
-            <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-ink)] border border-[var(--accent-border)]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="font-mono text-xs font-semibold min-w-0 truncate px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-ink)] border border-[var(--accent-border)]">
               {decision.id}
             </span>
             <StatusBadge status={decision.status} />
@@ -142,6 +143,9 @@ export function DecisionDrawer({
             </div>
           )}
 
+          {(decision.conflictsWith?.length ?? 0) > 0 && <div className="cd-well rounded-xl p-3.5 text-xs space-y-2"><p>Conflicts with accepted decisions</p>{decision.conflictsWith!.map(id => <button key={id} className="block underline break-all" onClick={() => onSelectDecision(id)}>{id}</button>)}</div>}
+          {decision.provenance && <div className="cd-well rounded-xl p-3.5 text-xs break-all"><p>Captured from {decision.provenance.harness}</p><p>Source session: {decision.provenance.sourceSession}</p>{decision.provenance.evidence.map(ref => <p key={ref.messageId}>Evidence: {ref.role} / {ref.origin} / {ref.messageId}</p>)}</div>}
+
           {decision.rationale && (
             <div className="space-y-1.5">
               <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted)] font-semibold">
@@ -156,14 +160,35 @@ export function DecisionDrawer({
           {decision.status === 'proposed' && (
             <button
               onClick={async () => {
-                await api.updateDecision(snapshot.config.slug, decision.id, { status: 'accepted' });
-                onRefresh();
+                try { await api.updateDecision(snapshot.config.slug, decision.id, { status: 'accepted', expectedVersion: decision.version ?? 1, ...(decision.supersedes ? { expectedSupersedesVersion: snapshot.decisions.find(d => d.id === decision.supersedes)?.version ?? 1 } : {}) }); setCorrectionError(''); onRefresh(); }
+                catch (error) { setCorrectionError(error instanceof Error ? error.message : 'Acceptance failed.'); }
               }}
               className="cd-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs"
             >
               <CheckCircle2 className="w-3.5 h-3.5" /> Accept Decision
             </button>
           )}
+
+          <form key={`${decision.id}:${decision.version}`} className="space-y-2" onSubmit={async event => {
+            event.preventDefault(); const title = String(new FormData(event.currentTarget).get('title') ?? '').trim();
+            try { await api.updateDecision(snapshot.config.slug, decision.id, { title, expectedVersion: decision.version ?? 1 }); setCorrectionError(''); onRefresh(); }
+            catch (error) { setCorrectionError(error instanceof Error ? error.message : 'Correction failed.'); }
+          }}>
+            <label className="block text-xs" htmlFor="correct-decision-title">Correct decision</label>
+            <input id="correct-decision-title" name="title" className="cd-input w-full rounded-lg p-2 text-sm" defaultValue={decision.title} required maxLength={300} />
+            <button className="cd-btn px-3 py-2 rounded-lg text-xs">Save correction</button>
+          </form>
+          <div className="flex flex-wrap gap-2">
+            {decision.status === 'proposed' && <button className="cd-btn px-3 py-2 rounded-lg text-xs" onClick={async () => {
+              try { await api.updateDecision(snapshot.config.slug, decision.id, { status: 'rejected', expectedVersion: decision.version ?? 1 }); setCorrectionError(''); onRefresh(); }
+              catch (error) { setCorrectionError(error instanceof Error ? error.message : 'Correction failed.'); }
+            }}>Reject decision</button>}
+            <button className="cd-btn px-3 py-2 rounded-lg text-xs" onClick={async () => {
+              try { await api.undoDecision(snapshot.config.slug, decision.id, decision.version ?? 1); setCorrectionError(''); onRefresh(); }
+              catch (error) { setCorrectionError(error instanceof Error ? error.message : 'Undo failed.'); }
+            }}>Undo last decision change</button>
+          </div>
+          {correctionError && <p role="alert" className="text-xs text-[var(--danger)]">{correctionError}</p>}
 
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">

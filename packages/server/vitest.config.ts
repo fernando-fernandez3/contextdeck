@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module';
+createRequire(import.meta.url)('../../scripts/test-isolation.cjs');
 import { defineConfig } from 'vitest/config';
 
 // Server tests drive real HTTP servers, multipart streams and crash-recovery txn files on disk.
@@ -6,6 +8,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     maxWorkers: 2,
+    setupFiles: ['./test/fixture-runner-capabilities.ts'],
     include: ['test/**/*.test.ts'],
     testTimeout: 30_000,
     hookTimeout: 30_000,

@@ -35,6 +35,7 @@ interface StaleArtifactActionsProps {
   artifactType: RefreshJobArtifactType;
   artifactId: string;
   artifactVersion: number;
+  evaluationId?: string;
   expectedAgainst: Record<string, string>;
   activeJob?: Pick<RefreshJob, 'id' | 'status' | 'claimedBy'> | null;
   onUpdated: () => void;
@@ -50,6 +51,7 @@ export function StaleArtifactActions({
   artifactType,
   artifactId,
   artifactVersion,
+  evaluationId,
   expectedAgainst,
   activeJob,
   onUpdated,
@@ -63,7 +65,7 @@ export function StaleArtifactActions({
     setBusy('queue');
     setError(null);
     try {
-      await api.createRefreshJob(boardSlug, artifactType, artifactId);
+      await api.createRefreshJob(boardSlug, artifactType, artifactId, undefined, evaluationId, artifactVersion);
       onUpdated();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -74,12 +76,14 @@ export function StaleArtifactActions({
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!evaluationId) { setError('Reload before confirming this artifact.'); onUpdated(); return; }
     setBusy('confirm');
     setError(null);
     try {
       const trimmedNote = note.trim();
       await api.confirmArtifact(boardSlug, artifactType, artifactId, {
         artifactVersion,
+        evaluationId,
         expectedAgainst,
         ...(trimmedNote ? { note: trimmedNote } : {}),
       });

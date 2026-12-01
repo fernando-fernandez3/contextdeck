@@ -1,3 +1,4 @@
+import { processCaptureQueue, exportPortableSnapshot, EXTERNAL_SURFACES } from '@contextdeck/core';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -381,6 +382,13 @@ export function createApp(options: AppOptions): {
   let initPollTimer: ReturnType<typeof setInterval> | null = null;
   let closed = false;
   const shutdownController = new AbortController();
+  let captureWork: Promise<unknown> | null = null;
+  const captureTimer = setInterval(() => {
+    if (!captureWork && !shutdownController.signal.aborted) {
+      captureWork = processCaptureQueue(store, { env, homeDir }).catch(() => {}).finally(() => { captureWork = null; });
+    }
+  }, 5000);
+  captureTimer.unref();
   const pendingBackgroundTasks = new Set<Promise<unknown>>();
   const activeDispatches = new Map<string, { controller: AbortController; promise: Promise<void> }>();
   const activeBoardSyncs = new Map<string, Promise<void>>();
@@ -427,11 +435,17 @@ export function createApp(options: AppOptions): {
     return promise;
   };
 
+  const deferredBackfills = new Map<string, { revision: number; reason: string }>();
   const scheduleTrustedAutoBackfill = (boardSlug: string, revision: number, reason: string) => {
     if (closed) return;
     const prev = scheduledBackfillRevisions.get(boardSlug) ?? 0;
     const inFlight = inFlightBackfillRevisions.get(boardSlug) ?? 0;
     if (revision <= prev || revision <= inFlight) return;
+    if (inFlight) {
+      const deferred = deferredBackfills.get(boardSlug);
+      if (!deferred || deferred.revision < revision) deferredBackfills.set(boardSlug, { revision, reason });
+      return;
+    }
     inFlightBackfillRevisions.set(boardSlug, revision);
     const task = (async () => {
       try {
@@ -467,6 +481,9 @@ export function createApp(options: AppOptions): {
       } finally {
         if (inFlightBackfillRevisions.get(boardSlug) === revision) {
           inFlightBackfillRevisions.delete(boardSlug);
+          const deferred = deferredBackfills.get(boardSlug);
+          deferredBackfills.delete(boardSlug);
+          if (deferred) scheduleTrustedAutoBackfill(boardSlug, deferred.revision, deferred.reason);
         }
       }
     })().catch(() => {});
@@ -1124,7 +1141,7 @@ export function createApp(options: AppOptions): {
         `Live context mirror "${mirrorRelPath}" inside "${trusted.projectRoot}" does not match this workspace's latest revision (expected "${slug}" / workspace "${expectedWorkspaceTag}" >= r${snap.config.revision}).`,
       );
     }
-    const res = await installAutoSyncHooks(trusted.projectRoot, slug, mirrorRelPath);
+    const res = await installAutoSyncHooks(trusted.projectRoot, slug, mirrorRelPath, { env, homeDir });
     return c.json({ projectPath: trusted.projectRoot, ...res });
   });
 
@@ -1204,6 +1221,30 @@ export function createApp(options: AppOptions): {
     return c.json({ deleted: true });
   });
 
+  app.post('/api/boards/:slug/jobs/:id/retry', async c => c.json(await store.retryJob(validateBoardSlug(c.req.param('slug')), c.req.param('id'))));
+  app.get('/api/surfaces', c => c.json(EXTERNAL_SURFACES));
+  app.get('/api/boards/:slug/export', async c => {
+    const snapshot = await store.getSnapshot(validateBoardSlug(c.req.param('slug')));
+    c.header('Content-Disposition', `attachment; filename="${snapshot.config.slug}.html"`);
+    return c.html(exportPortableSnapshot(snapshot));
+  });
+  app.get('/api/boards/:slug/coverage', async c => c.json(await store.getCoverageNotices(validateBoardSlug(c.req.param('slug')))));
+  app.post('/api/boards/:slug/coverage/:id', async c => {
+    const input = parseBodyStrict(z.object({ artifactType: z.enum(['diagram', 'media', 'quiz']), evaluationId: z.string().regex(/^[a-f0-9]{64}$/), scopeTags: z.array(z.string().max(100)).max(50).nullable().optional() }).strict(), await readByteCountedJson(c));
+    await store.acknowledgeCoverage(validateBoardSlug(c.req.param('slug')), input.artifactType, c.req.param('id'), input.evaluationId, input.scopeTags);
+    return c.json({ confirmed: true });
+  });
+  app.post('/api/boards/:slug/capture', async c => {
+    const input = parseBodyStrict(z.object({ requestId: z.string(), text: z.string().max(16000) }).strict(), await readByteCountedJson(c));
+    const result = await store.ingestHumanText(validateBoardSlug(c.req.param('slug')), input.requestId, input.text);
+    return c.json(result);
+  });
+  app.get('/api/boards/:slug/questions', async c => c.json(await store.listOpenQuestions(validateBoardSlug(c.req.param('slug')))));
+  app.post('/api/boards/:slug/questions/:id/resolve', async c => {
+    const input = parseBodyStrict(z.object({ expectedVersion: z.number().int().min(1), decisionId: z.string() }).strict(), await readByteCountedJson(c));
+    return c.json(await store.resolveOpenQuestion(validateBoardSlug(c.req.param('slug')), c.req.param('id'), input.expectedVersion, input.decisionId));
+  });
+
   // Decisions
   app.post('/api/boards/:slug/decisions', async (c) => {
     const slug = validateBoardSlug(c.req.param('slug'));
@@ -1214,6 +1255,15 @@ export function createApp(options: AppOptions): {
     const decision = await store.recordDecision(slug, input, actor ?? { type: 'human', label: 'web-ui' });
     broadcast('board.changed', slug);
     return c.json(decision, 201);
+  });
+
+  app.post('/api/boards/:slug/decisions/:id/undo', async c => {
+    const slug = validateBoardSlug(c.req.param('slug'));
+    const id = validateEntityId(c.req.param('id'), 'decisionId');
+    const input = parseBodyStrict(z.object({ expectedVersion: z.number().int().min(1) }).strict(), await readByteCountedJson(c));
+    const decision = await store.undoDecision(slug, id, input.expectedVersion, { type: 'human', label: 'web-ui' });
+    broadcast('board.changed', slug);
+    return c.json(decision);
   });
 
   app.patch('/api/boards/:slug/decisions/:id', async (c) => {
@@ -1605,6 +1655,7 @@ export function createApp(options: AppOptions): {
     const cursor = await store.ackReaderCursor(slug, body.revision, {
       readerId: body.readerId,
       reviewedAt: body.reviewedAt,
+      historyIdentity: body.historyIdentity,
     });
     const catchUp = await store.getCatchUp(slug, { readerId: body.readerId });
     return c.json({ cursor, catchUp });
@@ -1984,6 +2035,8 @@ export function createApp(options: AppOptions): {
     close: async () => {
       closed = true;
       shutdownController.abort();
+      clearInterval(captureTimer);
+      if (captureWork) await captureWork;
       for (const entry of activeDispatches.values()) {
         entry.controller.abort();
       }

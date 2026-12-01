@@ -21,10 +21,10 @@ async function fixture(externalRef?: string, verification: 'bound' | 'foreign' |
   await fs.mkdir(project);
   const log = path.join(root, 'calls.jsonl');
   const binary = path.join(root, 'recording-fake');
-  await fs.writeFile(binary, `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2))+'\\n');process.stdin.resume();process.stdin.on('end',()=>process.stdout.write('Fixture completed'));`, { mode: 0o700 });
+  await fs.writeFile(binary, `#!${process.execPath}\nif (process.argv.includes('--version')) { process.stdout.write('codex-cli 0.164.0'); process.exit(0); }\nrequire('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2))+'\\n');process.stdin.resume();process.stdin.on('end',()=>process.stdout.write('Fixture completed'));`, { mode: 0o700 });
   await fs.writeFile(path.join(env.CONTEXTDECK_HOME, 'runners.yaml'), JSON.stringify({ enabled: true, runners: {
-    codex: { binary, allowChangeRequest: true },
-    'claude-code': { binary, allowChangeRequest: true },
+    codex: { binary, allowChangeRequest: true, modes: { question: { model: 'fixture-model' }, change_request: { model: 'fixture-model' }, session_sync: { model: 'fixture-model' } } },
+    'claude-code': { binary, allowChangeRequest: true, modes: { question: { model: 'fixture-model' }, change_request: { model: 'fixture-model' }, session_sync: { model: 'fixture-model' } } },
   } }));
   await trustRunnerConfig({ env, homeDir: home });
   const store = new ContextDeckStore({ deckDir: path.join(project, '.contextdeck'), projectRoot: project, env, homeDir: home });

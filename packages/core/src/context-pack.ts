@@ -56,6 +56,7 @@ function buildUpdateProtocolBlock(revision: number): string {
   const lines: string[] = [
     '---',
     '## How to Sync Back Updates (Web / Non-MCP Chats)',
+    'Accepted replacements must include `expectedSupersedesVersion` from the displayed target decision. Reload if the target changes.',
     'When we reach new decisions, finish tasks, or update diagrams in this chat, output a fenced `json` block matching this schema so I can paste it straight into ContextDeck (include `"baseRevision"` if updating `"brief"`):',
     '```json',
     JSON.stringify(
@@ -146,7 +147,7 @@ export function generateContextPack(
       for (const d of acceptedDecisions) {
         const title = capSingleLine(d.title, MAX_TITLE_CHARS);
         const summary = d.summary ? `: ${capSingleLine(d.summary, MAX_SUMMARY_CHARS)}` : '';
-        lines.push(`- **${d.id} — ${title}**${summary}`);
+        lines.push(`- **${d.id} — ${title}** (version ${d.version ?? 1})${summary}`);
       }
     }
     if (proposedDecisions.length > 0) {
@@ -154,7 +155,7 @@ export function generateContextPack(
       for (const d of proposedDecisions) {
         const title = capSingleLine(d.title, MAX_TITLE_CHARS);
         const summary = d.summary ? `: ${capSingleLine(d.summary, MAX_SUMMARY_CHARS)}` : '';
-        lines.push(`- **${d.id} — ${title}**${summary}`);
+        lines.push(`- **${d.id} — ${title}** (version ${d.version ?? 1})${summary}`);
       }
     }
     if (supersededDecisions.length > 0) {

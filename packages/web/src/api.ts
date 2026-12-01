@@ -141,7 +141,7 @@ export const api = {
   getCatchUp: (slug: string) =>
     req<CatchUpReport>(`/api/boards/${encodeURIComponent(slug)}/catchup`),
 
-  ackCatchUp: (slug: string, revision: number, reviewedAt?: string) =>
+  ackCatchUp: (slug: string, revision: number, reviewedAt?: string, historyIdentity?: string) =>
     req<{ cursor: { lastReviewedRevision: number; lastReviewedAt: string }; catchUp: CatchUpReport }>(
       `/api/boards/${encodeURIComponent(slug)}/reader/ack`,
       {
@@ -150,6 +150,7 @@ export const api = {
         body: JSON.stringify({
           revision,
           ...(reviewedAt ? { reviewedAt } : {}),
+          ...(historyIdentity ? { historyIdentity } : {}),
         }),
       },
     ),
@@ -213,18 +214,29 @@ export const api = {
       { method: 'DELETE' },
     ),
 
-  recordDecision: (slug: string, input: Partial<Decision> & { title: string }) =>
+  recordDecision: (slug: string, input: Partial<Decision> & { title: string; expectedSupersedesVersion?: number }) =>
     req<Decision>(`/api/boards/${encodeURIComponent(slug)}/decisions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),
     }),
 
-  updateDecision: (slug: string, id: string, patch: Partial<Decision>) =>
+  updateDecision: (slug: string, id: string, patch: Partial<Decision> & { expectedVersion?: number; expectedSupersedesVersion?: number }) =>
     req<Decision>(`/api/boards/${encodeURIComponent(slug)}/decisions/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
+    }),
+
+  ingestHumanText: (slug: string, text: string, requestId: string) => req(`/api/boards/${encodeURIComponent(slug)}/capture`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, requestId }) }),
+  getCoverage: (slug: string) => req<Array<{ artifactType: 'diagram' | 'media' | 'quiz'; artifactId: string; title: string; artifactVersion: number; evaluationId: string; state: 'needs_review' | 'outdated'; decisionIds: string[]; scopeTags: string[] | null }>>(`/api/boards/${encodeURIComponent(slug)}/coverage`),
+  acknowledgeCoverage: (slug: string, artifactId: string, artifactType: string, evaluationId: string, scopeTags?: string[] | null) => req(`/api/boards/${encodeURIComponent(slug)}/coverage/${encodeURIComponent(artifactId)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ artifactType, evaluationId, ...(scopeTags !== undefined ? { scopeTags } : {}) }) }),
+  getOpenQuestions: (slug: string) => req<Array<{ id: string; title: string; status: string; version: number; resolutionDecisionId: string | null }>>(`/api/boards/${encodeURIComponent(slug)}/questions`),
+  resolveOpenQuestion: (slug: string, id: string, expectedVersion: number, decisionId: string) => req(`/api/boards/${encodeURIComponent(slug)}/questions/${encodeURIComponent(id)}/resolve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedVersion, decisionId }) }),
+
+  undoDecision: (slug: string, id: string, expectedVersion: number) =>
+    req<Decision>(`/api/boards/${encodeURIComponent(slug)}/decisions/${encodeURIComponent(id)}/undo`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expectedVersion }),
     }),
 
   createTask: (slug: string, input: Partial<Task> & { title: string }) =>
@@ -322,6 +334,7 @@ export const api = {
     id: string,
     payload: {
       artifactVersion: number;
+      evaluationId: string;
       expectedAgainst: Record<string, string>;
       note?: string;
     },
@@ -333,17 +346,22 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           artifactVersion: payload.artifactVersion,
+          evaluationId: payload.evaluationId,
           expectedAgainst: payload.expectedAgainst,
           ...(payload.note ? { note: payload.note } : {}),
         }),
       },
     ),
 
+  retryJob: (slug: string, id: string) => req(`/api/boards/${encodeURIComponent(slug)}/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
+
   createRefreshJob: (
     slug: string,
     artifactType: RefreshJobArtifactType,
     artifactId: string,
     reason?: string,
+    evaluationId?: string,
+    expectedVersion?: number,
   ) =>
     req<{ job: RefreshJob; deduplicated: boolean }>(
       `/api/boards/${encodeURIComponent(slug)}/jobs`,
@@ -353,6 +371,8 @@ export const api = {
         body: JSON.stringify({
           artifactType,
           artifactId,
+          ...(evaluationId ? { evaluationId } : {}),
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
           ...(reason ? { reason } : {}),
         }),
       },
@@ -426,7 +446,7 @@ export const api = {
 
   updateBoardConfig: (
     slug: string,
-    patch: Partial<Pick<BoardConfig, 'title' | 'description' | 'projectPath' | 'autoBackfill'>>,
+    patch: Partial<Pick<BoardConfig, 'title' | 'description' | 'projectPath' | 'autoBackfill' | 'automaticallyAcceptCapturedDecisions'>>,
   ) =>
     req<BoardConfig>(`/api/boards/${encodeURIComponent(slug)}/config`, {
       method: 'PATCH',

@@ -56,7 +56,7 @@ export function StatusBadge({ status, label }: { status: string; label?: string 
       </span>
     );
   }
-  if (key === 'superseded' || key === 'deprecated') {
+  if (key === 'superseded' || key === 'deprecated' || key === 'rejected') {
     return (
       <span className="inline-flex items-center px-2 py-0.5 text-[11px] font-medium rounded-md border border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)] line-through">
         {text}

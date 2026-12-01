@@ -1023,14 +1023,14 @@ describe('E2 Server & MCP security (reproducing Bugs 2, 3, 4, 7-media, 8 + D5/D6
 
       const resA = await postDecision({ title: 'Decision A' });
       expect(resA.status).toBe(201);
-      const decA = (await resA.json()) as { id: string };
+      const decA = (await resA.json()) as { id: string; version?: number };
 
-      const resB = await postDecision({ title: 'Decision B', supersedes: decA.id });
+      const resB = await postDecision({ title: 'Decision B', supersedes: decA.id, expectedSupersedesVersion: decA.version ?? 1 });
       expect(resB.status).toBe(201);
       const decB = (await resB.json()) as { id: string };
 
       // Second decision trying to supersede A via REST POST must return 400 VALIDATION_ERROR
-      const resC = await postDecision({ title: 'Decision C', supersedes: decA.id });
+      const resC = await postDecision({ title: 'Decision C', supersedes: decA.id, expectedSupersedesVersion: decA.version ?? 1 });
       expect(resC.status).toBe(400);
       const errBody = (await resC.json()) as { code?: string; error?: string };
       expect(errBody.code).toBe('VALIDATION_ERROR');
@@ -1048,12 +1048,13 @@ describe('E2 Server & MCP security (reproducing Bugs 2, 3, 4, 7-media, 8 + D5/D6
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ supersedes: decA.id }),
+          body: JSON.stringify({ supersedes: decA.id, expectedVersion: 1, expectedSupersedesVersion: (await store.listDecisions('demo')).find(d => d.id === decA.id)!.version }),
         },
       );
       expect(resPatch.status).toBe(400);
       const patchErr = (await resPatch.json()) as { code?: string; error?: string };
       expect(patchErr.code).toBe('VALIDATION_ERROR');
+      expect(patchErr.error).toContain(`already superseded by ${decB.id}`);
 
       // MCP decision_record must surface it as a tool error
       const mcpRes = await app.request('http://127.0.0.1:4310/mcp', {
@@ -1069,7 +1070,7 @@ describe('E2 Server & MCP security (reproducing Bugs 2, 3, 4, 7-media, 8 + D5/D6
           method: 'tools/call',
           params: {
             name: 'decision_record',
-            arguments: { board: 'demo', title: 'Decision MCP', supersedes: decA.id },
+            arguments: { board: 'demo', title: 'Decision MCP', supersedes: decA.id, expectedSupersedesVersion: decA.version ?? 1 },
           },
         }),
       });

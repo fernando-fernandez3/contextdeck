@@ -14,3 +14,17 @@ export * from './catchup.js';
 export * from './context-pack.js';
 export * from './store.js';
 export * from './demo.js';
+export * from './decision-domain.js';
+export * from './local-projects.js';
+export * from './capture-domain.js';
+export * from './capture-io.js';
+export * from './native-policy.js';
+export * from './native-config.js';
+export * from './native-runner.js';
+export * from './native-boundary.js';
+export * from './coverage.js';
+export * from './surfaces.js';
+export * from './daemon.js';
+
+export * from './native-auth.js';
+export * from './native-placement.js';

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  processCaptureQueue,
   ConflictError,
   ContextDeckStore,
   CorruptDataError,
@@ -82,7 +83,7 @@ export interface RunWorkerOnceResult {
   processed: boolean;
   boardSlug?: string;
   jobId?: string;
-  status?: 'done' | 'failed';
+  status?: 'done' | 'failed' | 'blocked';
   message?: string;
 }
 
@@ -104,19 +105,30 @@ export async function runWorkerOnce(
     env?: NodeJS.ProcessEnv;
     homeDir?: string;
     renewIntervalMs?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<RunWorkerOnceResult> {
   const env = options.env ?? process.env;
   const workerName = options.workerName ?? `cdeck-worker:${os.hostname()}`;
   const renewIntervalMs = options.renewIntervalMs ?? 5 * 60 * 1000;
 
-  // D18: Load and verify trust hash of user-local ~/.contextdeck/worker.yaml ONLY
-  const loaded = await loadWorkerConfig({ env, homeDir: options.homeDir });
-  await assertWorkerConfigTrusted(loaded);
+  await processCaptureQueue(store, { env, homeDir: options.homeDir });
 
+  // D18: Load and verify trust hash of user-local ~/.contextdeck/worker.yaml ONLY
   const boards = options.boardSlug
     ? [await store.readBoardConfig(options.boardSlug)]
     : await store.listBoards();
+  let loaded: Awaited<ReturnType<typeof loadWorkerConfig>>;
+  try {
+    loaded = await loadWorkerConfig({ env, homeDir: options.homeDir });
+    await assertWorkerConfigTrusted(loaded);
+  } catch (error) {
+    // Preserve the trust failure, but make queued work visibly actionable.
+    for (const board of boards) for (const job of await store.listJobs(board.slug)) {
+      if (job.status === 'queued') await store.blockJob(board.slug, job.id, 'Needs setup: configure and trust a user-local worker handler, then retry.');
+    }
+    throw error;
+  }
 
   const nowMs = Date.now();
   let claimed: ClaimedRefreshJob | null = null;
@@ -129,7 +141,10 @@ export async function runWorkerOnce(
     for (const job of jobs) {
       if (!isJobClaimableNow(job, nowMs)) continue;
       const resolved = resolveHandlerForJob(loaded.config, job);
-      if (!resolved) continue;
+      if (!resolved) {
+        await store.blockJob(board.slug, job.id, 'No trusted handler. Configure cdeck worker starter or worker.yaml, trust it, then retry.');
+        continue;
+      }
       try {
         const attempt = await store.claimJob(
           board.slug,
@@ -162,7 +177,7 @@ export async function runWorkerOnce(
       await store.completeJob(
         chosen!.slug,
         claimed!.id,
-        { leaseToken, status: 'failed', error: errorMessage.slice(0, 1500) },
+        { leaseToken, status: errorMessage.startsWith('Needs setup:') ? 'blocked' : 'failed', error: errorMessage.slice(0, 1500) },
         workerActor,
       );
     } catch (err) {
@@ -178,6 +193,10 @@ export async function runWorkerOnce(
   // setup failure fails the job cleanly and cleans up temp dir/timer without wedging it.
   let jobDir: string | null = null;
   let renewTimer: ReturnType<typeof setInterval> | null = null;
+  const abortController = new AbortController();
+  const abort = () => abortController.abort();
+  options.signal?.addEventListener('abort', abort, { once: true });
+  if (options.signal?.aborted) abort();
 
   try {
     let jobFile: string;
@@ -226,7 +245,6 @@ export async function runWorkerOnce(
     }
 
     // Periodic lease renewal for long-running handlers; stop handler immediately if renewal fails (H6)
-    const abortController = new AbortController();
     let leaseRenewalError: unknown = null;
     let renewInFlight = false;
     renewTimer = setInterval(() => {
@@ -236,7 +254,8 @@ export async function runWorkerOnce(
         .renewJob(chosen!.slug, claimed!.id, { leaseToken }, workerActor)
         .catch((err) => {
           leaseRenewalError = err;
-          if (renewTimer) clearInterval(renewTimer);
+          options.signal?.removeEventListener('abort', abort);
+    if (renewTimer) clearInterval(renewTimer);
           abortController.abort();
         })
         .finally(() => {
@@ -246,7 +265,7 @@ export async function runWorkerOnce(
     renewTimer.unref();
 
     const childEnv: NodeJS.ProcessEnv = {
-      ...env,
+      ...Object.fromEntries(['HOME', 'PATH', 'TMPDIR', 'CONTEXTDECK_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'CONTEXTDECK_TEST_ROOT', 'NODE_OPTIONS'].filter(key => env[key] !== undefined && (key !== 'NODE_OPTIONS' || env.CONTEXTDECK_TEST_ROOT)).map(key => [key, env[key]])),
       ...(chosen.handler.env ?? {}),
       CONTEXTDECK_JOB_FILE: jobFile,
       CONTEXTDECK_JOB_ID: claimed.id,
@@ -298,7 +317,7 @@ export async function runWorkerOnce(
     try {
       execRes = await executeHandlerSpawn({
         argv: [resolvedCmd, ...handlerArgs],
-        cwd: chosen.handler.cwd ?? store.projectRoot ?? process.cwd(),
+        cwd: chosen.handler.cwd ?? jobDir!,
         env: childEnv,
         timeoutSec: chosen.handler.timeoutSec,
         signal: abortController.signal,
@@ -335,7 +354,7 @@ export async function runWorkerOnce(
     }
 
     const latestJob = await store.getJob(chosen.slug, claimed.id);
-    if (latestJob && (latestJob.status === 'done' || latestJob.status === 'failed')) {
+    if (latestJob && (latestJob.status === 'done' || latestJob.status === 'failed' || latestJob.status === 'blocked')) {
       return {
         processed: true,
         boardSlug: chosen.slug,
@@ -358,7 +377,7 @@ export async function runWorkerOnce(
         processed: true,
         boardSlug: chosen.slug,
         jobId: claimed.id,
-        status: 'failed',
+        status: errDetail.startsWith('Needs setup:') ? 'blocked' : 'failed',
         message: errDetail.slice(0, 1500),
       };
     }
@@ -403,6 +422,7 @@ export async function runWorkerOnce(
       };
     }
   } finally {
+    options.signal?.removeEventListener('abort', abort);
     if (renewTimer) clearInterval(renewTimer);
     if (jobDir) {
       await fs.rm(jobDir, { recursive: true, force: true }).catch(() => {});

@@ -445,7 +445,7 @@ describe('v4 visual studio + v0.2 backend integration', () => {
         {
           method: 'PATCH',
           headers: authJson,
-          body: JSON.stringify({ status: 'accepted', summary: 'Accepted via PATCH' }),
+          body: JSON.stringify({ status: 'accepted', summary: 'Accepted via PATCH', expectedVersion: dec.version ?? 1 }),
         },
       );
       expect(patchDec.status).toBe(200);

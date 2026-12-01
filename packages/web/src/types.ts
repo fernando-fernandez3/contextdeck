@@ -15,6 +15,7 @@ export interface BoardConfig {
   revision: number;
   projectPath?: string;
   autoBackfill?: boolean;
+  automaticallyAcceptCapturedDecisions?: boolean;
   lenses: LensConfig[];
   parentBoard?: string | null;
   paths?: string[];
@@ -44,9 +45,12 @@ export interface Session {
   updatedAt: string;
 }
 
-export type DecisionStatus = 'proposed' | 'accepted' | 'superseded' | 'deprecated';
+export type DecisionStatus = 'proposed' | 'accepted' | 'superseded' | 'deprecated' | 'rejected';
 
 export interface Decision {
+  conflictsWith?: string[];
+  provenance?: { harness: string; sourceSession: string; evidence: Array<{ messageId: string; role: string; origin: string }> };
+  version?: number;
   id: string;
   title: string;
   status: DecisionStatus;
@@ -183,9 +187,10 @@ export interface MediaArtifact {
 }
 
 export type RefreshJobArtifactType = 'diagram' | 'media' | 'quiz';
-export type RefreshJobStatus = 'queued' | 'claimed' | 'done' | 'failed';
+export type RefreshJobStatus = 'queued' | 'claimed' | 'done' | 'failed' | 'blocked';
 
 export interface RefreshJob {
+  blockedReason?: string;
   id: string;
   kind: 'refresh';
   artifactType: RefreshJobArtifactType;
@@ -228,6 +233,7 @@ export interface BoardEvent {
 }
 
 export interface StaleArtifactNotice {
+  evaluationId?: string;
   artifactType: 'diagram' | 'media' | 'quiz' | 'task';
   artifactId: string;
   title: string;
@@ -260,6 +266,8 @@ export interface DriftedSessionNotice {
 }
 
 export interface CatchUpDecisionChange {
+  provenance?: Decision['provenance'];
+  conflictsWith?: string[];
   decisionId: string;
   title: string;
   status: DecisionStatus;
@@ -272,6 +280,7 @@ export interface CatchUpDecisionChange {
 }
 
 export interface CatchUpStaleArtifact {
+  evaluationId?: string;
   artifactType: RefreshJobArtifactType;
   artifactId: string;
   title: string;
@@ -309,6 +318,7 @@ export interface CatchUpOtherChange {
 }
 
 export interface CatchUpReport {
+  historyIdentity?: string;
   fromRevision: number;
   toRevision: number;
   lastReviewedAt: string | null;

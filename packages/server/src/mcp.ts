@@ -340,7 +340,7 @@ export function createContextDeckMcpServer(
     {
       title: 'Record Architectural / Project Decision',
       description:
-        'Record a new decision on the board. If `supersedes` is provided, the older decision is marked superseded and all dependent diagrams/videos/quizzes are automatically flagged stale.',
+        'Record a new decision on the board. If an accepted decision provides `supersedes`, the older decision is marked superseded and all dependent diagrams/videos/quizzes are automatically flagged stale.',
       inputSchema: z
         .object({
           board: BoardSlugSchema.optional(),
@@ -349,6 +349,7 @@ export function createContextDeckMcpServer(
           rationale: z.string().max(MCP_MAX_TEXT_CHARS).optional(),
           status: DecisionStatusSchema.optional(),
           supersedes: EntityIdSchema.nullable().optional(),
+          expectedSupersedesVersion: z.number().int().min(1).optional().describe('Required observed target version when recording an accepted supersession'),
           sessionId: EntityIdSchema.nullable().optional(),
           harness: z.string().max(100).optional(),
           tags: z.array(z.string().max(100)).max(50).optional(),
@@ -674,12 +675,11 @@ export function createContextDeckMcpServer(
             .number()
             .int()
             .min(1)
-            .optional()
-            .describe('Optional displayed artifact version; conflicts if artifact changed'),
+            .describe('Required displayed artifact version; conflicts if artifact changed'),
           expectedAgainst: z
             .record(EntityIdSchema, EntityIdSchema)
-            .optional()
-            .describe('Optional map of staleDecisionId -> expected replacement decisionId'),
+            .describe('Required displayed map of staleDecisionId -> replacement decisionId'),
+          evaluationId: z.string().regex(/^[a-f0-9]{64}$/).describe('Required displayed evaluationId from board snapshot or catch-up'),
           harness: z.string().max(100).optional(),
           sessionId: EntityIdSchema.optional(),
         })
@@ -693,6 +693,7 @@ export function createContextDeckMcpServer(
       decisionIds,
       artifactVersion,
       expectedAgainst,
+      evaluationId,
       harness,
       sessionId,
     }) => {
@@ -702,7 +703,7 @@ export function createContextDeckMcpServer(
         slug,
         artifactType,
         artifactId,
-        { note, decisionIds, artifactVersion, expectedAgainst },
+        { note, decisionIds, artifactVersion, expectedAgainst, evaluationId },
         {
           type: 'agent',
           harness: harness ?? 'mcp',
@@ -853,14 +854,14 @@ export function createContextDeckMcpServer(
     {
       title: 'Complete Refresh Job',
       description:
-        'Mark a claimed refresh job done (or failed). Marking done strictly requires that the target artifact has a new version (> baseVersion) created by the active claim.',
+        'Mark a claimed refresh job done, failed, or blocked pending dependency setup. Marking done strictly requires that the target artifact has a new version (> baseVersion) created by the active claim.',
       inputSchema: z
         .object({
           board: BoardSlugSchema.optional(),
           sessionId: EntityIdSchema.optional(),
           jobId: EntityIdSchema,
           leaseToken: z.string().min(1).max(128),
-          status: z.enum(['done', 'failed']).optional(),
+          status: z.enum(['done', 'failed', 'blocked']).optional(),
           artifactVersion: z.number().int().min(1).optional(),
           summary: z.string().max(2000).optional(),
           error: z.string().max(2000).optional(),
