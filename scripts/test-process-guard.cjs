@@ -7,7 +7,7 @@ const root = process.env.CONTEXTDECK_TEST_ROOT;
 if (!root || !path.isAbsolute(root)) throw new Error('Test process guard requires an isolated root');
 const guardPath = __filename;
 const canonical = value => { try { return fs.realpathSync(value); } catch { return null; } };
-const allowed = new Set([process.execPath, '/usr/bin/git', '/usr/bin/ps', '/usr/bin/mkfifo', '/usr/bin/python3', path.join(root, 'bin/pnpm')].map(canonical).filter(Boolean));
+const allowed = new Set([process.execPath, '/usr/bin/git', '/usr/bin/ps', '/bin/ps', '/usr/bin/mkfifo', '/usr/bin/python3', path.join(root, 'bin/pnpm')].map(canonical).filter(Boolean));
 function check(command, args = [], options = {}) {
   if (options.shell) throw new Error('Test isolation blocked shell execution');
   const name = path.basename(String(command));
