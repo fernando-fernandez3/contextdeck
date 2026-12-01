@@ -30,10 +30,11 @@ export async function writeSubscriptionFile(file: string, value: unknown): Promi
   const data = JSON.stringify(value) + '\n';
   if (Buffer.byteLength(data) > 65536) throw new SecurityError('Subscription record is oversized.');
   const temporary = `${file}.${randomUUID()}.tmp`, handle = await fs.open(temporary, 'wx', 0o600);
+  let closed = false;
   try {
-    await handle.writeFile(data); await handle.sync(); await handle.close();
+    await handle.writeFile(data); await handle.sync(); await handle.close(); closed = true;
     await fs.rename(temporary, file);
     const directory = await fs.open(path.dirname(file), constants.O_RDONLY);
     try { await directory.sync(); } finally { await directory.close(); }
-  } finally { await handle.close(); await fs.rm(temporary, { force: true }); }
+  } finally { if (!closed) await handle.close(); await fs.rm(temporary, { force: true }); }
 }
