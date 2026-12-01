@@ -37,6 +37,7 @@
   "dependencies": {
     "@contextdeck/core": "workspace:*",
     "@contextdeck/server": "workspace:*",
+    "@resvg/resvg-js": "2.6.2",
     "commander": "^14.0.0",
     "smol-toml": "^1.9.1"
   },

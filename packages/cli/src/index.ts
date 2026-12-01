@@ -1169,7 +1169,7 @@ workerCmd.command('starter').description('Write packaged starter handler configu
   }
   await fs.mkdir(paths.homeDir, { recursive: true, mode: 0o700 });
   await atomicWriteFile(paths.configPath, JSON.stringify(config, null, 2) + '\n', 0o600);
-  console.log('Starter handlers configured. Review worker.yaml, then run cdeck worker trust. Video needs ffmpeg and a loopback narration server.');
+  console.log('Starter handlers configured. Review worker.yaml, then run cdeck worker trust. Video needs ffmpeg; narration uses macOS speech on Mac or a configured loopback speech server.');
 });
 program.command('starter-handler <kind>').description('Run a packaged handler under an active worker claim').action(async kind => runStarterHandler(kind));
 program.command('starter').description('Create a runnable quiz and queue a local narrated video').option('--dir <path>').option('--board <slug>').action(async opts => {

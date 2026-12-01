@@ -52,7 +52,7 @@ cdeck starter --dir /absolute/project
 cdeck worker --once --dir /absolute/project
 ```
 
-The starter quiz uses current accepted decisions and preserves attempts during refresh. The narrated slide-video handler needs `ffmpeg`, `ffprobe`, a local font, and a loopback narration endpoint. Defaults are `http://127.0.0.1:8880/v1/audio/speech`, voice `af_heart`, and DejaVu Sans. Trusted worker environment settings can set `CONTEXTDECK_NARRATION_URL`, `CONTEXTDECK_NARRATION_VOICE` and `CONTEXTDECK_VIDEO_FONT`. No remote or paid narration fallback exists. Segments are at most 500 characters. WAV format, non-silence, duration and rendered audio/video streams are validated. Narration is cached by content and settings.
+The starter quiz uses current accepted decisions and preserves attempts during refresh. The narrated slide-video handler needs `ffmpeg`, `ffprobe` and a local font. On macOS it defaults to installed `say` speech synthesis with the Samantha voice and Arial. Other systems default to the loopback narration endpoint `http://127.0.0.1:8880/v1/audio/speech`, voice `af_heart`, and DejaVu Sans. Setting `CONTEXTDECK_NARRATION_URL` selects the HTTP engine on either platform; `CONTEXTDECK_NARRATION_ENGINE` can explicitly select `http` or `macos-say`. Trusted worker environment settings can also set `CONTEXTDECK_NARRATION_VOICE` and `CONTEXTDECK_VIDEO_FONT`. Slides are rasterized from escaped text before encoding, so FFmpeg does not require the optional `drawtext` filter. No remote or paid narration fallback exists. Segments are at most 500 characters. WAV format, non-silence, duration and rendered audio/video streams are validated. Narration is cached by content and settings.
 
 ## Runner configuration and limits
 
