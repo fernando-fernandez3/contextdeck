@@ -32,7 +32,18 @@ test('continuous context at 390px: capture, persisted setting, correction, confl
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   const screenshots = process.env.CONTEXTDECK_SCREENSHOT_DIR;
   const shot = async (name: string) => { if (screenshots) { await fs.mkdir(screenshots, { recursive: true }); await page.screenshot({ path: path.join(screenshots, `continuous-${name}-390.png`), fullPage: true }); } expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true); };
-  const lens = async (id: string) => page.locator(`button[data-lens="${id}"]`).click();
+  const LENS_LABEL: Record<string, string> = {
+    brief: 'Board',
+    sessions: 'Sessions',
+    catchup: 'Catch up',
+    decisions: 'Architecture & Decisions',
+    tasks: 'Tasks',
+    media: 'Media & Mastery',
+  };
+  const lens = async (id: string) => {
+    await page.locator('button[aria-label="More actions"]').click();
+    await page.getByRole('button', { name: LENS_LABEL[id] ?? id, exact: true }).click();
+  };
   try {
     await page.goto(await start()); await expect(page.locator('header')).toBeVisible();
     await lens('sessions'); const toggle = page.getByLabel('Automatically accept captured decisions');

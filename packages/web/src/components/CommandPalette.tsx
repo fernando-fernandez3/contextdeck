@@ -35,6 +35,8 @@ interface CommandPaletteProps {
   themeId: ThemeId;
   onSelectBoard: (slug: string) => void;
   onNavigateLens: (lens: string) => void;
+  onOpenReference?: () => void;
+  onCreateBoard?: () => void;
   onInspectDecision: (decisionId: string) => void;
   onOpenPack: (mode: 'export' | 'import') => void;
   onToggleTheme: () => void;
@@ -50,6 +52,8 @@ export function CommandPalette({
   themeId,
   onSelectBoard,
   onNavigateLens,
+  onOpenReference,
+  onCreateBoard,
   onInspectDecision,
   onOpenPack,
   onToggleTheme,
@@ -67,14 +71,16 @@ export function CommandPalette({
 
   const items = useMemo<CommandItem[]>(() => {
     const out: CommandItem[] = [
-      { id: 'lens-catchup', group: 'Navigate', title: 'Go to Catch up (Unseen Changes)', shortcut: '1', icon: 'lens', run: () => onNavigateLens('catchup') },
-      { id: 'lens-brief', group: 'Navigate', title: 'Go to Brief (Depth Zoom + Architecture)', shortcut: '2', icon: 'lens', run: () => onNavigateLens('brief') },
-      { id: 'lens-sessions', group: 'Navigate', title: 'Go to Sessions & Auto-Backfill', shortcut: '3', icon: 'lens', run: () => onNavigateLens('sessions') },
-      { id: 'lens-decisions', group: 'Navigate', title: 'Go to Architecture & Decisions', shortcut: '4', icon: 'lens', run: () => onNavigateLens('decisions') },
-      { id: 'lens-tasks', group: 'Navigate', title: 'Go to Tasks (Work Board)', shortcut: '5', icon: 'task', run: () => onNavigateLens('tasks') },
-      { id: 'lens-media', group: 'Navigate', title: 'Go to Media & Mastery', shortcut: '6', icon: 'media', run: () => onNavigateLens('media') },
+      { id: 'lens-brief', group: 'Navigate', title: 'Go to Board (Architecture + Depth Brief)', shortcut: '1', icon: 'lens', run: () => onNavigateLens('brief') },
+      { id: 'lens-sessions', group: 'Navigate', title: 'Go to Sessions & Auto-Backfill', shortcut: '2', icon: 'lens', run: () => onNavigateLens('sessions') },
+      { id: 'lens-reference', group: 'Navigate', title: 'Open Reference Material Sheet', shortcut: '3', icon: 'media', run: () => (onOpenReference ? onOpenReference() : onNavigateLens('media')) },
+      { id: 'lens-catchup', group: 'Navigate', title: 'Go to Catch up (Capture & Review)', shortcut: '4', icon: 'lens', run: () => onNavigateLens('catchup') },
+      { id: 'lens-decisions', group: 'Navigate', title: 'Go to Architecture & Decisions', icon: 'lens', run: () => onNavigateLens('decisions') },
+      { id: 'lens-tasks', group: 'Navigate', title: 'Go to Tasks (Work Board)', icon: 'task', run: () => onNavigateLens('tasks') },
+      { id: 'lens-media', group: 'Navigate', title: 'Go to Media & Mastery (Full View)', icon: 'media', run: () => onNavigateLens('media') },
       { id: 'act-copy', group: 'Actions', title: 'Web Chat Bridge (Copy Context Pack)', shortcut: 'C', icon: 'action', run: () => onOpenPack('export') },
       { id: 'act-paste', group: 'Actions', title: 'Web Chat Bridge (Paste Update)', icon: 'action', run: () => onOpenPack('import') },
+      ...(onCreateBoard ? [{ id: 'act-create-board', group: 'Actions', title: 'Create New Board', icon: 'action' as const, run: onCreateBoard }] : []),
       {
         id: 'act-theme',
         group: 'Actions',

@@ -3,7 +3,6 @@ import {
   BookOpen,
   ClipboardCopy,
   Clock,
-  Compass,
   GitBranch,
   Inbox,
   Kanban,
@@ -48,19 +47,23 @@ import { Tooltip } from './components/Tooltip';
 
 const SessionsLensLazy = lazy(() => import('./components/SessionsLens'));
 
-const LENS_TABS: Array<{
-  id: string;
-  label: string;
-  shortLabel: string;
-  icon: typeof Compass;
-}> = [
-  { id: 'catchup', label: 'Catch up', shortLabel: 'Catch up', icon: Inbox },
-  { id: 'brief', label: 'Brief', shortLabel: 'Brief', icon: Compass },
-  { id: 'sessions', label: 'Sessions', shortLabel: 'Sessions', icon: GitBranch },
-  { id: 'decisions', label: 'Architecture & Decisions', shortLabel: 'Architecture', icon: Network },
-  { id: 'tasks', label: 'Tasks', shortLabel: 'Tasks', icon: Kanban },
-  { id: 'media', label: 'Media & Mastery', shortLabel: 'Media', icon: PlayCircle },
-];
+const VALID_LENSES = new Set(['brief', 'sessions', 'catchup', 'decisions', 'tasks', 'media']);
+
+function ContextDeckMark() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="3" y="4" width="14" height="10" rx="2" stroke="currentColor" strokeWidth="1.75" />
+      <path
+        d="M7 18H19C20.1 18 21 17.1 21 16V8"
+        stroke="var(--accent)"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+      />
+      <circle cx="7.5" cy="9" r="1.5" fill="var(--accent)" />
+      <path d="M11 9H14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
 
 export function App() {
   const { themeId, theme, setThemeId, toggleTheme } = useTheme();
@@ -69,12 +72,13 @@ export function App() {
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<BoardSnapshot | null>(null);
   const [catchUp, setCatchUp] = useState<CatchUpReport | null>(null);
-  const [activeLens, setActiveLens] = useState<string>('catchup');
+  const [activeLens, setActiveLens] = useState<string>('brief');
   const [globalDepth, setGlobalDepth] = useState<DepthLevel>(1);
 
   const [loading, setLoading] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
   const [authExpired, setAuthExpired] = useState(false);
+  const [sseConnected, setSseConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [seedingDemo, setSeedingDemo] = useState(false);
 
@@ -99,16 +103,14 @@ export function App() {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
-  const initialLensChosenForSlugRef = useRef<string | null>(null);
-  const userPickedLensRef = useRef<boolean>(false);
   const selectedSlugRef = useRef<string | null>(null);
   const boardLoadGenRef = useRef<number>(0);
   selectedSlugRef.current = selectedSlug;
 
   const navigateLens = useCallback((lens: string) => {
     const normalized = lens === 'board' ? 'brief' : lens;
-    const valid = LENS_TABS.some((t) => t.id === normalized) ? normalized : 'brief';
-    userPickedLensRef.current = true;
+    const valid = VALID_LENSES.has(normalized) ? normalized : 'brief';
+    setReferenceDrawerOpen(false);
     setActiveLens(valid);
   }, []);
 
@@ -122,9 +124,8 @@ export function App() {
     return () => setAuthExpiredHandler(null);
   }, []);
 
-  const loadBoard = useCallback(async (slug: string, options?: { autoPickInitialLens?: boolean }) => {
-    // P2 #20: Ignore late refresh calls for non-selected boards BEFORE bumping request generation
-    // so a stale callback from board A can never invalidate board B's in-flight load.
+  const loadBoard = useCallback(async (slug: string) => {
+    // Ignore late refresh calls for non-selected boards before bumping request generation
     if (selectedSlugRef.current !== slug) return;
     const reqGen = ++boardLoadGenRef.current;
     const isCurrentRequest = () =>
@@ -139,12 +140,6 @@ export function App() {
       setSnapshot(snap);
       setCatchUp(report);
       setError(null);
-      if (options?.autoPickInitialLens || initialLensChosenForSlugRef.current !== slug) {
-        initialLensChosenForSlugRef.current = slug;
-        if (options?.autoPickInitialLens || !userPickedLensRef.current) {
-          setActiveLens(report.hasUnseen ? 'catchup' : 'brief');
-        }
-      }
       api
         .getRunners(slug)
         .then((res) => {
@@ -188,7 +183,7 @@ export function App() {
       selectedSlugRef.current = nextSlug;
       setSelectedSlug(nextSlug);
       if (nextSlug) {
-        await loadBoard(nextSlug, { autoPickInitialLens: true });
+        await loadBoard(nextSlug);
       } else {
         setSnapshot(null);
         setCatchUp(null);
@@ -210,10 +205,11 @@ export function App() {
     void loadWorkspace();
   }, [loadWorkspace]);
 
-  // Live SSE reload on backend / CLI / MCP / file changes (wait for session cookie before subscribing!)
+  // Live SSE reload on backend / CLI / MCP / file changes (wait for session cookie before subscribing)
   useEffect(() => {
     if (!authenticated || authExpired) return;
     const es = new EventSource('/api/events');
+    const handleConnected = () => setSseConnected(true);
     const handleRefresh = () => {
       const slug = selectedSlugRef.current;
       if (slug) {
@@ -224,11 +220,15 @@ export function App() {
         .then((res) => setBoards(res.boards))
         .catch(() => {});
     };
+    es.onopen = handleConnected;
+    es.onerror = () => setSseConnected(false);
+    es.addEventListener('connected', handleConnected);
     es.addEventListener('board.changed', handleRefresh);
     es.addEventListener('board.created', handleRefresh);
     es.addEventListener('fs.changed', handleRefresh);
     return () => {
       es.close();
+      setSseConnected(false);
     };
   }, [authenticated, authExpired, loadBoard]);
 
@@ -251,7 +251,9 @@ export function App() {
     };
   }, [moreMenuOpen]);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette), Cmd+. / Cmd+, (Depth Zoom), A (Region Annotator)
+  // Global keyboard shortcuts:
+  // Cmd/Ctrl+K palette | Cmd+. / ] zoom depth IN | Cmd+, / [ zoom depth OUT
+  // 1 Board | 2 Sessions | 3 Reference Material Sheet | 4 Catch up | A Annotate Region
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -280,27 +282,37 @@ export function App() {
         return;
       }
 
-      if (
-        !isTyping &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey &&
-        e.key.toLowerCase() === 'a' &&
-        !paletteOpen &&
-        !packModal &&
-        !showNewBoard
-      ) {
+      if (isTyping || e.metaKey || e.ctrlKey || e.altKey || paletteOpen || packModal || showNewBoard) {
+        return;
+      }
+
+      if (e.key === '1') {
+        setReferenceDrawerOpen(false);
+        setActiveLens('brief');
+      } else if (e.key === '2') {
+        setReferenceDrawerOpen(false);
+        setActiveLens('sessions');
+      } else if (e.key === '3') {
+        setReferenceDrawerOpen((v) => !v);
+      } else if (e.key === '4') {
+        setReferenceDrawerOpen(false);
+        setActiveLens('catchup');
+      } else if (e.key === ']') {
+        e.preventDefault();
+        setGlobalDepth((d) => Math.min(3, d + 1) as DepthLevel);
+      } else if (e.key === '[') {
+        e.preventDefault();
+        setGlobalDepth((d) => Math.max(1, d - 1) as DepthLevel);
+      } else if (e.key.toLowerCase() === 'a' && snapshot) {
         e.preventDefault();
         setRegionMode((v) => !v);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [paletteOpen, packModal, showNewBoard]);
+  }, [paletteOpen, packModal, showNewBoard, snapshot]);
 
   const handleSelectBoard = (slug: string) => {
-    // P2 #20 / Round 7 P2: Update active slug ref immediately & close ALL board-scoped overlays,
-    // drawers, decision inspections, and drafts before loading target board.
     selectedSlugRef.current = slug;
     setSelectedSlug(slug);
     setRegionMode(false);
@@ -313,9 +325,7 @@ export function App() {
     setHistoryOpen(false);
     setSnapshot((prev) => (prev?.config.slug === slug ? prev : null));
     setCatchUp(null);
-    initialLensChosenForSlugRef.current = null;
-    userPickedLensRef.current = false;
-    void loadBoard(slug, { autoPickInitialLens: true });
+    void loadBoard(slug);
   };
 
   const handleCreateBoard = async (e: React.FormEvent) => {
@@ -347,11 +357,9 @@ export function App() {
       const snap = await api.seedDemo();
       const { boards: updatedBoards } = await api.listBoards();
       setBoards(updatedBoards);
-      // Round 2 P2 #8: Keep selectedSlugRef synchronized before awaiting loadBoard so the stale-board guard keeps the result.
       selectedSlugRef.current = snap.config.slug;
       setSelectedSlug(snap.config.slug);
-      initialLensChosenForSlugRef.current = null;
-      await loadBoard(snap.config.slug, { autoPickInitialLens: true });
+      await loadBoard(snap.config.slug);
     } finally {
       setSeedingDemo(false);
     }
@@ -368,7 +376,9 @@ export function App() {
     setNotesDrawerOpen(true);
   };
 
-  const annotationsCount = snapshot?.annotations?.length ?? 0;
+  const behindSessions = snapshot?.drift.driftedSessions.length ?? 0;
+  const staleArtifacts = snapshot?.drift.staleArtifacts.length ?? 0;
+  const totalDrift = behindSessions + staleArtifacts;
   const runningAnnotations = (snapshot?.annotations ?? []).filter((a) => a.status === 'running').length;
   const unseenCount = catchUp?.unseenCount ?? 0;
 
@@ -394,169 +404,275 @@ export function App() {
   }
 
   return (
-    <div className="cd-app-shell min-h-screen flex flex-col max-w-full overflow-x-clip">
-      {/* Top Studio Header */}
-      <header className="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--surface)]">
-        <div className="max-w-[1480px] mx-auto px-3 sm:px-5 h-13 flex items-center justify-between gap-2 min-w-0">
-          {/* Left: Brand + Board Tree Selector + Unseen Badge */}
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="flex items-center gap-2 shrink-0">
-              <div className="w-7 h-7 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] flex items-center justify-center font-bold text-xs shadow-sm">
-                CD
-              </div>
-              <span className="hidden sm:inline text-sm font-bold tracking-tight text-[var(--ink)]">
-                ContextDeck
-              </span>
-            </div>
+    <div className="cd-app-shell min-h-screen flex max-w-full overflow-x-clip">
+      {/* ── COLLAPSED 56px ICON-ONLY LEFT RAIL (DESKTOP) ── */}
+      <aside
+        aria-label="Primary navigation"
+        className="hidden sm:flex w-14 shrink-0 sticky top-0 h-screen flex-col items-center justify-between py-3 bg-[var(--surface)] border-r border-[var(--border)] select-none z-30"
+      >
+        <div className="flex flex-col items-center gap-2">
+          <Tooltip
+            title="ContextDeck"
+            content="Main visual board: Architecture, Depth Brief, and Reference Material. Shortcut: 1"
+            placement="right"
+          >
+            <button
+              type="button"
+              data-lens="brief"
+              data-active={activeLens === 'brief' && !referenceDrawerOpen ? 'true' : 'false'}
+              onClick={() => navigateLens('brief')}
+              aria-label="ContextDeck Board"
+              className="w-9 h-9 rounded-lg flex items-center justify-center transition"
+              style={{
+                background: activeLens === 'brief' && !referenceDrawerOpen ? 'var(--accent-soft)' : 'transparent',
+                color: activeLens === 'brief' && !referenceDrawerOpen ? 'var(--accent-ink)' : 'var(--ink)',
+              }}
+            >
+              <ContextDeckMark />
+            </button>
+          </Tooltip>
 
-            {boards.length > 0 && (
-              <div className="flex items-center gap-1 min-w-0">
-                <select
-                  aria-label="Select board"
-                  value={selectedSlug ?? ''}
-                  onChange={(e) => e.target.value === '__create__' ? setShowNewBoard(true) : handleSelectBoard(e.target.value)}
-                  className="cd-input rounded-lg px-2 py-1 text-xs font-medium max-w-[155px] sm:max-w-[230px] truncate"
+          <Tooltip
+            title="Search · ⌘K"
+            content="Jump to boards, decisions, tasks, themes, or Web Chat Bridge."
+            placement="right"
+          >
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="Search (Cmd+K)"
+              className="w-9 h-9 rounded-lg flex items-center justify-center text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-2)] transition"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+          </Tooltip>
+
+          <div className="w-6 border-t border-[var(--border)] my-0.5" />
+
+          <Tooltip
+            title="Sessions"
+            content={
+              behindSessions > 0
+                ? `${behindSessions} local session(s) behind current decisions. Shortcut: 2`
+                : 'Live session graph, local discovery, and auto-backfill. Shortcut: 2'
+            }
+            placement="right"
+          >
+            <button
+              type="button"
+              data-lens="sessions"
+              data-active={activeLens === 'sessions' && !referenceDrawerOpen ? 'true' : 'false'}
+              onClick={() => navigateLens('sessions')}
+              aria-label="Sessions"
+              className="relative w-9 h-9 rounded-lg flex items-center justify-center transition"
+              style={{
+                background: activeLens === 'sessions' && !referenceDrawerOpen ? 'var(--accent-soft)' : 'transparent',
+                color: activeLens === 'sessions' && !referenceDrawerOpen ? 'var(--accent-ink)' : 'var(--ink-2)',
+              }}
+            >
+              <GitBranch className="w-4 h-4" />
+              {behindSessions > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[var(--warn)]" />
+              )}
+            </button>
+          </Tooltip>
+
+          <Tooltip
+            title="Reference Material"
+            content="Slide in videos, cheat sheets, saved Q&A, and mastery quizzes from the right without leaving your board. Shortcut: 3"
+            placement="right"
+          >
+            <button
+              type="button"
+              onClick={() => setReferenceDrawerOpen((v) => !v)}
+              aria-label="Reference Material"
+              className="relative w-9 h-9 rounded-lg flex items-center justify-center transition"
+              style={{
+                background: referenceDrawerOpen ? 'var(--accent-soft)' : 'transparent',
+                color: referenceDrawerOpen ? 'var(--accent-ink)' : 'var(--ink-2)',
+              }}
+            >
+              <BookOpen className="w-4 h-4" />
+              {staleArtifacts > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[var(--warn)]" />
+              )}
+            </button>
+          </Tooltip>
+
+          <Tooltip
+            title="Catch up & Review"
+            content={
+              unseenCount > 0
+                ? `${unseenCount} unseen change(s) to review, plus quick decision capture and artifact checks. Shortcut: 4`
+                : 'Review recent changes, capture decisions, and check artifact coverage. Shortcut: 4'
+            }
+            placement="right"
+          >
+            <button
+              type="button"
+              data-lens="catchup"
+              data-active={activeLens === 'catchup' && !referenceDrawerOpen ? 'true' : 'false'}
+              onClick={() => navigateLens('catchup')}
+              aria-label="Catch up"
+              className="relative w-9 h-9 rounded-lg flex items-center justify-center transition"
+              style={{
+                background: activeLens === 'catchup' && !referenceDrawerOpen ? 'var(--accent-soft)' : 'transparent',
+                color: activeLens === 'catchup' && !referenceDrawerOpen ? 'var(--accent-ink)' : 'var(--ink-2)',
+              }}
+            >
+              <Sparkles className="w-4 h-4" />
+              {unseenCount > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[var(--accent)]" />
+              )}
+            </button>
+          </Tooltip>
+
+          <div className="w-6 border-t border-[var(--border)] my-0.5" />
+
+          {snapshot && (
+            <>
+              <Tooltip
+                title="Annotate Region · A"
+                content={`Highlight text or press A to drag a box anywhere (even inside drawers) to pin a board note, ask Q&A, or request a change via ${runners?.autoDetected ?? 'local runner'}.`}
+                placement="right"
+              >
+                <button
+                  type="button"
+                  onClick={() => setRegionMode((v) => !v)}
+                  aria-label="Annotate Region (A)"
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center transition ${
+                    regionMode ? 'cd-btn-primary ring-2 ring-[var(--accent-border)]' : 'cd-btn-primary'
+                  }`}
                 >
-                  {boardOptions.map((opt) => (
-                    <option key={opt.board.slug} value={opt.board.slug}>
-                      {opt.label}
-                    </option>
-                  ))}
-                  <option value="__create__">Create board…</option>
-                </select>
-              </div>
-            )}
+                  <MessageSquarePlus className="w-4 h-4" />
+                </button>
+              </Tooltip>
 
-            {unseenCount > 0 && (
+              <Tooltip
+                title="Notes & Agent Inbox"
+                content="View your pinned board notes, Q&A chats, and change requests in a resizable right-side drawer."
+                placement="right"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotesFilter('all');
+                    setFocusAnnotationId(null);
+                    setNotesDrawerOpen(true);
+                  }}
+                  aria-label="Notes & Agent Inbox"
+                  className="w-9 h-9 rounded-lg flex items-center justify-center border border-[var(--border)] bg-[var(--surface-2)] text-[var(--ink-2)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition"
+                >
+                  {runningAnnotations > 0 ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-ink)]" />
+                  ) : (
+                    <Inbox className="w-4 h-4" />
+                  )}
+                </button>
+              </Tooltip>
+            </>
+          )}
+        </div>
+
+        {/* Bottom: Revision History + Theme Picker + Light/Dark Toggle */}
+        <div className="flex flex-col items-center gap-2">
+          {snapshot && (
+            <Tooltip
+              title={`Revision History (rev ${snapshot.config.revision})`}
+              content={
+                totalDrift > 0
+                  ? `${sseConnected ? 'Live sync connected.' : 'Reconnecting...'} ${totalDrift} item(s) out of sync. Click to view revision log.`
+                  : `${sseConnected ? 'Live sync connected.' : 'Reconnecting...'} Click to inspect revision history.`
+              }
+              placement="right"
+            >
               <button
                 type="button"
-                aria-label={`${unseenCount} unseen updates`}
-                onClick={() => navigateLens('catchup')}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-indigo-600 text-white hover:bg-indigo-500 transition shrink-0"
+                onClick={() => setHistoryOpen(true)}
+                aria-label="Revision History"
+                className="relative w-9 h-9 rounded-lg flex items-center justify-center text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-2)] transition"
               >
-                <span>{unseenCount}</span>
-                <span className="hidden sm:inline">unseen</span>
+                <Clock className="w-4 h-4" />
+                <span
+                  className="absolute bottom-1.5 right-1.5 w-2 h-2 rounded-full border border-[var(--surface)]"
+                  style={{ backgroundColor: sseConnected ? 'var(--ok)' : 'var(--warn)' }}
+                />
               </button>
+            </Tooltip>
+          )}
+
+          <ThemePicker themeId={themeId} onSelectTheme={setThemeId} compact placement="up" />
+
+          <button
+            type="button"
+            aria-label="Toggle theme"
+            onClick={toggleTheme}
+            className="w-9 h-9 rounded-lg flex items-center justify-center text-[var(--ink-2)] hover:text-[var(--ink)] hover:bg-[var(--surface-2)] transition"
+            title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          >
+            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
+      </aside>
+
+      {/* ── MAIN WORKSPACE STAGE ── */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Compact Mobile Top Bar (390px phone ready, hidden on sm+ desktop) */}
+        <header className="sm:hidden sticky top-0 z-30 h-12 px-3 flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)]">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => navigateLens('brief')}
+              aria-label="ContextDeck Board"
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--ink)] shrink-0"
+            >
+              <ContextDeckMark />
+            </button>
+            {boards.length > 0 ? (
+              <select
+                aria-label="Select board"
+                value={selectedSlug ?? ''}
+                onChange={(e) => handleSelectBoard(e.target.value)}
+                className="cd-input rounded-lg px-2 py-1 text-xs font-medium max-w-[165px] truncate"
+              >
+                {boardOptions.map((opt) => (
+                  <option key={opt.board.slug} value={opt.board.slug}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="text-xs font-semibold truncate text-[var(--ink)]">ContextDeck</span>
             )}
           </div>
 
-          {/* Right: Desktop Studio Controls + Mobile Overflow Menu */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            {/* Desktop Action Cluster */}
-            <div className="hidden md:flex items-center gap-1.5">
-              {snapshot && (
-                <>
-                  <Tooltip
-                    title="Annotate Anywhere (A)"
-                    content="Highlight text or press A to circle any card, diagram, or drawer to pin a note, ask Q&A, or dispatch a 2-way change request."
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setRegionMode((v) => !v)}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
-                        regionMode
-                          ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
-                          : 'cd-btn-secondary'
-                      }`}
-                    >
-                      <MessageSquarePlus className="w-3.5 h-3.5" />
-                      <span className="hidden lg:inline">Annotate</span>
-                      <kbd className="font-mono text-[10px] opacity-75">A</kbd>
-                    </button>
-                  </Tooltip>
+          <div className="flex items-center gap-1 shrink-0">
+            {snapshot && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleOpenReference(null)}
+                  aria-label="Reference Material"
+                  className="cd-btn-ghost p-1.5 rounded-lg"
+                >
+                  <BookOpen className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotesFilter('all');
+                    setFocusAnnotationId(null);
+                    setNotesDrawerOpen(true);
+                  }}
+                  aria-label="Notes & Agent Inbox"
+                  className="cd-btn-ghost p-1.5 rounded-lg"
+                >
+                  <Inbox className="w-4 h-4" />
+                </button>
+              </>
+            )}
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFocusAnnotationId(null);
-                      setNotesDrawerOpen(true);
-                    }}
-                    className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
-                    title="Notes & Q&A Inbox"
-                  >
-                    {runningAnnotations > 0 ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-ink)]" />
-                    ) : (
-                      <Sparkles className="w-3.5 h-3.5 text-[var(--accent-ink)]" />
-                    )}
-                    <span className="hidden lg:inline">Notes</span>
-                    {annotationsCount > 0 && (
-                      <span className="font-mono text-[10px] text-[var(--muted)]">
-                        {annotationsCount}
-                      </span>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleOpenReference(null)}
-                    className="cd-btn-ghost p-1.5 rounded-lg"
-                    title="Reference Material Drawer"
-                    aria-label="Reference Material"
-                  >
-                    <BookOpen className="w-4 h-4" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setHistoryOpen(true)}
-                    className="cd-btn-ghost p-1.5 rounded-lg"
-                    title="Revision History"
-                    aria-label="Revision History"
-                  >
-                    <Clock className="w-4 h-4" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setPaletteOpen(true)}
-                    className="cd-btn-ghost p-1.5 rounded-lg"
-                    title="Command Palette (Cmd+K)"
-                    aria-label="Command Palette"
-                  >
-                    <Search className="w-4 h-4" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setPackModal('export')}
-                    className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
-                  >
-                    <ClipboardCopy className="w-3.5 h-3.5" />
-                    <span className="hidden xl:inline">Copy Pack</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setPackModal('import')}
-                    className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
-                  >
-                    <Upload className="w-3.5 h-3.5" />
-                    <span className="hidden xl:inline">Paste Update</span>
-                  </button>
-                </>
-              )}
-
-              <ThemePicker
-                themeId={themeId}
-                onSelectTheme={setThemeId}
-                compact
-                placement="down"
-              />
-
-              <button
-                type="button"
-                aria-label="Toggle theme"
-                onClick={toggleTheme}
-                className="cd-btn-secondary p-1.5 rounded-lg"
-                title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-              >
-                {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-              </button>
-            </div>
-
-            {/* Mobile Overflow Menu (390px phone ready) */}
-            <div ref={moreMenuRef} className="relative md:hidden">
+            <div ref={moreMenuRef} className="relative">
               <button
                 type="button"
                 aria-label="More actions"
@@ -573,6 +689,67 @@ export function App() {
                 >
                   {snapshot && (
                     <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          navigateLens('brief');
+                        }}
+                        className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
+                      >
+                        <Layers className="w-3.5 h-3.5" /> Board
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          navigateLens('sessions');
+                        }}
+                        className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
+                      >
+                        <GitBranch className="w-3.5 h-3.5" /> Sessions
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          navigateLens('catchup');
+                        }}
+                        className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" /> Catch up
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          navigateLens('decisions');
+                        }}
+                        className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
+                      >
+                        <Network className="w-3.5 h-3.5" /> Architecture &amp; Decisions
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          navigateLens('tasks');
+                        }}
+                        className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
+                      >
+                        <Kanban className="w-3.5 h-3.5" /> Tasks
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          navigateLens('media');
+                        }}
+                        className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
+                      >
+                        <PlayCircle className="w-3.5 h-3.5" /> Media &amp; Mastery
+                      </button>
+                      <div className="my-1 border-t border-[var(--border)]" />
                       <button
                         type="button"
                         onClick={() => {
@@ -603,26 +780,6 @@ export function App() {
                         className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
                       >
                         <Upload className="w-3.5 h-3.5" /> Paste Update
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          setNotesDrawerOpen(true);
-                        }}
-                        className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
-                      >
-                        <Sparkles className="w-3.5 h-3.5" /> Notes &amp; Q&amp;A ({annotationsCount})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          handleOpenReference(null);
-                        }}
-                        className="cd-btn-ghost w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-left"
-                      >
-                        <BookOpen className="w-3.5 h-3.5" /> Reference Material
                       </button>
                       <button
                         type="button"
@@ -659,162 +816,127 @@ export function App() {
               )}
             </div>
           </div>
-        </div>
+        </header>
 
-        {/* Lens Navigation Bar (horizontal scroll on mobile, zero page overflow) */}
-        {snapshot && (
-          <div className="border-t border-[var(--border)] bg-[var(--surface)]">
-            <nav
-              aria-label="Board lenses"
-              className="max-w-[1480px] mx-auto px-2 sm:px-5 flex items-center gap-1 overflow-x-auto no-scrollbar"
-            >
-              {LENS_TABS.map((tab) => {
-                const Icon = tab.icon;
-                const active = activeLens === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    data-lens={tab.id}
-                    onClick={() => navigateLens(tab.id)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition whitespace-nowrap shrink-0 ${
-                      active
-                        ? 'border-indigo-500 text-[var(--ink)]'
-                        : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span className="hidden sm:inline">{tab.label}</span>
-                    <span className="sm:hidden">{tab.shortLabel}</span>
-                    {tab.id === 'catchup' && unseenCount > 0 && (
-                      <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-[var(--accent-soft)] text-[var(--accent-ink)]">
-                        {unseenCount}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
-        )}
-      </header>
-
-      {/* Main Content Stage */}
-      <main className="flex-1 w-full max-w-[1480px] mx-auto px-3 sm:px-5 py-4 sm:py-6 min-w-0">
-        {loading ? (
-          <div className="py-24 text-center text-xs text-[var(--muted)]">Loading...</div>
-        ) : error ? (
-          <div className="cd-card max-w-lg mx-auto rounded-xl p-5 border-[var(--danger-border)] text-xs text-[var(--danger)] space-y-3">
-            <div>{error}</div>
-            <button
-              type="button"
-              onClick={() => void loadWorkspace()}
-              className="cd-btn-secondary px-3 py-1.5 rounded-lg text-xs"
-            >
-              Retry
-            </button>
-          </div>
-        ) : !snapshot && selectedSlug && boards.length > 0 ? (
-          <div className="py-24 text-center text-sm text-[var(--muted)]">
-            Loading board...
-          </div>
-        ) : !snapshot ? (
-          <div className="cd-card max-w-lg mx-auto rounded-xl p-8 text-center space-y-4">
-            <Layers className="w-8 h-8 text-[var(--accent-ink)] mx-auto" />
-            <div className="space-y-1">
-              <h2 className="text-base font-semibold text-[var(--ink)]">No boards initialized yet</h2>
-              <p className="text-xs text-[var(--ink-2)]">
-                Create your first board or load the interactive demo workspace to explore ContextDeck.
-              </p>
-            </div>
-            <div className="flex items-center justify-center gap-2.5 pt-1">
+        {/* Main Content Stage */}
+        <main className="flex-1 w-full max-w-[1520px] mx-auto px-4 sm:px-7 py-5 min-w-0">
+          {loading ? (
+            <div className="py-24 text-center text-xs text-[var(--muted)] font-mono">Loading...</div>
+          ) : error ? (
+            <div className="cd-card max-w-lg mx-auto rounded-xl p-5 border-[var(--danger-border)] text-xs text-[var(--danger)] space-y-3">
+              <div>{error}</div>
               <button
                 type="button"
-                onClick={() => setShowNewBoard(true)}
-                className="cd-btn-secondary px-3.5 py-2 rounded-lg text-xs"
+                onClick={() => void loadWorkspace()}
+                className="cd-btn-secondary px-3 py-1.5 rounded-lg text-xs"
               >
-                Create Board
-              </button>
-              <button
-                type="button"
-                disabled={seedingDemo}
-                onClick={() => void handleSeedDemo()}
-                className="cd-btn-primary px-3.5 py-2 rounded-lg text-xs"
-              >
-                {seedingDemo ? 'Loading Demo...' : 'Load Demo Board'}
+                Retry
               </button>
             </div>
-          </div>
-        ) : activeLens === 'catchup' && catchUp ? (
-          <CatchUpLens
-            key={snapshot.config.slug}
-            boardSlug={snapshot.config.slug}
-            catchUp={catchUp}
-            onSelectDecision={setInspectedDecisionId}
-            onUpdated={() => void loadBoard(snapshot.config.slug)}
-          />
-        ) : activeLens === 'brief' ? (
-          <BoardLens
-            key={snapshot.config.slug}
-            snapshot={snapshot}
-            theme={theme}
-            themeId={themeId}
-            globalDepth={globalDepth}
-            onChangeGlobalDepth={setGlobalDepth}
-            onRefresh={() => void loadBoard(snapshot.config.slug)}
-            onInspectDecision={(id) => setInspectedDecisionId(id)}
-            onOpenReference={handleOpenReference}
-            onOpenNote={handleOpenNote}
-          />
-        ) : activeLens === 'sessions' ? (
-          <Suspense
-            fallback={
-              <div className="py-20 text-center text-xs text-[var(--muted)]">
-                Loading sessions graph...
+          ) : !snapshot && selectedSlug && boards.length > 0 ? (
+            <div className="py-24 text-center text-sm text-[var(--muted)]">
+              Loading board...
+            </div>
+          ) : !snapshot ? (
+            <div className="cd-card max-w-lg mx-auto rounded-xl p-8 text-center space-y-4">
+              <Layers className="w-8 h-8 text-[var(--accent-ink)] mx-auto" />
+              <div className="space-y-1">
+                <h2 className="text-base font-semibold text-[var(--ink)]">No boards initialized yet</h2>
+                <p className="text-xs text-[var(--ink-2)]">
+                  Create your first board or load the interactive demo workspace to explore ContextDeck.
+                </p>
               </div>
-            }
-          >
-            <SessionsLensLazy
+              <div className="flex items-center justify-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowNewBoard(true)}
+                  className="cd-btn-secondary px-3.5 py-2 rounded-lg text-xs"
+                >
+                  Create Board
+                </button>
+                <button
+                  type="button"
+                  disabled={seedingDemo}
+                  onClick={() => void handleSeedDemo()}
+                  className="cd-btn-primary px-3.5 py-2 rounded-lg text-xs"
+                >
+                  {seedingDemo ? 'Loading Demo...' : 'Load Demo Board'}
+                </button>
+              </div>
+            </div>
+          ) : activeLens === 'catchup' && catchUp ? (
+            <CatchUpLens
+              key={snapshot.config.slug}
+              boardSlug={snapshot.config.slug}
+              catchUp={catchUp}
+              onSelectDecision={setInspectedDecisionId}
+              onUpdated={() => void loadBoard(snapshot.config.slug)}
+            />
+          ) : activeLens === 'brief' ? (
+            <BoardLens
+              key={snapshot.config.slug}
+              boards={boards}
+              snapshot={snapshot}
+              theme={theme}
+              themeId={themeId}
+              globalDepth={globalDepth}
+              onSelectBoard={handleSelectBoard}
+              onChangeGlobalDepth={setGlobalDepth}
+              onRefresh={() => void loadBoard(snapshot.config.slug)}
+              onInspectDecision={(id) => setInspectedDecisionId(id)}
+              onOpenReference={handleOpenReference}
+              onOpenNote={handleOpenNote}
+            />
+          ) : activeLens === 'sessions' ? (
+            <Suspense
+              fallback={
+                <div className="py-20 text-center text-xs text-[var(--muted)]">
+                  Loading sessions graph...
+                </div>
+              }
+            >
+              <SessionsLensLazy
+                key={snapshot.config.slug}
+                snapshot={snapshot}
+                onRefresh={() => void loadBoard(snapshot.config.slug)}
+                onInspectDecision={(id) => setInspectedDecisionId(id)}
+                onNavigateLens={navigateLens}
+                onOpenNote={handleOpenNote}
+              />
+            </Suspense>
+          ) : activeLens === 'decisions' ? (
+            <DecisionsCanvasLens
+              key={snapshot.config.slug}
+              snapshot={snapshot}
+              theme={theme}
+              themeId={themeId}
+              onRefresh={() => void loadBoard(snapshot.config.slug)}
+              onInspectDecision={(id) => setInspectedDecisionId(id)}
+            />
+          ) : activeLens === 'tasks' ? (
+            <TasksLens
               key={snapshot.config.slug}
               snapshot={snapshot}
               onRefresh={() => void loadBoard(snapshot.config.slug)}
               onInspectDecision={(id) => setInspectedDecisionId(id)}
-              onNavigateLens={navigateLens}
-              onOpenNote={handleOpenNote}
             />
-          </Suspense>
-        ) : activeLens === 'decisions' ? (
-          <DecisionsCanvasLens
-            key={snapshot.config.slug}
-            snapshot={snapshot}
-            theme={theme}
-            themeId={themeId}
-            onRefresh={() => void loadBoard(snapshot.config.slug)}
-            onInspectDecision={(id) => setInspectedDecisionId(id)}
-          />
-        ) : activeLens === 'tasks' ? (
-          <TasksLens
-            key={snapshot.config.slug}
-            snapshot={snapshot}
-            onRefresh={() => void loadBoard(snapshot.config.slug)}
-            onInspectDecision={(id) => setInspectedDecisionId(id)}
-          />
-        ) : activeLens === 'media' ? (
-          <MediaMasteryLens
-            key={snapshot.config.slug}
-            snapshot={snapshot}
-            onRefresh={() => void loadBoard(snapshot.config.slug)}
-            onInspectDecision={(id) => setInspectedDecisionId(id)}
-          />
-        ) : null}
-      </main>
+          ) : activeLens === 'media' ? (
+            <MediaMasteryLens
+              key={snapshot.config.slug}
+              snapshot={snapshot}
+              onRefresh={() => void loadBoard(snapshot.config.slug)}
+              onInspectDecision={(id) => setInspectedDecisionId(id)}
+            />
+          ) : null}
+        </main>
+      </div>
 
       {/* 2-Way Highlight & Region Annotator Layer (works everywhere, including drawers) */}
       {snapshot && selectedSlug === snapshot.config.slug && (
         <AnnotatorLayer
           key={snapshot.config.slug}
           boardSlug={snapshot.config.slug}
-          activeLens={activeLens}
+          activeLens={referenceDrawerOpen ? 'media' : activeLens}
           regionMode={regionMode}
           runners={runners}
           onExitRegionMode={() => setRegionMode(false)}
@@ -887,6 +1009,8 @@ export function App() {
         themeId={themeId}
         onSelectBoard={handleSelectBoard}
         onNavigateLens={navigateLens}
+        onOpenReference={() => handleOpenReference(null)}
+        onCreateBoard={() => setShowNewBoard(true)}
         onInspectDecision={(id) => setInspectedDecisionId(id)}
         onOpenPack={(mode) => setPackModal(mode)}
         onToggleTheme={toggleTheme}

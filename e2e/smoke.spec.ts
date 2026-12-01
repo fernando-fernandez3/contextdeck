@@ -48,7 +48,12 @@ async function authenticateViaLaunchUrl(page: Page): Promise<void> {
   const launchUrl = getFreshLaunchUrl();
   await page.goto(launchUrl, { waitUntil: 'domcontentloaded' });
   await expect(page).toHaveURL(`${BASE_URL}/`);
-  await expect(page.locator('header')).toBeVisible();
+  const viewportWidth = page.viewportSize()?.width ?? 1440;
+  if (viewportWidth < 640) {
+    await expect(page.locator('header')).toBeVisible();
+  } else {
+    await expect(page.locator('aside[aria-label="Primary navigation"]')).toBeVisible();
+  }
   await expect(page.locator('main')).not.toContainText('Loading...');
   // AC8.4 / B1: auth token must NEVER be stored in localStorage or URL
   expect(page.url()).not.toContain('code=');
@@ -63,10 +68,37 @@ async function getCspViolations(page: Page): Promise<string[]> {
   );
 }
 
+const MOBILE_LENS_LABELS: Record<(typeof LENS_IDS)[number], string> = {
+  catchup: 'Catch up',
+  brief: 'Board',
+  sessions: 'Sessions',
+  decisions: 'Architecture & Decisions',
+  tasks: 'Tasks',
+  media: 'Media & Mastery',
+};
+
+const PALETTE_LENS_PATTERNS: Record<(typeof LENS_IDS)[number], RegExp> = {
+  catchup: /Go to Catch up/i,
+  brief: /Go to Board/i,
+  sessions: /Go to Sessions/i,
+  decisions: /Go to Architecture & Decisions/i,
+  tasks: /Go to Tasks/i,
+  media: /Go to Media & Mastery/i,
+};
+
 async function waitForLensReady(page: Page, lensId: (typeof LENS_IDS)[number]): Promise<void> {
-  await page.locator(`button[data-lens="${lensId}"]`).click();
+  const viewportWidth = page.viewportSize()?.width ?? 1440;
+  if (viewportWidth < 640) {
+    await page.locator('button[aria-label="More actions"]').click();
+    await page.getByRole('button', { name: MOBILE_LENS_LABELS[lensId], exact: true }).click();
+  } else if (lensId === 'brief' || lensId === 'sessions' || lensId === 'catchup') {
+    await page.locator(`aside button[data-lens="${lensId}"]`).click();
+  } else {
+    await page.locator('aside button[aria-label="Search (Cmd+K)"]').click();
+    await page.getByRole('button', { name: PALETTE_LENS_PATTERNS[lensId] }).click();
+  }
   if (lensId === 'catchup') {
-    await expect(page.locator('main')).toContainText(/Since you last looked|You're caught up\./);
+    await expect(page.locator('main')).toContainText(/Since you last looked|You're caught up/);
   } else if (lensId === 'brief') {
     await expect(page.locator('main')).toContainText('Realtime Sync Engine v2');
   } else if (lensId === 'sessions') {
@@ -179,7 +211,8 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
     });
 
     await authenticateViaLaunchUrl(desktopPage);
-    await expect(desktopPage.locator('main')).toContainText('Since you last looked');
+    // Visual-first Studio lands directly on Board (Brief + Architecture + Reference Material)
+    await expect(desktopPage.locator('main')).toContainText('Realtime Sync Engine v2');
 
     for (const lensId of LENS_IDS) {
       await waitForLensReady(desktopPage, lensId);
@@ -371,6 +404,7 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
     page.on('pageerror', (err) => errors.push(err.message));
 
     await authenticateViaLaunchUrl(page);
+    await waitForLensReady(page, 'catchup');
     await expect(page.locator('main')).toContainText('Decisions changed');
     await expect(page.locator('main')).toContainText('Now out of date');
 
@@ -389,11 +423,11 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
     await page.getByRole('button', { name: 'Mark caught up' }).click();
     await expect(page.locator('main')).toContainText("You're caught up on changes.");
 
-    // H17: Reload after Mark caught up MUST land on Brief with zero unseen badge
+    // Reload lands directly on visual-first Board with zero unseen indicator
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await expect(page.locator('button[data-lens="brief"]')).toHaveClass(/border-indigo-500/);
+    await expect(page.locator('aside button[data-lens="brief"]')).toHaveAttribute('data-active', 'true');
     await expect(page.locator('main')).toContainText('Realtime Sync Engine v2');
-    await expect(page.locator('header button[aria-label*="unseen updates"]')).toHaveCount(0);
+    await expect(page.locator('aside button[data-lens="catchup"] span')).toHaveCount(0);
 
     // Mutate board via real CLI using the observed target version.
     const observedBoard = await (await fetch(`${BASE_URL}/api/boards/realtime-sync-v2`, { headers: { Authorization: `Bearer ${bearerToken}` } })).json();
@@ -415,13 +449,11 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
       'Upgrade transport for lower tail latency',
     ]);
 
-    // Reload and confirm Catch up highlights the CLI change and unseen badge button shows exact count
+    // Reload lands on Board, shows subtle unseen dot on Catch up rail icon, and Catch up lists the CLI change
     await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('aside button[data-lens="catchup"] span')).toHaveCount(1);
+    await waitForLensReady(page, 'catchup');
     await expect(page.locator('main')).toContainText('Adopt HTTP/3 WebTransport');
-    const unseenBadge = page.locator('header button[aria-label*="unseen updates"]');
-    await expect(unseenBadge).toBeVisible();
-    await expect(unseenBadge).toHaveAttribute('aria-label', '1 unseen updates');
-    await expect(unseenBadge).toContainText('1');
 
     // H17: Open demo quiz -> q1 & q2 show Stale badge, q3 does not; submitting a 2nd attempt renders mastery trend SVG
     await waitForLensReady(page, 'media');
@@ -1230,12 +1262,9 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
       expect(sseStatuses).not.toContain(401);
       expect(sseStatuses).toContain(200);
 
-      // Go to Brief (Depth Zoom)
-      await page.locator('button[data-lens="brief"]').click();
+      // Lands directly on visual-first Board (Depth Zoom) with clean 56px rail and zero '+' New board clutter
       await expect(page.getByRole('button', { name: /1 · Glance/i })).toBeVisible();
-      // Single board selector in top header only (no duplicate in BoardLens, no '+' New board in header)
-      await expect(page.locator('select[aria-label="Select board"]')).toHaveCount(1);
-      await expect(page.locator('select[aria-label="Switch Project Board"]')).toHaveCount(0);
+      await expect(page.locator('aside[aria-label="Primary navigation"]')).toBeVisible();
       await expect(page.locator('button[aria-label="New board"]')).toHaveCount(0);
       await page.getByRole('button', { name: /2 · Detail/i }).click();
       await page.getByRole('button', { name: /3 · Deep/i }).click();
@@ -1256,13 +1285,13 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
       await page.keyboard.press('Escape');
       await expect(page.locator('[data-cd-region="reference-sheet-drawer"]')).toHaveCount(0);
 
-      // Command Palette navigates cleanly to Tasks and back to Brief
-      await page.getByRole('button', { name: 'Command Palette' }).click();
+      // Command Palette navigates cleanly to Tasks and back to Board
+      await page.getByRole('button', { name: 'Search (Cmd+K)' }).click();
       await page.getByRole('button', { name: /Go to Tasks/i }).click();
       await expect(page.locator('[data-cd-region="tasks-board"]')).toBeVisible();
 
-      await page.getByRole('button', { name: 'Command Palette' }).click();
-      await page.getByRole('button', { name: /Go to Brief/i }).click();
+      await page.getByRole('button', { name: 'Search (Cmd+K)' }).click();
+      await page.getByRole('button', { name: /Go to Board/i }).click();
       await expect(page.getByRole('button', { name: /1 · Glance/i })).toBeVisible();
 
       // Switch to a named palette in ThemePicker (Tokyo Night -> Catppuccin Latte)
