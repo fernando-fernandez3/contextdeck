@@ -106,13 +106,15 @@ export async function runWorkerOnce(
     homeDir?: string;
     renewIntervalMs?: number;
     signal?: AbortSignal;
+    /** The daemon has its own single-flight observation loop. */
+    skipCapture?: boolean;
   } = {},
 ): Promise<RunWorkerOnceResult> {
   const env = options.env ?? process.env;
   const workerName = options.workerName ?? `cdeck-worker:${os.hostname()}`;
   const renewIntervalMs = options.renewIntervalMs ?? 5 * 60 * 1000;
 
-  await processCaptureQueue(store, { env, homeDir: options.homeDir });
+  if (!options.skipCapture) await processCaptureQueue(store, { env, homeDir: options.homeDir });
 
   // D18: Load and verify trust hash of user-local ~/.contextdeck/worker.yaml ONLY
   const boards = options.boardSlug

@@ -55,6 +55,7 @@ import { enrollNativeCodex, launchNativeCodex } from './native-codex.js';
 import { runHookCli } from './hooks.js';
 import { HARNESS_TARGETS, setupHarness, type HarnessTarget } from './setup.js';
 import { runWorkerLoop, runWorkerOnce } from './worker.js';
+import { runDaemonLoops } from './daemon-loops.js';
 
 // Fast-path hook execution: avoids Commander error output and lazy-loads server deps,
 // guaranteeing silent exit 0 on unknown harness/event or any runtime failure (C5, D12)
@@ -150,17 +151,22 @@ for (const action of ['install', 'status', 'start', 'restart', 'stop', 'uninstal
 }
 daemon.command('run').option('--dir <path>').option('--port <port>', 'Loopback port', '4310').action(async opts => {
   const { store } = resolveStore(opts.dir); const release = await acquireSupervisor(store.deckDir);
-  let stopped = false; let srv: Awaited<ReturnType<typeof import('@contextdeck/server')['startServer']>> | undefined;
+  let srv: Awaited<ReturnType<typeof import('@contextdeck/server')['startServer']>> | undefined;
   const controller = new AbortController();
-  const stop = () => { stopped = true; controller.abort(); }; process.once('SIGTERM', stop); process.once('SIGINT', stop);
+  const stop = () => controller.abort(); process.once('SIGTERM', stop); process.once('SIGINT', stop);
   try {
     const { startServer } = await import('@contextdeck/server');
     srv = await startServer({ deckDir: store.deckDir, projectRoot: store.projectRoot, port: Number(opts.port), host: '127.0.0.1' });
     console.log('ContextDeck user service started on loopback. Use cdeck open for access.');
-    while (!stopped) {
-      try { await runWorkerOnce(store, { signal: controller.signal }); } catch { /* Missing or untrusted handlers never prevent context delivery. */ }
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    }
+    await runDaemonLoops({
+      signal: controller.signal,
+      capture: () => processCaptureQueue(store),
+      refresh: async signal => {
+        const result = await runWorkerOnce(store, { signal, skipCapture: true });
+        if (result.status === 'blocked' || result.status === 'failed') throw new Error(result.message ?? `Refresh job ${result.status}.`);
+      },
+      publishHealth: health => atomicWriteFile(path.join(store.runtimeDir, 'daemon-health.json'), JSON.stringify(health) + '\n', 0o600),
+    });
   } finally { if (srv) await srv.close(); await release(); process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop); }
 });
 const capture = program.command('capture').description('Capture human decisions and inspect pending input');
