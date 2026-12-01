@@ -120,9 +120,10 @@ export async function spoolCaptureHook(harness: string, profileId: string, event
 /** Native Claude hooks carry prompt_id through Stop. Transcript text is never used to
  * identify a human turn. The source header independently corroborates project/session.
  * Other serializers remain unsupported until their origin contract can be verified. */
-export async function processCaptureQueue(store: ContextDeckStore, options: ResolveWorkspaceOptions & { nowMs?: number } = {}): Promise<{ processed: number; blocked: number; observationError?: string }> {
+export async function processCaptureQueue(store: ContextDeckStore, options: ResolveWorkspaceOptions & { nowMs?: number; signal?: AbortSignal } = {}): Promise<{ processed: number; blocked: number; observationError?: string }> {
   let observationError: string | undefined;
   const observed = await processObservedCaptureQueue(store, options).catch(() => {
+    options.signal?.throwIfAborted();
     observationError = 'Ordinary observation storage is unavailable. Check capture status and private directory permissions. Protected capture was processed separately.';
     return { processed: 0, blocked: 1 };
   });

@@ -114,7 +114,7 @@ export async function runWorkerOnce(
   const workerName = options.workerName ?? `cdeck-worker:${os.hostname()}`;
   const renewIntervalMs = options.renewIntervalMs ?? 5 * 60 * 1000;
 
-  if (!options.skipCapture) await processCaptureQueue(store, { env, homeDir: options.homeDir });
+  if (!options.skipCapture) await processCaptureQueue(store, { env, homeDir: options.homeDir, signal: options.signal });
 
   // D18: Load and verify trust hash of user-local ~/.contextdeck/worker.yaml ONLY
   const boards = options.boardSlug

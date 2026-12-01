@@ -43,6 +43,8 @@ export interface SemanticCaptureTransport {
   extractorVersion: string;
   model: string;
   reasoning: string;
+  revalidate?(): Promise<void>;
+  commitGuard?(commit: () => ReturnType<ContextDeckStore['commitSemanticCapture']>): ReturnType<ContextDeckStore['commitSemanticCapture']>;
   extract(request: { prompt: string; inputHash: string; signal?: AbortSignal }): Promise<unknown>;
 }
 export async function extractAndCommitSemanticCapture(store: ContextDeckStore, board: string, batch: CaptureBatch, transport: SemanticCaptureTransport, options: { signal?: AbortSignal; revalidate?: () => Promise<void>; commitGuard?: (commit: () => ReturnType<ContextDeckStore['commitSemanticCapture']>) => ReturnType<ContextDeckStore['commitSemanticCapture']> } = {}) {
@@ -55,10 +57,12 @@ export async function extractAndCommitSemanticCapture(store: ContextDeckStore, b
   options.signal?.throwIfAborted();
   const commit = () => store.commitSemanticCapture(board, batch, { input, inputHash, extractorVersion: transport.extractorVersion, selection: { model: transport.model, reasoning: transport.reasoning }, output }, async () => {
     options.signal?.throwIfAborted();
+    await transport.revalidate?.();
     await options.revalidate?.();
     options.signal?.throwIfAborted();
   });
-  return options.commitGuard ? options.commitGuard(commit) : commit();
+  const guarded = () => transport.commitGuard ? transport.commitGuard(commit) : commit();
+  return options.commitGuard ? options.commitGuard(guarded) : guarded();
 }
 
 /** Construct outside the transaction. Only normalized enrolled observations belong here;

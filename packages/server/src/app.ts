@@ -385,7 +385,7 @@ export function createApp(options: AppOptions): {
   let captureWork: Promise<unknown> | null = null;
   const captureTimer = setInterval(() => {
     if (!captureWork && !shutdownController.signal.aborted) {
-      captureWork = processCaptureQueue(store, { env, homeDir }).catch(() => {}).finally(() => { captureWork = null; });
+      captureWork = processCaptureQueue(store, { env, homeDir, signal: shutdownController.signal }).catch(() => {}).finally(() => { captureWork = null; });
     }
   }, 5000);
   captureTimer.unref();

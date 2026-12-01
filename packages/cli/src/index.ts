@@ -18,6 +18,7 @@ import {
   spoolCaptureHook,
   processCaptureQueue, retryAbandonedCapture,
   observationStatus, retryObservedCapture, archiveObservedCapture,
+  SubscriptionAccounts, subscriptionModels, configureSubscriptionCapture, subscriptionCaptureStatus,
   exportPortableSnapshot,
   exportCursorCanvas,
   writeCursorCanvas,
@@ -182,7 +183,7 @@ daemon.command('run').option('--dir <path>').option('--port <port>', 'Loopback p
     console.log('ContextDeck user service started on loopback. Use cdeck open for access.');
     await runDaemonLoops({
       signal: controller.signal,
-      capture: async () => { const result = await processCaptureQueue(store); if (result.observationError) throw new Error(result.observationError); return result; },
+      capture: async signal => { const result = await processCaptureQueue(store, { signal }); if (result.observationError) throw new Error(result.observationError); return result; },
       refresh: async signal => {
         const result = await runWorkerOnce(store, { signal, skipCapture: true });
         if (result.status === 'blocked' || result.status === 'failed') throw new Error(result.message ?? `Refresh job ${result.status}.`);
@@ -192,6 +193,31 @@ daemon.command('run').option('--dir <path>').option('--port <port>', 'Loopback p
   } finally { if (srv) await srv.close(); await release(); process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop); }
 });
 const capture = program.command('capture').description('Capture human decisions and inspect pending input');
+const subscription = capture.command('subscription').description('Select app-owned ChatGPT subscription capture; native source logins remain separate');
+subscription.command('login <account>').description('Continue with ChatGPT using normal browser authorization').action(async account => {
+  const controller = new AbortController(), stop = () => controller.abort();
+  process.once('SIGINT', stop); process.once('SIGTERM', stop);
+  try { console.log(JSON.stringify(await new SubscriptionAccounts().login(account, url => console.log(`Continue with ChatGPT: ${url}\nOpen this link on this computer. The sign-in attempt expires in five minutes.`), controller.signal))); }
+  finally { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); }
+});
+const subscriptionScope = async (dir: string) => {
+  const { store } = resolveStore(dir);
+  const binding = findLocalProject(path.resolve(dir));
+  if (!binding || binding.deckDir !== store.deckDir) throw new ValidationError('Enroll this project with user-local setup first.');
+  return { projectRoot: binding.projectRoot, deckDir: store.deckDir, board: binding.board, boardId: (await store.getSnapshot(binding.board)).config.id };
+};
+subscription.command('status').option('--dir <path>').action(async opts => console.log(JSON.stringify({ accounts: await new SubscriptionAccounts().status(), selection: opts.dir ? await subscriptionCaptureStatus(await subscriptionScope(opts.dir)) : null, usage: 'https://chatgpt.com/settings/usage' }, null, 2)));
+subscription.command('models <account>').action(async account => console.log(JSON.stringify(await subscriptionModels(new SubscriptionAccounts(), account), null, 2)));
+subscription.command('enable <account>').requiredOption('--dir <path>').requiredOption('--model <model>').requiredOption('--reasoning <effort>').description('Authorize semantic processing of this enrolled project using the selected subscription').action(async (account, opts) => {
+  await configureSubscriptionCapture(await subscriptionScope(opts.dir), { account, model: opts.model, reasoning: opts.reasoning });
+  console.log('Subscription capture enabled for this project. Retained observations use their original source authority. Run capture retry for previously blocked turns.');
+});
+subscription.command('disable').requiredOption('--dir <path>').action(async opts => { await configureSubscriptionCapture(await subscriptionScope(opts.dir), null); console.log('Subscription capture disabled for this project. Retained evidence is preserved.'); });
+subscription.command('resume <account>').description('Explicitly retry after resolving a reported subscription restriction').action(async account => { await new SubscriptionAccounts().resume(account); console.log('Subscription requests resumed. Run capture retry for retained blocked turns.'); });
+subscription.command('logout <account>').action(async account => {
+  const result = await new SubscriptionAccounts().logout(account); console.log(JSON.stringify(result));
+  if (!result.remoteRevocation) console.log('Local tokens cleared. Remote revocation was not confirmed; disconnect ContextDeck in ChatGPT Settings.');
+});
 capture.command('enroll-codex <id> <profileRoot>').requiredOption('--binary <path>').requiredOption('--model <model>').requiredOption('--reasoning <effort>').requiredOption('--dir <path>').description('Enroll a protected dedicated official Codex profile; owner trust does not exempt sandboxed model tools').action(async (id, profileRoot, opts) => {
   await enrollNativeCodex(path.resolve(opts.dir), id, path.resolve(profileRoot), path.resolve(opts.binary), opts.model, opts.reasoning);
   console.log('Enrolled. Launch with capture launch-codex and review the installed hooks using native /hooks.');

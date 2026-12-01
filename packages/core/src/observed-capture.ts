@@ -10,6 +10,8 @@ import { extractAndCommitSemanticCapture, type SemanticCaptureTransport } from '
 import type { ContextDeckStore } from './store.js';
 import type { CaptureBatch } from './capture-domain.js';
 import { readCodexHistory, CodexHistoryPairSchema, type CodexHistoryPair } from './codex-history.js';
+import { resolveSubscriptionTransport } from './subscription-transport.js';
+import { SubscriptionError } from './subscription-http.js';
 
 const Id = z.string().regex(/^[A-Za-z0-9_-]{1,160}$/);
 const ObservationSchema = z.object({
@@ -435,11 +437,11 @@ async function processObservedUnlocked(store: ContextDeckStore, options: Process
         state = await readObservedState(turnDir, key, store.deckDir);
         digest = state.digest; batch = state.normalized.batch!;
       }
-      if (!options.transport) { await status('pending', 'Select and verify a subscription semantic transport. Observations are retained; no decisions consumed.'); continue; }
-      const selectedTransport = options.transport;
+      const selectedTransport = options.transport ?? await resolveSubscriptionTransport({ projectRoot: value.projectRoot, deckDir: store.deckDir, board: value.board, boardId: (await store.getSnapshot(value.board)).config.id }, options);
+      if (!selectedTransport) { await status('pending', 'Run capture subscription login, then enable this project with an explicit account/model/reasoning selection. Observations are retained; no decisions consumed.'); continue; }
       const safeTransport: SemanticCaptureTransport = { ...selectedTransport, extract: async request => {
         let output: unknown;
-        try { output = await selectedTransport.extract(request); } catch { throw new Error('Selected transport failed.'); }
+        try { output = await selectedTransport.extract(request); } catch (error) { if (error instanceof SubscriptionError) throw error; throw new Error('Selected transport failed.'); }
         if (context && pairIdentity(await inspectHistory()) !== context.pairHash) throw new ConflictError('Public history changed after context was frozen. Retained context cannot be replaced or consumed.');
         return output;
       } };
@@ -448,6 +450,7 @@ async function processObservedUnlocked(store: ContextDeckStore, options: Process
     } catch (error) {
       options.signal?.throwIfAborted();
       await status('blocked', observationError(error));
+      if (error instanceof SubscriptionError) break; // Never drain further work after an auth/quota/protocol failure.
     }
   }
   if (selected.length) await writePrivate(progressFile, JSON.stringify({ last: selected.at(-1) }));
