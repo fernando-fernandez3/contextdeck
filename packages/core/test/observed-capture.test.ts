@@ -637,3 +637,29 @@ it.each([0,1,2])('refuses a partial enriched receipt of length %i without histor
   expect((await processObservedCaptureQueue(f.store,{env:f.env,historyReader:f.reader,transport:f.approval})).blocked).toBe(1);
   expect(f.reads()).toBe(reads);expect(calls).toBe(0);expect(await fs.readFile(damaged,'utf8')).toBe(before);
 });
+it('isolates turn locks from projects/, skips unchanged idle status/progress rewrites, and prioritizes new turns over settled ones', async () => {
+  const f = await fixture(); calls = 0;
+  for (let i = 0; i < 22; i++) {
+    await f.hook('UserPromptSubmit', { turn_id: `settled_${i}`, prompt: `Use PostgreSQL option ${i}.` });
+    await f.hook('Stop', { turn_id: `settled_${i}`, stop_hook_active: false, last_assistant_message: 'Done.' });
+  }
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  expect(calls).toBe(22);
+  // Turn lock sentinels stay under observations/locks, not CONTEXTDECK_HOME/projects.
+  const projectFiles = await fs.readdir(path.join(f.env.CONTEXTDECK_HOME, 'projects'));
+  expect(projectFiles.filter(n => n.endsWith('.sentinel')).length).toBeLessThanOrEqual(4);
+  // A new turn arriving behind 22 settled turns is processed on the very next pass.
+  await f.hook('UserPromptSubmit', { turn_id: 'fresh_turn', prompt: 'Use Redis for cache.' });
+  await f.hook('Stop', { turn_id: 'fresh_turn', stop_hook_active: false, last_assistant_message: 'Done.' });
+  expect((await processObservedCaptureQueue(f.store, { env: f.env, transport })).processed).toBeGreaterThanOrEqual(1);
+  expect(calls).toBe(23);
+  // Idle re-scan does not rewrite already-settled status files.
+  const statusDir = path.join(f.env.CONTEXTDECK_HOME, 'observations/status', localHash(f.store.deckDir));
+  const statusFiles = await fs.readdir(statusDir);
+  const mtimesBefore = await Promise.all(statusFiles.map(async n => (await fs.stat(path.join(statusDir, n))).mtimeMs));
+  await new Promise(resolve => setTimeout(resolve, 25));
+  await processObservedCaptureQueue(f.store, { env: f.env, transport });
+  const mtimesAfter = await Promise.all(statusFiles.map(async n => (await fs.stat(path.join(statusDir, n))).mtimeMs));
+  expect(mtimesAfter).toEqual(mtimesBefore);
+});

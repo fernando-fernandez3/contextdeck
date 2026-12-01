@@ -15,7 +15,7 @@ const Request = z.object({
   profileHash: z.string(),
 }).strict();
 const State = z.object({ request: Request, status: z.enum(['pending', 'linked', 'root', 'blocked', 'obsolete']),
-  reason: z.string(), retryAt: z.number(), evidence: CodexLineageSchema.optional() }).strict();
+  reason: z.string(), retryAt: z.number(), attempts: z.number().int().min(0).optional(), evidence: CodexLineageSchema.optional() }).strict();
 type Request = z.infer<typeof Request>;
 const directory = (deckDir: string, options: ResolveWorkspaceOptions) => path.join(resolveContextDeckHome(options), 'session-lineage', localHash(deckDir));
 async function privateDir(dir: string) {
@@ -70,7 +70,8 @@ export async function spoolSessionLineage(binding: LocalProject, profileId: stri
 /** Runs independently of semantic extraction and never acknowledges delivery. */
 export async function processSessionLineage(store: ContextDeckStore, options: ResolveWorkspaceOptions & { signal?: AbortSignal; reader?: typeof readCodexLineage; now?: number } = {}) {
   const dir = directory(store.deckDir, options); await privateDir(dir);
-  return withLocalProjectLock(dir, options, async () => {
+  const release = await lockfile.lock(dir, { realpath: false, stale: 15000, update: 5000, retries: { retries: 50, minTimeout: 20, maxTimeout: 100 } });
+  try {
     const due: { file: string; state: z.infer<typeof State> }[] = [];
     const now = options.now ?? Date.now();
     for (const name of await names(dir)) {
@@ -86,7 +87,7 @@ export async function processSessionLineage(store: ContextDeckStore, options: Re
       try {
         if (state.request.deckDir !== store.deckDir) throw new SecurityError('Lineage workspace changed.');
         const selected = bindingFor(state.request, options);
-        if (!selected) { state.status = 'obsolete'; state.reason = 'Enrollment or selected metadata reader changed.'; }
+        if (!selected) { state.status = 'obsolete'; state.reason = 'Enrollment or selected metadata reader changed.'; delete state.attempts; }
         else {
           const evidence = CodexLineageSchema.parse(await (options.reader ?? readCodexLineage)({ ...selected.history, projectRoot: state.request.projectRoot, session: state.request.session, signal: options.signal, env: options.env }));
           if (evidence.thread.id !== state.request.session || evidence.thread.cwd !== state.request.projectRoot || (evidence.parent && evidence.parent.cwd !== state.request.projectRoot)) throw new SecurityError('Lineage metadata does not match the enrolled project.');
@@ -97,16 +98,19 @@ export async function processSessionLineage(store: ContextDeckStore, options: Re
             const result = await store.reconcileSessionLineage(state.request.board, { childRef: ref(state.request.session), parentRef: evidence.parent ? ref(evidence.parent.id) : null, relationship: evidence.relationship });
             state.status = result; state.reason = result === 'pending' ? 'Waiting for both source sessions to register in this enrolled board and profile.' : 'Public Codex metadata verified; source authorship and delivery cursors are unchanged.';
             state.evidence = evidence;
+            delete state.attempts;
           });
         }
       } catch (error) {
         options.signal?.throwIfAborted();
         state.status = 'blocked'; state.reason = error instanceof ValidationError || error instanceof SecurityError || error instanceof ConflictError ? error.message : 'Public lineage inspection failed. Check the enrolled Codex executable/profile and installed schema.';
+        state.attempts = (state.attempts ?? 0) + 1;
       }
-      state.retryAt = (options.now ?? Date.now()) + 60000;
+      const backoffMs = state.status === 'blocked' ? 60000 * 2 ** Math.min((state.attempts ?? 1) - 1, 6) : 60000;
+      state.retryAt = (options.now ?? Date.now()) + backoffMs;
       await atomicWriteFile(file, JSON.stringify(state), 0o600);
     }
-  });
+  } finally { await release(); }
 }
 export async function sessionLineageStatus(deckDir: string, options: ResolveWorkspaceOptions = {}) {
   const dir = directory(deckDir, options);

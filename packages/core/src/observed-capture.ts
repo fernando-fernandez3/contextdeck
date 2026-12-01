@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import lockfile from 'proper-lockfile';
 import { z } from 'zod';
 import { assertCanonicalOwnedDirectory, enrolledSessionExternalRef, localHash, readLocalProject, withLocalProjectLock, type LocalProject } from './local-projects.js';
 import { resolveContextDeckHome, type ResolveWorkspaceOptions } from './workspace.js';
@@ -53,12 +54,27 @@ async function writePrivate(file: string, text: string, _mode = 0o600): Promise<
   await privateDir(path.dirname(file));
   const temporary = `${file}.${randomUUID()}.tmp`;
   const handle = await fs.open(temporary, 'wx', 0o600);
+  let closed = false;
   try {
-    await handle.writeFile(text); await handle.sync(); await handle.close();
+    await handle.writeFile(text); await handle.sync(); await handle.close(); closed = true;
     await fs.rename(temporary, file);
     const directory = await fs.open(path.dirname(file), constants.O_RDONLY);
     try { await directory.sync(); } finally { await directory.close(); }
-  } finally { await handle.close(); await fs.rm(temporary, { force: true }); }
+  } finally { if (!closed) await handle.close(); await fs.rm(temporary, { force: true }); }
+}
+async function withObservedTurnLocks<T>(root: string, deckDir: string, turnKeys: string[], action: () => Promise<T>): Promise<T> {
+  const lockDir = path.join(root, 'locks', localHash(deckDir));
+  await privateDir(lockDir);
+  const sorted = [...new Set(turnKeys)].sort();
+  const acquire = async (index: number): Promise<T> => {
+    if (index >= sorted.length) return action();
+    const file = path.join(lockDir, `${sorted[index]}.sentinel`);
+    const handle = await fs.open(file, constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    await handle.close();
+    const release = await lockfile.lock(file, { realpath: false, stale: 15000, update: 5000, retries: { retries: 50, minTimeout: 20, maxTimeout: 100 } });
+    try { return await acquire(index + 1); } finally { await release(); }
+  };
+  return acquire(0);
 }
 async function diagnostic(root: string, binding: LocalProject, profile: string, event: string, reason: string): Promise<void> {
   const base = path.join(root, 'diagnostics'); await privateDir(base);
@@ -148,11 +164,11 @@ export async function spoolObservedHook(binding: LocalProject, profile: string, 
     throw error;
   }
   if (!value) return { status: 'ignored' };
-  const data = JSON.stringify(value), id = localHash(data);
-  const events = path.join(boardEvents, turnKey(value)), file = path.join(events, `${id}.json`);
+  const data = JSON.stringify(value), id = localHash(data), key = turnKey(value);
+  const events = path.join(boardEvents, key), file = path.join(events, `${id}.json`);
   // A separate short spool mutex bounds concurrent writers. It is never held
   // during extraction or a board transaction and never changes project files.
-  try { return await withLocalProjectLock(events, options, () => withLocalProjectLock(root, options, async () => {
+  try { return await withObservedTurnLocks(root, value.deckDir, [key], () => withLocalProjectLock(root, options, async () => {
   const archived = archivePath(root, value.deckDir, turnKey(value));
   if (await fs.lstat(archived).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; })) {
     const { entries } = await readArchive(archived, turnKey(value), value.deckDir);
@@ -312,7 +328,7 @@ export async function archiveObservedCapture(store: ContextDeckStore, options: R
           // An interrupted rename may leave only the redundant operational status.
           // No witness or canonical receipt is removed during recovery.
           if (!await fs.lstat(destination).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; })) { result.skipped++; continue; }
-          await withLocalProjectLock(active, options, async () => {
+          await withObservedTurnLocks(root, store.deckDir, [key], async () => {
             const { manifest } = await readArchive(destination, key, store.deckDir);
             const saved = await readPrivate(statusFile).then(raw => JSON.parse(raw)).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
             if (saved && (saved.source !== key || saved.status !== manifest.status || saved.evidenceHash !== manifest.evidenceHash)) throw new ConflictError('Active status differs from archived disposition. Review retained evidence.');
@@ -322,7 +338,7 @@ export async function archiveObservedCapture(store: ContextDeckStore, options: R
         }
         const initial = await readTurn(active, key, store.deckDir);
         if (!initial.length) { result.skipped++; continue; }
-        await withLocalProjectLock(initial[0].value.projectRoot, options, () => withLocalProjectLock(active, options, async () => {
+        await withLocalProjectLock(initial[0].value.projectRoot, options, () => withObservedTurnLocks(root, store.deckDir, [key], async () => {
           const entries = await readTurn(active, key, store.deckDir);
           for (const entry of entries) verifyBinding(entry.value, options);
           const saved = await readPrivate(statusFile).then(raw => JSON.parse(raw)).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
@@ -383,14 +399,30 @@ async function processObservedUnlocked(store: ContextDeckStore, options: Process
   const progressFile = path.join(progress, `${localHash(store.deckDir)}.json`);
   const last = await readPrivate(progressFile).then(raw => JSON.parse(raw).last as string).catch(() => '');
   const found = keys.findIndex(k => k > last), start = found < 0 ? 0 : found;
-  const selected = [...keys.slice(start), ...keys.slice(0, start)].slice(0, 20);
+  const rotated = [...keys.slice(start), ...keys.slice(0, start)];
+  let selected: string[];
+  if (rotated.length <= 20) {
+    selected = rotated;
+  } else {
+    const active: string[] = [];
+    const settled: string[] = [];
+    for (const key of rotated) {
+      const prior = await readPrivate(path.join(directory, `${key}.json`)).then(raw => JSON.parse(raw) as { status?: string }).catch(() => null);
+      if (prior?.status === 'processed' || prior?.status === 'ignored') settled.push(key);
+      else active.push(key);
+      if (active.length >= 20) break;
+    }
+    selected = [...active, ...settled].slice(0, 20);
+  }
   for (const key of selected) {
     options.signal?.throwIfAborted();
     const turnDir = path.join(boardEvents, key);
     let digest = 'unreadable';
+    let saved: { status?: string; reason?: string; source?: string; evidenceHash?: string } | null = null;
     const statusFile = path.join(directory, `${key}.json`);
     const status = async (state: keyof typeof result, reason: string) => {
       result[state]++;
+      if (saved?.status === state && saved.source === key && saved.evidenceHash === digest && (state === 'processed' || saved.reason === reason)) return;
       await writePrivate(statusFile, JSON.stringify({ status: state, reason, source: key, evidenceHash: digest, at: new Date().toISOString() }), 0o600);
     };
     try {
@@ -399,7 +431,7 @@ async function processObservedUnlocked(store: ContextDeckStore, options: Process
       if (!entries.length) continue;
       digest = state.digest;
       const prior = await fs.lstat(statusFile).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
-      const saved = prior ? JSON.parse(await readPrivate(statusFile)) : null;
+      saved = prior ? JSON.parse(await readPrivate(statusFile)) : null;
       if (saved?.status === 'blocked' && saved.evidenceHash === digest) { result.blocked++; continue; }
       for (const e of entries) verifyBinding(e.value, options);
       const normalized = state.normalized;
@@ -414,8 +446,7 @@ async function processObservedUnlocked(store: ContextDeckStore, options: Process
         if (current.digest !== digest) throw new SecurityError('Observation evidence changed during extraction. Retry after reviewing the retained turn.');
         if (context) await verifyPredecessor(root, value, context, options);
       };
-      const commitGuard = <T>(commit: () => Promise<T>) => withLocalProjectLock(value.projectRoot, options, () => withLocalProjectLock(turnDir, options, () => context?.previous
-        ? withLocalProjectLock(path.join(boardEvents, turnKey({ ...value, turn: context.previous.turn })), options, commit) : commit()));
+      const commitGuard = <T>(commit: () => Promise<T>) => withLocalProjectLock(value.projectRoot, options, () => withObservedTurnLocks(root, store.deckDir, context?.previous ? [key, turnKey({ ...value, turn: context.previous.turn })] : [key], commit));
       const consumed = await store.semanticCaptureConsumedCount(entries[0].value.board, batch.stream);
       if (consumed > 0) {
         // An observed turn is immutable. Partial receipts must never be extended
@@ -467,7 +498,8 @@ async function processObservedUnlocked(store: ContextDeckStore, options: Process
       if (error instanceof SubscriptionError) break; // Never drain further work after an auth/quota/protocol failure.
     }
   }
-  if (selected.length) await writePrivate(progressFile, JSON.stringify({ last: selected.at(-1) }));
+  const nextLast = selected.at(-1);
+  if (nextLast && nextLast !== last) await writePrivate(progressFile, JSON.stringify({ last: nextLast }));
   return result;
 }
 
