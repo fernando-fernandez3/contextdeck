@@ -222,7 +222,10 @@ export async function runWorkerOnce(
       };
 
       // H8: Write job.json with wx + 0600 inside a private 0700 mkdtemp directory
-      jobDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cdeck-job-'));
+      // macOS commonly exposes TMPDIR through /var -> /private/var. Handlers
+      // require canonical private output directories, so resolve that alias
+      // before creating the job, rather than weakening their containment check.
+      jobDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'cdeck-job-'));
       if (process.platform !== 'win32') {
         await fs.chmod(jobDir, 0o700);
       }

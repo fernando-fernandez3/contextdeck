@@ -112,3 +112,24 @@ it('blocks a claimed job when its trusted handler reports a missing local depend
   expect((await store.getJob('main', job.id))?.status).toBe('blocked');
  } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
+
+it('supplies canonical job paths when the operating system temp directory is an alias', async () => {
+ const { ContextDeckStore, trustWorkerConfig } = await import('@contextdeck/core');
+ const { runWorkerOnce } = await import('../src/worker.js');
+ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'worker-temp-alias-')); const previous = process.env.TMPDIR;
+ try {
+  const real = path.join(await fs.realpath(root), 'real'); await fs.mkdir(real);
+  const alias = path.join(root, 'alias'); await fs.symlink(real, alias, 'dir');
+  process.env.TMPDIR = alias;
+  const home = path.join(root, 'home'); const contextHome = path.join(home, '.contextdeck'); await fs.mkdir(contextHome, { recursive: true });
+  const env = { ...process.env, HOME: home, CONTEXTDECK_HOME: contextHome };
+  const store = new ContextDeckStore({ deckDir: path.join(root, 'deck'), env }); await store.createBoard({ title: 'Main', slug: 'main' });
+  const media = await store.addMedia('main', { title: 'Video', kind: 'video' }); await store.createRefreshJob('main', { artifactType: 'media', artifactId: media.id });
+  const observed = path.join(root, 'observed'); const handler = path.join(root, 'handler.cjs');
+  await fs.writeFile(handler, `const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(observed)},JSON.stringify({actual:process.env.CONTEXTDECK_JOB_FILE,canonical:fs.realpathSync(process.env.CONTEXTDECK_JOB_FILE)}));`);
+  await fs.writeFile(path.join(contextHome, 'worker.yaml'), JSON.stringify({ handlers: { video: { argv: [process.execPath, handler] } } })); await trustWorkerConfig({ env });
+  await runWorkerOnce(store, { env });
+  const result = JSON.parse(await fs.readFile(observed, 'utf8'));
+  expect(result.actual).toBe(result.canonical); expect(result.actual.startsWith(real + path.sep)).toBe(true);
+ } finally { if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous; await fs.rm(root, { recursive: true, force: true }); }
+});
