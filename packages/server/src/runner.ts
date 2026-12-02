@@ -34,6 +34,7 @@ export interface LocalRunnerInfo {
   cli: string;
   binaryPath: string;
   label: string;
+  allowLocalExecution?: boolean;
   allowQuestion: boolean;
   allowBackfill: boolean;
   allowSessionSync: boolean;
@@ -115,6 +116,8 @@ export async function detectLocalRunners(options: {
         });
     if (!binaryPath) continue;
     const nativeSupported = harness === 'codex' && Boolean(entry.native) && await verifyNativeExecutable(binaryPath).then(() => true, () => false);
+    const capOpts = { allowLocalExecution: cfg.allowLocalExecution };
+    const capAllowed = runnerCapability(harness, capOpts).execution;
     found.push({
       harness,
       ...(nativeSupported ? { native: entry.native } : {}),
@@ -122,10 +125,11 @@ export async function detectLocalRunners(options: {
       cli: meta.cli,
       binaryPath,
       label: meta.label,
-      allowQuestion: entry.allowQuestion && (nativeSupported || runnerCapability(harness).execution),
-      allowBackfill: entry.allowBackfill && (nativeSupported || runnerCapability(harness).execution),
-      allowSessionSync: entry.allowSessionSync && runnerCapability(harness).execution,
-      allowChangeRequest: entry.allowChangeRequest && runnerCapability(harness).execution,
+      allowLocalExecution: cfg.allowLocalExecution,
+      allowQuestion: entry.allowQuestion && (nativeSupported || capAllowed),
+      allowBackfill: entry.allowBackfill && (nativeSupported || capAllowed),
+      allowSessionSync: entry.allowSessionSync && capAllowed,
+      allowChangeRequest: entry.allowChangeRequest && capAllowed,
       allowReadOnlyInPlanMode: entry.allowReadOnlyInPlanMode,
       allowDangerousPermissions: entry.allowDangerousPermissions,
       timeoutSec: entry.timeoutSec,
@@ -147,7 +151,11 @@ export async function detectLocalRunners(options: {
     enabled: true,
     available: found,
     defaultHarness: cfg.defaultHarness,
-    reason: found.some(r => r.native) ? 'Pinned native transport configured; effective policy is verified before each fresh question/backfill.' : found.some(r => runnerCapability(r.harness).execution) ? `Trusted local runner ready (${found[0].label})` : runnerCapability(found[0].harness).reason,
+    reason: found.some(r => r.native)
+      ? 'Pinned native transport configured; effective policy is verified before each fresh question/backfill.'
+      : found.some(r => runnerCapability(r.harness, { allowLocalExecution: r.allowLocalExecution }).execution)
+        ? `Trusted local runner ready (${found.find(r => runnerCapability(r.harness, { allowLocalExecution: r.allowLocalExecution }).execution)?.label ?? found[0].label})`
+        : runnerCapability(found[0].harness, { allowLocalExecution: found[0].allowLocalExecution }).reason,
   };
 }
 
@@ -157,7 +165,7 @@ function isReadOnlyRunnerMode(mode: RunnerMode): boolean {
 
 function isModeAllowed(runner: LocalRunnerInfo, mode: RunnerMode): boolean {
   if (runner.harness === 'codex' && runner.native) return Boolean(runner.modes?.[mode]?.reasoning) && (mode === 'question' ? runner.allowQuestion : mode === 'backfill' ? runner.allowBackfill : false);
-  if (!runnerCapability(runner.harness).execution) return false;
+  if (!runnerCapability(runner.harness, { allowLocalExecution: runner.allowLocalExecution }).execution) return false;
   if (runner.harness === 'grok' || !runner.modes?.[mode]) return false;
   // P1 #2: Antigravity (`agy --mode plan --sandbox`) cannot guarantee tool-disabled/read-only
   // isolation (MCP tools and RW sandbox mounts may remain accessible). Disabled for read-only
@@ -392,8 +400,14 @@ export function buildRunnerArgs(runner: LocalRunnerInfo, mode: RunnerMode, promp
   if (runner.harness === 'antigravity') throw new SecurityError('Antigravity model selection has no verified command contract.');
   const modelArgs = ['--model', settings.model];
   if (settings.reasoning) {
-    if (runner.harness === 'codex') modelArgs.push('-c', `model_reasoning_effort="${settings.reasoning}"`);
-    else throw new SecurityError('Claude reasoning configuration requires a verified installed flag contract.');
+    if (runner.harness === 'codex') {
+      modelArgs.push('-c', `model_reasoning_effort="${settings.reasoning}"`);
+    } else if (runner.harness === 'claude-code') {
+      const claudeEffort = settings.reasoning === 'xhigh' ? 'high' : settings.reasoning;
+      modelArgs.push('--effort', claudeEffort);
+    } else {
+      throw new SecurityError(`${runner.harness} reasoning configuration requires a verified installed flag contract.`);
+    }
   }
   const stdinIndex = args.lastIndexOf('-');
   if (stdinIndex >= 0) args.splice(stdinIndex, 0, ...modelArgs); else args.push(...modelArgs);
@@ -456,6 +470,7 @@ function buildBaseRunnerArgs(
       '-s',
       'read-only',
       '--ephemeral',
+      '--skip-git-repo-check',
       '--ignore-user-config',
       '--ignore-rules',
       '--disable',
@@ -534,7 +549,9 @@ export async function runTrustedRunnerCommand(params: {
     if (!isModeAllowed(params.runner, params.mode)) throw new SecurityError('This native runner mode is not authorized by trusted configuration.');
     return runNativeEphemeral({ env: params.env, binary: params.runner.binaryPath, ...params.runner.native, model: settings.model, reasoning: settings.reasoning, mode: params.mode as 'question' | 'backfill', prompt: params.prompt, timeoutMs: params.timeoutMs, signal: params.signal, onSpawn: params.onSpawn });
   }
-  assertRunnerCapability(params.runner.harness);
+  assertRunnerCapability(params.runner.harness, {
+    allowLocalExecution: params.runner.allowLocalExecution,
+  });
   const isReadOnlyMode = isReadOnlyRunnerMode(params.mode);
   const args = buildRunnerArgs(params.runner, params.mode, params.prompt, params.nativeSessionId);
   if (!params.runner.modes?.[params.mode]) throw new SecurityError(`Configure an explicit model for ${params.mode} in trusted runners.yaml.`);
@@ -549,7 +566,15 @@ export async function runTrustedRunnerCommand(params: {
   };
   if (params.runner.harness === 'codex') {
     const version = await executeSupervisedCommand({ argv: [params.runner.binaryPath, '--version'], cwd: home, env: effectiveEnv, timeoutMs: 5000, maxCaptureBytes: 1000 });
-    if (!version.ok || !/\bcodex-cli 0\.164\.0\b/.test(version.stdout)) throw new SecurityError('This installed Codex version has not passed the runner compatibility gate. Expected 0.164.0.');
+    const verMatch = version.stdout.match(/\bcodex-cli (\d+)\.(\d+)\.(\d+)\b/);
+    const supportedCodex = Boolean(
+      version.ok &&
+        verMatch &&
+        (Number(verMatch[1]) > 0 || (Number(verMatch[1]) === 0 && Number(verMatch[2]) >= 164)),
+    );
+    if (!supportedCodex) {
+      throw new SecurityError('This installed Codex version has not passed the runner compatibility gate. Expected codex-cli >= 0.164.0.');
+    }
   }
 
   // Round 3 P1 (R2 P1 #1): For Claude Code non-resume read-only runs (`question`, `backfill`),

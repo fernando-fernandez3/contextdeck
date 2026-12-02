@@ -23,10 +23,14 @@ it('uses explicit per-mode model/reasoning without arbitrary argv and disables G
  expect(() => buildRunnerArgs({ ...base, harness: 'grok' }, 'question')).toThrow('disabled');
 });
 
-it('keeps production capabilities closed independently from fixture command tests', async () => {
+it('keeps production capabilities closed by default and allows only codex/claude-code on explicit allowLocalExecution opt-in', async () => {
  const native = await vi.importActual<typeof import('../src/runner-capabilities.js')>('../src/runner-capabilities.js');
  for (const harness of ['codex', 'claude-code', 'grok', 'antigravity'] as const) {
   expect(native.runnerCapability(harness).execution).toBe(false);
   expect(() => native.assertRunnerCapability(harness)).toThrow(/verified/);
  }
+ expect(native.runnerCapability('codex', { allowLocalExecution: true }).execution).toBe(true);
+ expect(native.runnerCapability('claude-code', { allowLocalExecution: true }).execution).toBe(true);
+ expect(native.runnerCapability('grok', { allowLocalExecution: true }).execution).toBe(false);
+ expect(native.runnerCapability('antigravity', { allowLocalExecution: true }).execution).toBe(false);
 });

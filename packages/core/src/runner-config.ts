@@ -56,6 +56,7 @@ export type RunnerEntryConfig = z.infer<typeof RunnerEntrySchema>;
 export const RunnerConfigSchema = z
   .object({
     enabled: z.boolean().default(false),
+    allowLocalExecution: z.boolean().default(false),
     defaultHarness: RunnerHarnessIdSchema.optional(),
     runners: z
       .object({
