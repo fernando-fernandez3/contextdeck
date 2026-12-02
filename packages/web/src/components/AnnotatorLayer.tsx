@@ -566,7 +566,7 @@ export function AnnotatorLayer({
                     : composerKind === 'note'
                       ? 'Add a board note (saved on board, visible to agents/MCP, not dispatched)...'
                       : composerKind === 'question'
-                        ? 'Ask a quick question (auto-saved to Media & Mastery Q&A)...'
+                        ? 'Ask a quick question (auto-saved to Reference Material Q&A)...'
                         : 'Describe the change for your agent to make...'
                 }
                 className="cd-input w-full rounded-lg p-2.5 pr-10 text-xs leading-relaxed"

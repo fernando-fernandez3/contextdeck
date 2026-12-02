@@ -215,6 +215,7 @@ export function BoardLens({
   const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
   const hoverTimer = useRef<number | null>(null);
   const [runningBackfill, setRunningBackfill] = useState(false);
+  const [backfillNotice, setBackfillNotice] = useState<string | null>(null);
 
   const scheduleHoverPreview = (entry: HoverCardItem, el: HTMLElement) => {
     if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
@@ -374,11 +375,14 @@ export function BoardLens({
   const handleTriggerBackfill = async () => {
     setRunningBackfill(true);
     setActionError(null);
+    setBackfillNotice(null);
     try {
       await api.runBackfill(snapshot.config.slug, {
         reason: 'Manual backfill from Board header',
         pushToCliSessions: true,
       });
+      setBackfillNotice('Refreshed LIVE_CONTEXT.md and queued sync updates.');
+      window.setTimeout(() => setBackfillNotice(null), 4500);
       onRefresh();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -406,63 +410,63 @@ export function BoardLens({
   return (
     <div className="space-y-5">
       {/* ── SLIM HEADER: Board Switcher Title + 1-Line Goal + Sync/Backfill Pill + Global Depth Control ── */}
-      <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[var(--border)]">
+      <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-start sm:justify-between gap-3 pb-3 border-b border-[var(--border)]">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2.5 flex-wrap">
             {boardOptions.length > 1 && onSelectBoard ? (
-              <>
-                <div className="relative hidden sm:inline-flex items-center max-w-full">
-                  <select
-                    aria-label="Select board"
-                    value={snapshot.config.slug}
-                    onChange={(e) => onSelectBoard(e.target.value)}
-                    className="appearance-none bg-transparent pr-7 py-0.5 text-xl font-bold tracking-tight text-[var(--ink)] cursor-pointer focus:outline-none hover:text-[var(--accent-ink)] transition max-w-[560px] truncate"
-                  >
-                    {boardOptions.map((opt) => (
-                      <option
-                        key={opt.board.slug}
-                        value={opt.board.slug}
-                        className="bg-[var(--surface)] text-[var(--ink)] text-sm"
-                      >
-                        {opt.depth > 0 ? `${'  '.repeat(opt.depth)}↳ ` : ''}
-                        {opt.board.title}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown className="w-4 h-4 text-[var(--muted)] pointer-events-none absolute right-1" />
-                </div>
-                <h1 className="sm:hidden text-xl font-bold tracking-tight text-[var(--ink)] truncate">
-                  {snapshot.config.title}
-                </h1>
-              </>
+              <div className="relative hidden sm:inline-flex items-center max-w-full">
+                <select
+                  aria-label="Select board"
+                  value={snapshot.config.slug}
+                  onChange={(e) => onSelectBoard(e.target.value)}
+                  className="appearance-none bg-transparent pr-7 py-0.5 text-xl font-bold tracking-tight text-[var(--ink)] cursor-pointer focus:outline-none hover:text-[var(--accent-ink)] transition max-w-[560px] truncate"
+                >
+                  {boardOptions.map((opt) => (
+                    <option
+                      key={opt.board.slug}
+                      value={opt.board.slug}
+                      className="bg-[var(--surface)] text-[var(--ink)] text-sm"
+                    >
+                      {opt.depth > 0 ? `${'  '.repeat(opt.depth)}↳ ` : ''}
+                      {opt.board.title}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="w-4 h-4 text-[var(--muted)] pointer-events-none absolute right-1" />
+              </div>
             ) : (
-              <h1 className="text-xl font-bold tracking-tight text-[var(--ink)] truncate">
+              <h1 className="hidden sm:block text-xl font-bold tracking-tight text-[var(--ink)] truncate">
                 {snapshot.config.title}
               </h1>
             )}
 
             {staleCount > 0 || behindSessionsCount > 0 || runningJobs.length > 0 ? (
               <Tooltip
-                title="Seamless Auto-Backfill"
+                title="Sync Board & Sessions"
                 content={
                   runningJobs.length > 0
-                    ? `Backfilling ${runningJobs.length} item(s) automatically...`
-                    : `${staleCount} outdated artifact(s) and ${behindSessionsCount} behind session(s). Click to refresh LIVE_CONTEXT.md and backfill drift.`
+                    ? `Syncing ${runningJobs.length} item(s) automatically...`
+                    : `${staleCount} outdated artifact(s) and ${behindSessionsCount} behind session(s). Click to refresh LIVE_CONTEXT.md and sync.`
                 }
               >
                 <button
                   type="button"
                   onClick={() => void handleTriggerBackfill()}
                   disabled={runningBackfill || runningJobs.length > 0}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--warn-border)] bg-[var(--warn-soft)] text-[11px] font-medium text-[var(--warn)] hover:opacity-90 transition"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--warn-border)] bg-[var(--warn-soft)] text-[11px] font-medium text-[var(--warn)] hover:opacity-90 transition whitespace-nowrap shrink-0"
                 >
                   {runningBackfill || runningJobs.length > 0 ? (
                     <>
-                      <Loader2 className="w-3 h-3 animate-spin" /> Backfilling...
+                      <Loader2 className="w-3 h-3 animate-spin" /> Syncing...
                     </>
                   ) : (
                     <>
-                      <Sparkles className="w-3 h-3" /> Backfill {staleCount + behindSessionsCount}
+                      <Sparkles className="w-3 h-3" />{' '}
+                      {staleCount > 0 && behindSessionsCount > 0
+                        ? `Sync ${staleCount + behindSessionsCount} items`
+                        : behindSessionsCount > 0
+                          ? `${behindSessionsCount} session${behindSessionsCount === 1 ? '' : 's'} behind`
+                          : `${staleCount} outdated`}
                     </>
                   )}
                 </button>
@@ -472,7 +476,7 @@ export function BoardLens({
                 title="Board Synced"
                 content="Diagrams, cheat sheets, and LIVE_CONTEXT.md match the latest governing decisions."
               >
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--ok-border)] bg-[var(--ok-soft)] text-[10px] font-medium text-[var(--ok)] cursor-help">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--ok-border)] bg-[var(--ok-soft)] text-[10px] font-medium text-[var(--ok)] cursor-help whitespace-nowrap shrink-0">
                   <CheckCircle2 className="w-3 h-3" /> Synced
                 </span>
               </Tooltip>
@@ -489,7 +493,7 @@ export function BoardLens({
               <p
                 title={snapshot.config.description}
                 className={`text-xs text-[var(--ink-2)] leading-relaxed ${
-                  globalDepth === 1 ? 'truncate' : ''
+                  globalDepth === 1 ? 'line-clamp-2 sm:line-clamp-none sm:truncate' : ''
                 }`}
               >
                 {snapshot.config.description}
@@ -506,32 +510,53 @@ export function BoardLens({
         >
           <div
             data-cd-ignore="true"
-            className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1"
+            className="inline-flex items-center justify-between sm:justify-start gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 w-full sm:w-auto shrink-0"
             style={{ boxShadow: 'var(--shadow-card)' }}
           >
-            <span className="inline-flex items-center gap-1 pl-2 pr-1 text-[10px] font-mono uppercase tracking-wider text-[var(--muted)]">
+            <span className="inline-flex items-center gap-1 pl-2 pr-1 text-[10px] font-mono uppercase tracking-wider text-[var(--muted)] shrink-0">
               <Layers className="w-3 h-3 text-[var(--accent-ink)]" /> Depth
             </span>
-            {([1, 2, 3] as DepthLevel[]).map((lvl) => (
-              <button
-                key={lvl}
-                type="button"
-                onClick={() => onChangeGlobalDepth(lvl)}
-                className="px-2.5 py-1 rounded-lg text-[11px] font-medium transition"
-                style={{
-                  background: globalDepth === lvl ? 'var(--accent)' : 'transparent',
-                  color: globalDepth === lvl ? 'var(--accent-fg)' : 'var(--ink-2)',
-                }}
-              >
-                {lvl} · {DEPTH_META[lvl].label}
-              </button>
-            ))}
+            <div className="inline-flex items-center gap-0.5">
+              {([1, 2, 3] as DepthLevel[]).map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  onClick={() => onChangeGlobalDepth(lvl)}
+                  className="px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-medium transition whitespace-nowrap"
+                  style={{
+                    background: globalDepth === lvl ? 'var(--accent)' : 'transparent',
+                    color: globalDepth === lvl ? 'var(--accent-fg)' : 'var(--ink-2)',
+                  }}
+                >
+                  {lvl} · {DEPTH_META[lvl].label}
+                </button>
+              ))}
+            </div>
             <kbd className="hidden sm:inline-block font-mono text-[10px] px-1.5 py-0.5 mr-1 rounded bg-[var(--surface-2)] text-[var(--muted)]">
               [ ]
             </kbd>
           </div>
         </Tooltip>
       </div>
+
+      {backfillNotice && (
+        <div
+          role="status"
+          className="rounded-lg border border-[var(--ok-border)] bg-[var(--ok-soft)] px-3.5 py-2 text-xs text-[var(--ok)] flex items-center justify-between gap-2"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            {backfillNotice}
+          </span>
+          <button
+            type="button"
+            onClick={() => setBackfillNotice(null)}
+            className="cd-btn-ghost px-1.5 py-0.5 rounded text-[11px]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {actionError && (
         <div
@@ -720,7 +745,7 @@ export function BoardLens({
                   code={mermaidDraft}
                   theme={theme}
                   themeId={themeId}
-                  heightClass={archDepth === 1 ? 'h-[450px]' : 'h-[530px]'}
+                  heightClass={archDepth === 1 ? 'h-[500px]' : 'h-[560px]'}
                 />
               </div>
             </div>
@@ -914,13 +939,22 @@ export function BoardLens({
                     onDoubleClick={toggleLocal}
                     className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/55 p-3.5 space-y-2 transition hover:border-[var(--border-strong)]"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-xs font-semibold text-[var(--ink)]">
-                        <AnnotatedText text={sec.title} notes={briefNotes} onOpenNote={onOpenNote} />
-                      </h3>
-                      <div className="flex items-center gap-1.5">
-                        {localLvl >= 2 &&
-                          sec.linkedDecisionIds.map((id) => (
+                    <div className="space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <h3 className="text-xs font-semibold text-[var(--ink)] min-w-0 leading-snug">
+                          <AnnotatedText text={sec.title} notes={briefNotes} onOpenNote={onOpenNote} />
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={toggleLocal}
+                          className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)] transition shrink-0"
+                        >
+                          {localLvl === 1 ? '+ detail' : '− glance'}
+                        </button>
+                      </div>
+                      {localLvl >= 2 && sec.linkedDecisionIds.length > 0 && (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {sec.linkedDecisionIds.map((id) => (
                             <DecisionChip
                               key={id}
                               id={id}
@@ -928,14 +962,8 @@ export function BoardLens({
                               onInspect={onInspectDecision}
                             />
                           ))}
-                        <button
-                          type="button"
-                          onClick={toggleLocal}
-                          className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)] transition"
-                        >
-                          {localLvl === 1 ? '+ detail' : '− glance'}
-                        </button>
-                      </div>
+                        </div>
+                      )}
                     </div>
 
                     {localLvl === 1 ? (
@@ -1209,9 +1237,38 @@ export function BoardLens({
         )}
 
         {workDepth === 3 && (
-          <div className="pt-3 border-t border-[var(--border)] space-y-6">
+          <div className="pt-3 border-t border-[var(--border)] space-y-5">
+            {snapshot.decisions.length > 0 && (
+              <div className="space-y-2">
+                <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted)] font-semibold">
+                  Governing Decisions ({snapshot.decisions.length})
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                  {snapshot.decisions.map((d) => (
+                    <button
+                      type="button"
+                      key={d.id}
+                      onClick={() => onInspectDecision(d.id)}
+                      className="w-full text-left cd-well rounded-lg px-3 py-2 flex items-center justify-between gap-2 hover:border-[var(--border-strong)] transition"
+                    >
+                      <span
+                        className={`text-xs font-medium truncate ${
+                          d.status === 'superseded'
+                            ? 'line-through text-[var(--muted)]'
+                            : 'text-[var(--ink)]'
+                        }`}
+                      >
+                        {d.title}
+                      </span>
+                      <StatusBadge status={d.status} />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <TasksLens
               snapshot={snapshot}
+              embedded
               onRefresh={onRefresh}
               onInspectDecision={onInspectDecision}
             />

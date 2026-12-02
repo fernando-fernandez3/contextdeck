@@ -25,6 +25,17 @@ export function ContextPackModal({
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  useEffect(() => {
     if (mode === 'export') {
       api
         .getContextPack(boardSlug, includeProtocol)
@@ -57,10 +68,14 @@ export function ContextPackModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      onClick={onClose}
+    >
       <div
         className="cd-card w-full max-w-3xl rounded-xl overflow-hidden flex flex-col max-h-[85vh]"
         style={{ boxShadow: 'var(--shadow-modal)' }}
+        onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-2 px-5 py-3.5 border-b border-[var(--border)] bg-[var(--surface-2)]">
           <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5">

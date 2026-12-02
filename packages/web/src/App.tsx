@@ -72,6 +72,7 @@ export function App() {
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<BoardSnapshot | null>(null);
   const [catchUp, setCatchUp] = useState<CatchUpReport | null>(null);
+  const [coverageAttentionCount, setCoverageAttentionCount] = useState(0);
   const [activeLens, setActiveLens] = useState<string>('brief');
   const [globalDepth, setGlobalDepth] = useState<DepthLevel>(1);
 
@@ -146,6 +147,16 @@ export function App() {
           if (isCurrentRequest()) setRunners(res);
         })
         .catch(() => {});
+      api
+        .getCoverage(slug)
+        .then((rows) => {
+          if (isCurrentRequest()) {
+            setCoverageAttentionCount(rows.length);
+          }
+        })
+        .catch(() => {
+          if (isCurrentRequest()) setCoverageAttentionCount(0);
+        });
     } catch (err) {
       if (!isCurrentRequest()) return;
       if (err instanceof AuthExpiredError) {
@@ -325,6 +336,7 @@ export function App() {
     setHistoryOpen(false);
     setSnapshot((prev) => (prev?.config.slug === slug ? prev : null));
     setCatchUp(null);
+    setCoverageAttentionCount(0);
     void loadBoard(slug);
   };
 
@@ -380,9 +392,13 @@ export function App() {
   const staleArtifacts = snapshot?.drift.staleArtifacts.length ?? 0;
   const totalDrift = behindSessions + staleArtifacts;
   const runningAnnotations = (snapshot?.annotations ?? []).filter((a) => a.status === 'running').length;
+  const failedAnnotations = (snapshot?.annotations ?? []).filter((a) => a.status === 'error').length;
   const catchUpDecisionsCount = catchUp?.decisionsChanged.length ?? 0;
   const catchUpStaleCount = catchUp?.staleArtifacts.length ?? 0;
-  const catchUpAttentionCount = catchUpDecisionsCount + catchUpStaleCount;
+  const catchUpReviewCount = catchUp?.hasUnseen
+    ? Math.max(catchUpStaleCount, coverageAttentionCount)
+    : catchUpStaleCount;
+  const catchUpAttentionCount = catchUpDecisionsCount + catchUpReviewCount;
 
   if (authExpired) {
     return (
@@ -509,8 +525,8 @@ export function App() {
                     catchUpDecisionsCount > 0
                       ? `${catchUpDecisionsCount} decision change(s)`
                       : null,
-                    catchUpStaleCount > 0
-                      ? `${catchUpStaleCount} outdated artifact(s)`
+                    catchUpReviewCount > 0
+                      ? `${catchUpReviewCount} artifact(s) needing review`
                       : null,
                   ]
                     .filter(Boolean)
@@ -561,7 +577,11 @@ export function App() {
 
               <Tooltip
                 title="Notes & Agent Inbox"
-                content="View your pinned board notes, Q&A chats, and change requests in a resizable right-side drawer."
+                content={
+                  failedAnnotations > 0
+                    ? `${failedAnnotations} agent request(s) failed. Click to review or retry.`
+                    : 'View your pinned board notes, Q&A chats, and change requests in a resizable right-side drawer.'
+                }
                 placement="right"
               >
                 <button
@@ -572,12 +592,15 @@ export function App() {
                     setNotesDrawerOpen(true);
                   }}
                   aria-label="Notes & Agent Inbox"
-                  className="w-9 h-9 rounded-lg flex items-center justify-center border border-[var(--border)] bg-[var(--surface-2)] text-[var(--ink-2)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition"
+                  className="relative w-9 h-9 rounded-lg flex items-center justify-center border border-[var(--border)] bg-[var(--surface-2)] text-[var(--ink-2)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition"
                 >
                   {runningAnnotations > 0 ? (
                     <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-ink)]" />
                   ) : (
                     <Inbox className="w-4 h-4" />
+                  )}
+                  {failedAnnotations > 0 && runningAnnotations === 0 && (
+                    <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[var(--danger)]" />
                   )}
                 </button>
               </Tooltip>
@@ -912,6 +935,7 @@ export function App() {
                 onRefresh={() => void loadBoard(snapshot.config.slug)}
                 onInspectDecision={(id) => setInspectedDecisionId(id)}
                 onNavigateLens={navigateLens}
+                onOpenReference={handleOpenReference}
                 onOpenNote={handleOpenNote}
               />
             </Suspense>
@@ -976,6 +1000,7 @@ export function App() {
             }}
             onRefresh={() => void loadBoard(snapshot.config.slug)}
             onNavigateLens={navigateLens}
+            onOpenReference={handleOpenReference}
           />
 
           <ReferenceSheetDrawer
@@ -998,6 +1023,7 @@ export function App() {
               setInspectedDecisionId(null);
               navigateLens(lens);
             }}
+            onOpenReference={handleOpenReference}
             onRefresh={() => void loadBoard(snapshot.config.slug)}
           />
 
@@ -1020,7 +1046,7 @@ export function App() {
         themeId={themeId}
         onSelectBoard={handleSelectBoard}
         onNavigateLens={navigateLens}
-        onOpenReference={() => handleOpenReference(null)}
+        onOpenReference={(target) => handleOpenReference(target ?? null)}
         onCreateBoard={() => setShowNewBoard(true)}
         onInspectDecision={(id) => setInspectedDecisionId(id)}
         onOpenPack={(mode) => setPackModal(mode)}

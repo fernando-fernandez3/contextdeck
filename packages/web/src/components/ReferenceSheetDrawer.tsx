@@ -79,14 +79,9 @@ export function ReferenceSheetDrawer({
 
         {/* Clean Single-Row Sheet Header */}
         <div className="flex items-center justify-between gap-3 px-6 py-3.5 border-b border-[var(--border)] bg-[var(--surface)] shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <h2 className="text-sm font-semibold text-[var(--ink)] truncate">
-              Reference Material
-            </h2>
-            <span className="hidden sm:inline font-mono text-[10px] text-[var(--muted)]">
-              Click outside or press ESC to return to Board
-            </span>
-          </div>
+          <h2 className="text-sm font-semibold text-[var(--ink)] truncate">
+            Reference Material
+          </h2>
           <button
             type="button"
             onClick={onClose}

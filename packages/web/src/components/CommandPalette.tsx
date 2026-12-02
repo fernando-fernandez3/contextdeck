@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { BoardConfig, BoardSnapshot } from '../types';
 import { THEMES, type ThemeId, type ThemeMode } from '../theme';
+import type { MediaJumpTarget } from './BoardLens';
 
 interface CommandItem {
   id: string;
@@ -35,7 +36,7 @@ interface CommandPaletteProps {
   themeId: ThemeId;
   onSelectBoard: (slug: string) => void;
   onNavigateLens: (lens: string) => void;
-  onOpenReference?: () => void;
+  onOpenReference?: (target?: MediaJumpTarget | null) => void;
   onCreateBoard?: () => void;
   onInspectDecision: (decisionId: string) => void;
   onOpenPack: (mode: 'export' | 'import') => void;
@@ -73,12 +74,9 @@ export function CommandPalette({
     const out: CommandItem[] = [
       { id: 'lens-brief', group: 'Navigate', title: 'Go to Board (Architecture + Depth Brief)', shortcut: '1', icon: 'lens', run: () => onNavigateLens('brief') },
       { id: 'lens-sessions', group: 'Navigate', title: 'Go to Sessions & Auto-Backfill', shortcut: '2', icon: 'lens', run: () => onNavigateLens('sessions') },
-      { id: 'lens-reference', group: 'Navigate', title: 'Open Reference Material Sheet', shortcut: '3', icon: 'media', run: () => (onOpenReference ? onOpenReference() : onNavigateLens('media')) },
+      { id: 'lens-reference', group: 'Navigate', title: 'Open Reference Material Sheet', shortcut: '3', icon: 'media', run: () => (onOpenReference ? onOpenReference(null) : onNavigateLens('media')) },
       { id: 'lens-catchup', group: 'Navigate', title: 'Go to Catch up (Capture & Review)', shortcut: '4', icon: 'lens', run: () => onNavigateLens('catchup') },
-      { id: 'lens-decisions', group: 'Navigate', title: 'Go to Architecture & Decisions', icon: 'lens', run: () => onNavigateLens('decisions') },
-      { id: 'lens-tasks', group: 'Navigate', title: 'Go to Tasks (Work Board)', icon: 'task', run: () => onNavigateLens('tasks') },
-      { id: 'lens-media', group: 'Navigate', title: 'Go to Media & Mastery (Full View)', icon: 'media', run: () => onNavigateLens('media') },
-      { id: 'act-copy', group: 'Actions', title: 'Web Chat Bridge (Copy Context Pack)', shortcut: 'C', icon: 'action', run: () => onOpenPack('export') },
+      { id: 'act-copy', group: 'Actions', title: 'Web Chat Bridge (Copy Context Pack)', icon: 'action', run: () => onOpenPack('export') },
       { id: 'act-paste', group: 'Actions', title: 'Web Chat Bridge (Paste Update)', icon: 'action', run: () => onOpenPack('import') },
       ...(snapshot
         ? [
@@ -105,6 +103,9 @@ export function CommandPalette({
         icon: 'action',
         run: onToggleTheme,
       },
+      { id: 'lens-decisions', group: 'More Views', title: 'Go to Architecture & Decisions', icon: 'lens', run: () => onNavigateLens('decisions') },
+      { id: 'lens-tasks', group: 'More Views', title: 'Go to Tasks (Work Board)', icon: 'task', run: () => onNavigateLens('tasks') },
+      { id: 'lens-media', group: 'More Views', title: 'Go to Media & Mastery (Full View)', icon: 'media', run: () => onNavigateLens('media') },
     ];
 
     for (const t of THEMES) {
@@ -163,26 +164,28 @@ export function CommandPalette({
       for (const m of snapshot.media) {
         out.push({
           id: `media-${m.id}`,
-          group: 'Media & Quizzes',
+          group: 'Reference Material',
           title: m.title,
-          subtitle: m.kind,
+          subtitle: m.kind === 'doc' ? 'cheat sheet' : m.kind,
           icon: 'media',
-          run: () => onNavigateLens('media'),
+          run: () =>
+            onOpenReference ? onOpenReference({ kind: 'media', id: m.id }) : onNavigateLens('media'),
         });
       }
       for (const q of snapshot.quizzes) {
         out.push({
           id: `quiz-${q.id}`,
-          group: 'Media & Quizzes',
+          group: 'Reference Material',
           title: q.title,
           subtitle: `quiz · ${q.questions.length} Qs`,
           icon: 'media',
-          run: () => onNavigateLens('media'),
+          run: () =>
+            onOpenReference ? onOpenReference({ kind: 'quiz', id: q.id }) : onNavigateLens('media'),
         });
       }
     }
     return out;
-  }, [boards, snapshot, theme, themeId, onNavigateLens, onOpenPack, onToggleTheme, onSelectTheme, onSelectBoard, onInspectDecision]);
+  }, [boards, snapshot, theme, themeId, onNavigateLens, onOpenReference, onCreateBoard, onOpenPack, onToggleTheme, onSelectTheme, onSelectBoard, onInspectDecision]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

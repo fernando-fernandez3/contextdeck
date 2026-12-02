@@ -14,15 +14,15 @@ export function ConfirmationBadges({
   return (
     <div className="space-y-1">
       {entries.map(([staleDecId, conf]) => (
-        <div key={staleDecId} className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+        <div key={staleDecId} className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
           <StatusBadge status="confirmed" label="Confirmed" />
           <span>
             confirmed by{' '}
-            <span className="text-zinc-200">
+            <span className="text-[var(--ink)]">
               {conf.actorType === 'agent' ? `agent (${conf.confirmedBy})` : conf.confirmedBy}
             </span>{' '}
-            against <span className="font-mono text-zinc-200">{conf.againstDecisionId}</span>
-            {conf.note ? ` — ${conf.note}` : ''}
+            against <span className="font-mono text-[var(--ink)]">{conf.againstDecisionId}</span>
+            {conf.note ? ` · ${conf.note}` : ''}
           </span>
         </div>
       ))}
@@ -111,7 +111,7 @@ export function StaleArtifactActions({
             type="button"
             disabled={busy !== null}
             onClick={() => void handleQueueRefresh()}
-            className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-medium text-white transition"
+            className="cd-btn-primary px-2.5 py-1.5 rounded-lg disabled:opacity-50 text-xs transition"
           >
             {busy === 'queue' ? 'Queueing...' : 'Queue refresh'}
           </button>
@@ -121,7 +121,7 @@ export function StaleArtifactActions({
           type="button"
           disabled={busy !== null}
           onClick={() => setConfirmOpen((v) => !v)}
-          className="px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-xs font-medium text-zinc-200 transition"
+          className="cd-btn-secondary px-2.5 py-1.5 rounded-lg disabled:opacity-50 text-xs transition"
         >
           Still accurate
         </button>
@@ -134,12 +134,12 @@ export function StaleArtifactActions({
             value={note}
             onChange={(e) => setNote(e.target.value)}
             placeholder="Optional note"
-            className="flex-1 min-w-[160px] rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500"
+            className="cd-input flex-1 min-w-[160px] rounded-lg px-2.5 py-1.5 text-xs"
           />
           <button
             type="submit"
             disabled={busy !== null}
-            className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-medium text-white"
+            className="cd-btn-primary px-2.5 py-1.5 rounded-lg disabled:opacity-50 text-xs"
           >
             {busy === 'confirm' ? 'Saving...' : 'Confirm'}
           </button>
@@ -149,14 +149,14 @@ export function StaleArtifactActions({
               setConfirmOpen(false);
               setNote('');
             }}
-            className="px-2 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-zinc-200"
+            className="cd-btn-ghost px-2 py-1.5 rounded-lg text-xs"
           >
             Cancel
           </button>
         </form>
       )}
 
-      {error && <div className="text-xs text-rose-300">{error}</div>}
+      {error && <div className="text-xs text-[var(--danger)]">{error}</div>}
     </div>
   );
 }

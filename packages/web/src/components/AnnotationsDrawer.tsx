@@ -19,6 +19,7 @@ import type { Annotation, BoardSnapshot } from '../types';
 import { api } from '../api';
 import { formatRegionLabel } from '../utils/regions';
 import { useDrawerWidth } from '../utils/useDrawerWidth';
+import type { MediaJumpTarget } from './BoardLens';
 import { HarnessBadge, MarkdownView } from './Badge';
 import { Tooltip } from './Tooltip';
 
@@ -30,6 +31,7 @@ interface AnnotationsDrawerProps {
   onClose: () => void;
   onRefresh: () => void;
   onNavigateLens: (lens: string) => void;
+  onOpenReference?: (target: MediaJumpTarget) => void;
 }
 
 function formatClock(iso?: string): string {
@@ -69,6 +71,7 @@ export function AnnotationsDrawer({
   onClose,
   onRefresh,
   onNavigateLens,
+  onOpenReference,
 }: AnnotationsDrawerProps) {
   const [filter, setFilter] = useState<'all' | 'question' | 'change_request' | 'note'>('all');
   const { width, resizing, onResizeStart } = useDrawerWidth(
@@ -173,14 +176,10 @@ export function AnnotationsDrawer({
           </div>
         </div>
 
-        <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-[var(--border)] bg-[var(--surface-2)]">
-          <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-[var(--ink)]">Notes, Q&amp;A &amp; Agent Inbox</h2>
-            <p className="text-[11px] text-[var(--muted)] leading-snug mt-0.5">
-              Your messages on the right · Agent replies on the left · Press{' '}
-              <kbd className="font-mono text-[var(--ink-2)]">A</kbd> anywhere (even here) to annotate · Drag left edge to resize.
-            </p>
-          </div>
+        <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border)] bg-[var(--surface-2)]">
+          <h2 className="text-sm font-semibold text-[var(--ink)] truncate">
+            Notes, Q&amp;A &amp; Agent Inbox
+          </h2>
           <button
             onClick={onClose}
             data-cd-ignore="true"
@@ -419,9 +418,14 @@ export function AnnotationsDrawer({
                     <div className="pt-1 flex items-center justify-between text-[11px] text-[var(--muted)]">
                       <span>Saved to Reference Material</span>
                       <button
+                        type="button"
                         onClick={() => {
-                          onNavigateLens('media');
                           onClose();
+                          if (onOpenReference) {
+                            onOpenReference({ kind: 'qa', id: ann.id });
+                          } else {
+                            onNavigateLens('media');
+                          }
                         }}
                         className="font-medium text-[var(--accent-ink)] hover:underline"
                       >

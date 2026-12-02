@@ -1,6 +1,6 @@
-import { useEffect } from 'react';
-import { Clock, X } from 'lucide-react';
-import type { BoardSnapshot } from '../types';
+import { useEffect, useMemo, useState } from 'react';
+import { ChevronDown, ChevronRight, Clock, X } from 'lucide-react';
+import type { BoardEvent, BoardSnapshot } from '../types';
 import { useDrawerWidth } from '../utils/useDrawerWidth';
 
 interface HistoryDrawerProps {
@@ -9,12 +9,18 @@ interface HistoryDrawerProps {
   onClose: () => void;
 }
 
+interface GroupedHistoryEntry {
+  key: string;
+  events: BoardEvent[];
+}
+
 export function HistoryDrawer({ open, snapshot, onClose }: HistoryDrawerProps) {
   const { width, resizing, onResizeStart } = useDrawerWidth(
     'contextdeck-drawer-width-history',
     460,
     360,
   );
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (!open) return;
@@ -28,9 +34,26 @@ export function HistoryDrawer({ open, snapshot, onClose }: HistoryDrawerProps) {
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  if (!open) return null;
+  const groupedEvents = useMemo<GroupedHistoryEntry[]>(() => {
+    const recent = [...snapshot.events].reverse().slice(0, 80);
+    const out: GroupedHistoryEntry[] = [];
+    for (const ev of recent) {
+      const actor = ev.actor.harness || ev.actor.label || ev.actor.type;
+      const last = out[out.length - 1];
+      const lastEv = last?.events[0];
+      const lastActor = lastEv
+        ? lastEv.actor.harness || lastEv.actor.label || lastEv.actor.type
+        : null;
+      if (last && lastEv && lastEv.summary === ev.summary && lastActor === actor) {
+        last.events.push(ev);
+      } else {
+        out.push({ key: ev.id, events: [ev] });
+      }
+    }
+    return out;
+  }, [snapshot.events]);
 
-  const recentEvents = [...snapshot.events].reverse().slice(0, 60);
+  if (!open) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/40" onClick={onClose}>
@@ -55,8 +78,9 @@ export function HistoryDrawer({ open, snapshot, onClose }: HistoryDrawerProps) {
             <Clock className="w-4 h-4 text-[var(--accent-ink)]" />
             <div>
               <h2 className="text-sm font-semibold text-[var(--ink)]">Revision History</h2>
-              <p className="text-[11px] text-[var(--muted)]">
-                Hidden from the main board · {snapshot.events.length} total revisions
+              <p className="text-[11px] font-mono text-[var(--muted)]">
+                rev {snapshot.config.revision} · {snapshot.events.length} event
+                {snapshot.events.length === 1 ? '' : 's'}
               </p>
             </div>
           </div>
@@ -65,24 +89,79 @@ export function HistoryDrawer({ open, snapshot, onClose }: HistoryDrawerProps) {
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-3 bg-[var(--bg)]">
-          {recentEvents.length === 0 ? (
+        <div className="flex-1 overflow-y-auto p-5 space-y-2.5 bg-[var(--bg)]">
+          {groupedEvents.length === 0 ? (
             <div className="text-xs text-[var(--muted)]">No events yet.</div>
           ) : (
-            recentEvents.map((ev) => (
-              <div key={ev.id} className="cd-card rounded-xl p-3 flex gap-2.5 text-xs">
-                <span className="font-mono text-[10px] font-semibold text-[var(--accent-ink)] bg-[var(--accent-soft)] rounded px-1.5 py-0.5 h-fit shrink-0">
-                  r{ev.revision}
-                </span>
-                <div className="min-w-0">
-                  <div className="text-[var(--ink)] leading-snug">{ev.summary}</div>
-                  <div className="text-[10px] font-mono text-[var(--muted)] mt-0.5">
-                    {ev.actor.harness || ev.actor.label || ev.actor.type} ·{' '}
-                    {new Date(ev.timestamp).toLocaleString()}
+            groupedEvents.map((group) => {
+              const latest = group.events[0];
+              const oldest = group.events[group.events.length - 1];
+              const count = group.events.length;
+              const isExpanded = Boolean(expandedGroups[group.key]);
+
+              if (count === 1) {
+                return (
+                  <div key={group.key} className="cd-card rounded-xl p-3 flex gap-2.5 text-xs">
+                    <span className="font-mono text-[10px] font-semibold text-[var(--accent-ink)] bg-[var(--accent-soft)] rounded px-1.5 py-0.5 h-fit shrink-0">
+                      r{latest.revision}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-[var(--ink)] leading-snug">{latest.summary}</div>
+                      <div className="text-[10px] font-mono text-[var(--muted)] mt-0.5">
+                        {latest.actor.harness || latest.actor.label || latest.actor.type} ·{' '}
+                        {new Date(latest.timestamp).toLocaleString()}
+                      </div>
+                    </div>
                   </div>
+                );
+              }
+
+              return (
+                <div key={group.key} className="cd-card rounded-xl p-3 space-y-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))
+                    }
+                    className="w-full text-left flex gap-2.5 items-start"
+                  >
+                    <span className="font-mono text-[10px] font-semibold text-[var(--accent-ink)] bg-[var(--accent-soft)] rounded px-1.5 py-0.5 h-fit shrink-0">
+                      r{oldest.revision}–r{latest.revision}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[var(--ink)] leading-snug">{latest.summary}</span>
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-2)] border border-[var(--border)] text-[var(--muted)] shrink-0">
+                          ×{count}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-mono text-[var(--muted)] mt-0.5 flex items-center gap-1">
+                        {isExpanded ? (
+                          <ChevronDown className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3 h-3 shrink-0" />
+                        )}
+                        <span>
+                          {latest.actor.harness || latest.actor.label || latest.actor.type} ·{' '}
+                          {new Date(latest.timestamp).toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="pl-3 ml-2 border-l border-[var(--border)] space-y-1.5 pt-1">
+                      {group.events.map((ev) => (
+                        <div key={ev.id} className="flex items-center justify-between gap-2 text-[11px] font-mono text-[var(--muted)]">
+                          <span>r{ev.revision}</span>
+                          <span>{new Date(ev.timestamp).toLocaleString()}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </aside>

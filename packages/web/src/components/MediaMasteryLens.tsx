@@ -146,7 +146,7 @@ function MasteryTrendBadge({ quiz }: { quiz: Quiz }) {
                 width={barW}
                 height={h}
                 rx={1.5}
-                fill={i === recentScores.length - 1 ? '#6366f1' : '#71717a'}
+                fill={i === recentScores.length - 1 ? 'var(--accent)' : 'var(--muted)'}
               />
             );
           })}
@@ -775,9 +775,28 @@ export function MediaMasteryLens({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* Left Library Rail */}
         <div className="xl:col-span-3 space-y-5">
+          {inSheet && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddDoc(true)}
+                className="cd-btn-secondary flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
+              >
+                <Plus className="w-3.5 h-3.5" /> Cheat Sheet
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowUpload(true)}
+                className="cd-btn-primary flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
+              >
+                <Upload className="w-3.5 h-3.5" /> Upload
+              </button>
+            </div>
+          )}
+
           <div className="space-y-2">
             <div className="text-[11px] font-mono uppercase tracking-wider text-[var(--muted)] font-semibold px-1 flex items-center gap-1.5">
-              <BookOpen className="w-3.5 h-3.5 text-[var(--accent-ink)]" /> Videos &amp; Docs
+              <BookOpen className="w-3.5 h-3.5 text-[var(--accent-ink)]" /> Videos &amp; Cheat Sheets
             </div>
             {snapshot.media.map((m) => {
               const isStale = staleMediaMap.has(m.id);
@@ -803,7 +822,7 @@ export function MediaMasteryLens({
                       ) : (
                         <FileText className="w-3 h-3 text-[var(--muted)]" />
                       )}
-                      {m.kind}
+                      {m.kind === 'doc' ? 'cheat sheet' : m.kind}
                     </span>
                     {isStale && (
                       <Tooltip
@@ -917,25 +936,23 @@ export function MediaMasteryLens({
         <div className="cd-card xl:col-span-9 rounded-xl p-6 min-h-[580px]">
           {activeQa ? (
             <div className="space-y-5" data-cd-region="media-qa-detail">
-              <div className="flex items-start justify-between gap-3 border-b border-[var(--border)] pb-4">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="inline-flex items-center gap-1 font-mono text-[11px] uppercase tracking-wider text-[var(--accent-ink)] font-semibold">
-                      Saved Q&amp;A
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-xs text-[var(--muted)]">
-                      <MapPin className="w-3 h-3" /> From {formatRegionLabel(activeQa.regionLabel, activeQa.lens)}
-                    </span>
-                  </div>
-                  <h3 className="text-base font-semibold text-[var(--ink)]">{activeQa.prompt}</h3>
+              <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
+                <div className="flex items-center gap-2 flex-wrap min-w-0">
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] uppercase tracking-wider text-[var(--accent-ink)] font-semibold">
+                    Saved Q&amp;A
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-xs text-[var(--muted)]">
+                    <MapPin className="w-3 h-3 shrink-0" /> From {formatRegionLabel(activeQa.regionLabel, activeQa.lens)}
+                  </span>
                 </div>
                 <button
+                  type="button"
                   onClick={async () => {
                     await api.deleteAnnotation(snapshot.config.slug, activeQa.id);
                     setSelected(null);
                     onRefresh();
                   }}
-                  className="cd-btn-ghost p-1.5 rounded-lg hover:text-[var(--danger)]"
+                  className="cd-btn-ghost p-1.5 rounded-lg hover:text-[var(--danger)] shrink-0"
                   title="Delete Q&A"
                 >
                   <Trash2 className="w-4 h-4" />
@@ -1024,7 +1041,7 @@ export function MediaMasteryLens({
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--accent-ink)] font-semibold">
-                      {activeMedia.kind}
+                      {activeMedia.kind === 'doc' ? 'cheat sheet' : activeMedia.kind}
                     </span>
                     {activeMedia.basedOnDecisions.map((d) => (
                       <DecisionChip

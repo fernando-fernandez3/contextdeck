@@ -6,6 +6,7 @@ import { DecisionChip, HarnessBadge, PriorityBadge } from './Badge';
 
 interface TasksLensProps {
   snapshot: BoardSnapshot;
+  embedded?: boolean;
   onRefresh: () => void;
   onInspectDecision?: (decisionId: string) => void;
 }
@@ -17,7 +18,7 @@ const COLUMNS: Array<{ id: TaskColumn; label: string }> = [
   { id: 'done', label: 'Done' },
 ];
 
-export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensProps) {
+export function TasksLens({ snapshot, embedded = false, onRefresh, onInspectDecision }: TasksLensProps) {
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
   const [modalTask, setModalTask] = useState<Task | 'new' | null>(null);
@@ -116,12 +117,18 @@ export function TasksLens({ snapshot, onRefresh, onInspectDecision }: TasksLensP
   return (
     <div className="space-y-5 min-w-0" data-cd-region="tasks-board">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-bold tracking-tight text-[var(--ink)]">Work Board</h1>
-          <p className="text-xs text-[var(--ink-2)] mt-0.5">
-            Click any card to edit, drag across lanes, or filter by owner.
-          </p>
-        </div>
+        {embedded ? (
+          <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--muted)] font-semibold">
+            Tasks Board
+          </div>
+        ) : (
+          <div>
+            <h1 className="text-lg font-bold tracking-tight text-[var(--ink)]">Work Board</h1>
+            <p className="text-xs text-[var(--ink-2)] mt-0.5">
+              Click any card to edit, drag across lanes, or filter by owner.
+            </p>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2 max-w-full">
           <div className="inline-flex flex-wrap rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-0.5 max-w-full">

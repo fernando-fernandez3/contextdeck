@@ -25,7 +25,6 @@ import {
   Link2,
   Loader2,
   Radar,
-  RefreshCw,
   RotateCcw,
   Sparkles,
   Terminal,
@@ -37,6 +36,7 @@ import type { BoardSnapshot, DiscoveredLocalSession, Session, SessionStatus } fr
 import { api } from '../api';
 import { isSafeHttpUrl } from '../security';
 import { buildSessionDelta } from '../utils/delta';
+import type { MediaJumpTarget } from './BoardLens';
 import { DecisionChip, HarnessBadge, StatusBadge } from './Badge';
 import { SectionNotesPin } from './SectionNotesPin';
 import { InfoHint, Tooltip } from './Tooltip';
@@ -46,6 +46,7 @@ interface SessionsLensProps {
   onRefresh: () => void;
   onInspectDecision: (decisionId: string) => void;
   onNavigateLens: (lens: string) => void;
+  onOpenReference?: (target: MediaJumpTarget) => void;
   onOpenNote?: (annotationId: string) => void;
 }
 
@@ -103,7 +104,9 @@ function SessionNodeCard({ data }: NodeProps<Node<SessionNodeData>>) {
         </p>
       )}
       <div className="mt-2.5 pt-2 border-t border-[var(--border)] flex items-center justify-between text-[11px] font-mono">
-        <span className="text-[var(--muted)]">{session.id}</span>
+        <span className="text-[var(--muted)] text-[10px] truncate max-w-[140px]" title={session.id}>
+          {session.harness}
+        </span>
         {lag > 0 ? (
           <Tooltip
             title={`${lag} revision(s) behind`}
@@ -216,6 +219,7 @@ export function SessionsLens({
   onRefresh,
   onInspectDecision,
   onNavigateLens,
+  onOpenReference,
   onOpenNote,
 }: SessionsLensProps) {
   const [selectedId, setSelectedId] = useState<string | null>(snapshot.sessions[0]?.id ?? null);
@@ -227,6 +231,7 @@ export function SessionsLens({
   const [cliSyncing, setCliSyncing] = useState(false);
   const [backfilling, setBackfilling] = useState(false);
   const [hookFeedback, setHookFeedback] = useState<string | null>(null);
+  const [summarySaved, setSummarySaved] = useState(false);
   const [captureAcceptance, setCaptureAcceptance] = useState(snapshot.config.automaticallyAcceptCapturedDecisions ?? true);
   const [savingCaptureSetting, setSavingCaptureSetting] = useState(false);
   useEffect(() => { setCaptureAcceptance(snapshot.config.automaticallyAcceptCapturedDecisions ?? true); }, [snapshot.config.automaticallyAcceptCapturedDecisions]);
@@ -259,7 +264,9 @@ export function SessionsLens({
 
   const filteredSessions = useMemo(() => {
     if (filter === 'open') {
-      return snapshot.sessions.filter((s) => s.status === 'active' || s.status === 'paused');
+      return snapshot.sessions.filter(
+        (s) => s.status === 'active' || s.status === 'paused' || s.status === 'idle',
+      );
     }
     if (filter === 'done') {
       return snapshot.sessions.filter((s) => s.status === 'completed' || s.status === 'archived');
@@ -514,7 +521,11 @@ export function SessionsLens({
         reason: 'Manual backfill all from Sessions',
         pushToCliSessions: true,
       });
+      setHookFeedback('Refreshed LIVE_CONTEXT.md and queued updates.');
+      setTimeout(() => setHookFeedback(null), 4500);
       onRefresh();
+    } catch (error) {
+      setHookFeedback(error instanceof Error ? error.message : 'Backfill failed.');
     } finally {
       setBackfilling(false);
     }
@@ -528,22 +539,6 @@ export function SessionsLens({
         : 'LIVE_CONTEXT.md refreshed (hooks already wired or no CLAUDE.md/AGENTS.md in repo)',
     );
     setTimeout(() => setHookFeedback(null), 5000);
-  };
-
-  const handleSync = async () => {
-    if (!selectedSession) return;
-    setSyncFeedback(null);
-    const rev = snapshot.config.revision;
-    try {
-      await api.syncSession(snapshot.config.slug, selectedSession.id, rev);
-      setSyncFeedback({ kind: 'ok', message: `Marked session synced to r${rev}.` });
-      onRefresh();
-    } catch (err) {
-      setSyncFeedback({
-        kind: 'error',
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
   };
 
   const handleDelete = async () => {
@@ -618,19 +613,8 @@ export function SessionsLens({
         </div>
       </div>
 
-      <label className="cd-card rounded-xl px-4 py-3 flex items-center gap-3 text-xs">
-        <input type="checkbox" checked={captureAcceptance} disabled={savingCaptureSetting}
-          onChange={async (event) => {
-            const checked = event.target.checked; setCaptureAcceptance(checked); setSavingCaptureSetting(true);
-            try { await api.updateBoardConfig(snapshot.config.slug, { automaticallyAcceptCapturedDecisions: checked }); onRefresh(); }
-            catch (error) { setCaptureAcceptance(!checked); setHookFeedback(error instanceof Error ? error.message : 'Setting could not be saved.'); }
-            finally { setSavingCaptureSetting(false); }
-          }} />
-        Automatically accept captured decisions
-      </label>
-
-      {/* Seamless Auto-Backfill Control Strip */}
-      <div className="cd-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      {/* Single Compact Sync & Capture Control Strip */}
+      <div className="cd-card rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex items-center gap-3 flex-wrap">
           <Tooltip
             title="Seamless Auto-Backfill"
@@ -639,7 +623,7 @@ export function SessionsLens({
             <button
               type="button"
               onClick={() => void handleToggleAutoBackfill()}
-              className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-medium transition"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition"
               style={
                 (snapshot.config.autoBackfill ?? false)
                   ? {
@@ -659,9 +643,38 @@ export function SessionsLens({
             </button>
           </Tooltip>
 
-          <span className="text-xs text-[var(--ink-2)]">
-            Shared mirror: <code className="font-mono text-[11px] text-[var(--accent-ink)]">.contextdeck/LIVE_CONTEXT.md</code>
-          </span>
+          <Tooltip
+            title="Auto-Accept Captured Decisions"
+            content="When checked, decisions captured from local agent sessions or Quick Capture are accepted immediately. Uncheck to review them as proposed first."
+          >
+            <label className="inline-flex items-center gap-2 text-xs text-[var(--ink-2)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={captureAcceptance}
+                disabled={savingCaptureSetting}
+                onChange={async (event) => {
+                  const checked = event.target.checked;
+                  setCaptureAcceptance(checked);
+                  setSavingCaptureSetting(true);
+                  try {
+                    await api.updateBoardConfig(snapshot.config.slug, {
+                      automaticallyAcceptCapturedDecisions: checked,
+                    });
+                    onRefresh();
+                  } catch (error) {
+                    setCaptureAcceptance(!checked);
+                    setHookFeedback(
+                      error instanceof Error ? error.message : 'Setting could not be saved.',
+                    );
+                  } finally {
+                    setSavingCaptureSetting(false);
+                  }
+                }}
+              />
+              <span>Automatically accept captured decisions</span>
+            </label>
+          </Tooltip>
+
           {hookFeedback && (
             <span className="text-[11px] text-[var(--ok)] font-medium">{hookFeedback}</span>
           )}
@@ -670,12 +683,12 @@ export function SessionsLens({
         <div className="flex items-center gap-2">
           <Tooltip
             title="Wire Agent Auto-Read Hooks"
-            content="Adds a 3-line pointer to CLAUDE.md / AGENTS.md so sibling Claude Code, Codex, and Antigravity chats automatically read LIVE_CONTEXT.md before making changes."
+            content="Adds a 3-line pointer to CLAUDE.md / AGENTS.md so sibling Claude Code, Codex, and Antigravity chats automatically read .contextdeck/LIVE_CONTEXT.md before making changes."
           >
             <button
               type="button"
               onClick={() => void handleInstallHooks()}
-              className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
+              className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs"
             >
               <Link2 className="w-3.5 h-3.5" /> Wire Hooks
             </button>
@@ -684,7 +697,7 @@ export function SessionsLens({
             type="button"
             disabled={backfilling}
             onClick={() => void handleRunBackfillAll()}
-            className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs"
+            className="cd-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs"
           >
             {backfilling ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -914,12 +927,9 @@ export function SessionsLens({
                     )}
                   </div>
                 ) : (
-                  <button
-                    onClick={() => void handleSync()}
-                    className="cd-btn-secondary w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs"
-                  >
-                    <RefreshCw className="w-3 h-3" /> Synced to Latest
-                  </button>
+                  <div className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--ok-border)] bg-[var(--ok-soft)] text-xs font-medium text-[var(--ok)]">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> Up to date
+                  </div>
                 )}
               </div>
 
@@ -962,15 +972,22 @@ export function SessionsLens({
               </div>
 
               <div className="space-y-1">
-                <label className="block text-[10px] font-mono uppercase tracking-wider text-[var(--muted)]">
-                  Summary
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-[10px] font-mono uppercase tracking-wider text-[var(--muted)]">
+                    Summary
+                  </label>
+                  {summarySaved && (
+                    <span className="text-[10px] font-mono text-[var(--ok)]">Saved</span>
+                  )}
+                </div>
                 <textarea
                   defaultValue={selectedSession.summary}
                   key={selectedSession.id + selectedSession.updatedAt}
-                  onBlur={(e) => {
+                  onBlur={async (e) => {
                     if (e.target.value !== selectedSession.summary) {
-                      void handleUpdateField({ summary: e.target.value });
+                      await handleUpdateField({ summary: e.target.value });
+                      setSummarySaved(true);
+                      setTimeout(() => setSummarySaved(false), 2000);
                     }
                   }}
                   rows={3}
@@ -994,11 +1011,18 @@ export function SessionsLens({
                     ))}
                     {producedMedia.map((m) => (
                       <button
+                        type="button"
                         key={m.id}
-                        onClick={() => onNavigateLens('media')}
-                        className="text-[11px] px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-2)] text-[var(--ink-2)] hover:text-[var(--ink)]"
+                        onClick={() => {
+                          if (onOpenReference) {
+                            onOpenReference({ kind: 'media', id: m.id });
+                          } else {
+                            onNavigateLens('media');
+                          }
+                        }}
+                        className="text-[11px] px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-2)] text-[var(--ink-2)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] transition"
                       >
-                        {m.kind}: {m.title}
+                        {m.kind === 'doc' ? 'cheat sheet' : m.kind}: {m.title}
                       </button>
                     ))}
                   </div>
@@ -1071,7 +1095,22 @@ export function SessionsLens({
                 <div className="text-[11px] text-[var(--ink-2)] line-clamp-2">
                   {job.blockedReason || job.result?.error || job.result?.summary || job.reason}
                 </div>
-                {['blocked', 'failed'].includes(job.status) && <button className="cd-btn rounded-lg px-2 py-1" onClick={async () => { try { await api.retryJob(snapshot.config.slug, job.id); onRefresh(); } catch (error) { setHookFeedback(error instanceof Error ? error.message : 'Retry failed.'); } }}>Retry refresh</button>}
+                {['blocked', 'failed'].includes(job.status) && (
+                  <button
+                    type="button"
+                    className="cd-btn-secondary rounded-lg px-2.5 py-1 text-[11px]"
+                    onClick={async () => {
+                      try {
+                        await api.retryJob(snapshot.config.slug, job.id);
+                        onRefresh();
+                      } catch (error) {
+                        setHookFeedback(error instanceof Error ? error.message : 'Retry failed.');
+                      }
+                    }}
+                  >
+                    Retry refresh
+                  </button>
+                )}
               </div>
             ))}
           </div>
