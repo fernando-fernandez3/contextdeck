@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Plus, SlidersHorizontal } from 'lucide-react';
+import { Check, Plus, SlidersHorizontal } from 'lucide-react';
 import type { CatchUpReport } from '../types';
 import { api } from '../api';
 import { formatRelativeTime } from '../quiz-helpers';
-import { HarnessBadge, StatusBadge } from './Badge';
+import { StatusBadge } from './Badge';
 import { StaleArtifactActions } from './ArtifactActions';
 import { Tooltip } from './Tooltip';
 
@@ -30,7 +30,9 @@ export function CatchUpLens({ boardSlug, catchUp, onUpdated, onSelectDecision }:
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
   const [openScopeFor, setOpenScopeFor] = useState<Record<string, boolean>>({});
   const [savedScopeFor, setSavedScopeFor] = useState<Record<string, boolean>>({});
-  const [showMoreActivity, setShowMoreActivity] = useState(false);
+  const [captureNotice, setCaptureNotice] = useState<{ kind: 'ok' | 'warn'; message: string } | null>(
+    null,
+  );
 
   const reload = () => {
     void api.getCoverage(boardSlug).then(setCoverage).catch((e) => setError(String(e)));
@@ -61,12 +63,6 @@ export function CatchUpLens({ boardSlug, catchUp, onUpdated, onSelectDecision }:
       setAcking(false);
     }
   };
-
-  const secondaryActivityCount =
-    catchUp.tasksMoved.length +
-    catchUp.newSessions.length +
-    (catchUp.otherChanges?.length ?? 0) +
-    (catchUp.otherChangesTruncated ?? 0);
 
   const nothingNeedsReview =
     !catchUp.hasUnseen &&
@@ -159,8 +155,10 @@ export function CatchUpLens({ boardSlug, catchUp, onUpdated, onSelectDecision }:
                     Conflicts with accepted decisions. Open to review.
                   </p>
                 )}
-                {d.rationaleLine && (
-                  <p className="text-xs text-[var(--ink-2)] truncate">{d.rationaleLine}</p>
+                {(d.summary || d.rationaleLine) && (
+                  <p className="text-xs text-[var(--ink-2)] leading-relaxed">
+                    {d.summary || d.rationaleLine}
+                  </p>
                 )}
               </div>
             ))}
@@ -420,67 +418,30 @@ export function CatchUpLens({ boardSlug, catchUp, onUpdated, onSelectDecision }:
         </section>
       )}
 
-      {/* 5. Secondary Activity (collapsed by default so noise stays out of the way) */}
-      {secondaryActivityCount > 0 && (
-        <div className="cd-card rounded-xl overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setShowMoreActivity((v) => !v)}
-            className="w-full px-4 py-2.5 flex items-center justify-between text-xs text-[var(--muted)] hover:text-[var(--ink)] transition"
-          >
-            <span className="inline-flex items-center gap-1.5 font-medium">
-              {showMoreActivity ? (
-                <ChevronDown className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5" />
-              )}
-              Other board activity ({secondaryActivityCount})
+      {/* 5. Tasks Moved (only meaningful status changes; raw event log lives in Revision History) */}
+      {catchUp.tasksMoved.length > 0 && (
+        <section className="cd-card rounded-xl overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border)] flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-[var(--ink)]">Tasks moved</h2>
+            <span className="text-xs font-mono text-[var(--muted)]">
+              {catchUp.tasksMoved.length}
             </span>
-            <span className="text-[11px] font-mono">tasks · sessions · events</span>
-          </button>
-
-          {showMoreActivity && (
-            <div className="border-t border-[var(--border)] divide-y divide-[var(--border)]">
-              {catchUp.tasksMoved.map((t) => (
-                <div
-                  key={t.taskId}
-                  className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
-                >
-                  <span className="text-[var(--ink)] min-w-0 truncate">{t.title}</span>
-                  <span className="font-mono text-[var(--muted)] shrink-0">
-                    {t.fromColumn ? COLUMN_LABEL[t.fromColumn] ?? t.fromColumn : 'New'} →{' '}
-                    {COLUMN_LABEL[t.toColumn] ?? t.toColumn}
-                  </span>
-                </div>
-              ))}
-              {catchUp.newSessions.map((s) => (
-                <div key={s.sessionId} className="px-4 py-2 flex items-center gap-2 text-xs">
-                  <HarnessBadge harness={s.harness} />
-                  <span className="text-[var(--ink)] min-w-0 truncate">{s.title}</span>
-                </div>
-              ))}
-              {(catchUp.otherChanges ?? []).map((item, idx) => (
-                <div
-                  key={`${item.kind}-${item.at}-${idx}`}
-                  className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="text-[10px] font-mono text-[var(--muted)] shrink-0">
-                      {item.kind}
-                    </span>
-                    <span className="text-[var(--ink)] min-w-0 truncate">{item.title}</span>
-                  </div>
-                  <span className="font-mono text-[var(--muted)] shrink-0">{item.actor}</span>
-                </div>
-              ))}
-              {(catchUp.otherChangesTruncated ?? 0) > 0 && (
-                <div className="px-4 py-2 text-[11px] font-mono text-[var(--muted)]">
-                  and {catchUp.otherChangesTruncated} more
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+          </div>
+          <div className="divide-y divide-[var(--border)]">
+            {catchUp.tasksMoved.map((t) => (
+              <div
+                key={t.taskId}
+                className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <span className="text-[var(--ink)] min-w-0 truncate">{t.title}</span>
+                <span className="font-mono text-[var(--muted)] shrink-0">
+                  {t.fromColumn ? COLUMN_LABEL[t.fromColumn] ?? t.fromColumn : 'New'} →{' '}
+                  {COLUMN_LABEL[t.toColumn] ?? t.toColumn}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       {/* 6. Quiet Bottom Quick-Capture Bar */}
@@ -489,9 +450,36 @@ export function CatchUpLens({ boardSlug, catchUp, onUpdated, onSelectDecision }:
         onSubmit={(event) => {
           event.preventDefault();
           void act(async () => {
-            await api.ingestHumanText(boardSlug, text, requestId);
+            const res = await api.ingestHumanText(boardSlug, text, requestId);
             setText('');
             setRequestId(crypto.randomUUID());
+            const decCount = res.decisions?.length ?? 0;
+            const qCount = res.questions?.length ?? 0;
+            if (decCount > 0) {
+              const first = res.decisions[0];
+              setCaptureNotice({
+                kind: 'ok',
+                message:
+                  decCount === 1
+                    ? `Recorded decision: "${first.title}" (${first.status}).`
+                    : `Recorded ${decCount} decisions.`,
+              });
+            } else if (qCount > 0) {
+              const first = res.questions[0];
+              setCaptureNotice({
+                kind: 'ok',
+                message:
+                  qCount === 1
+                    ? `Added open question: "${first.title}".`
+                    : `Added ${qCount} open questions.`,
+              });
+            } else {
+              setCaptureNotice({
+                kind: 'warn',
+                message:
+                  'Nothing captured. Start with "Use ..." or "We decided ..." to record a decision, or end with "?" for an open question.',
+              });
+            }
           });
         }}
       >
@@ -511,6 +499,7 @@ export function CatchUpLens({ boardSlug, catchUp, onUpdated, onSelectDecision }:
             onChange={(event) => {
               setText(event.target.value);
               setRequestId(crypto.randomUUID());
+              if (captureNotice) setCaptureNotice(null);
             }}
           />
           <button
@@ -522,6 +511,27 @@ export function CatchUpLens({ boardSlug, catchUp, onUpdated, onSelectDecision }:
             Capture
           </button>
         </div>
+        {captureNotice && (
+          <div
+            role="status"
+            className="text-[11px] leading-snug rounded-md px-2.5 py-1.5 border"
+            style={
+              captureNotice.kind === 'ok'
+                ? {
+                    color: 'var(--ok)',
+                    borderColor: 'var(--ok-border)',
+                    background: 'var(--ok-soft)',
+                  }
+                : {
+                    color: 'var(--warn)',
+                    borderColor: 'var(--warn-border)',
+                    background: 'var(--warn-soft)',
+                  }
+            }
+          >
+            {captureNotice.message}
+          </div>
+        )}
       </form>
     </div>
   );

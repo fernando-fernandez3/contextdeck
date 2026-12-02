@@ -228,7 +228,15 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
-  ingestHumanText: (slug: string, text: string, requestId: string) => req(`/api/boards/${encodeURIComponent(slug)}/capture`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, requestId }) }),
+  ingestHumanText: (slug: string, text: string, requestId: string) =>
+    req<{ decisions: Decision[]; questions: Array<{ id: string; title: string }>; replay: boolean }>(
+      `/api/boards/${encodeURIComponent(slug)}/capture`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, requestId }),
+      },
+    ),
   getCoverage: (slug: string) => req<Array<{ artifactType: 'diagram' | 'media' | 'quiz'; artifactId: string; title: string; artifactVersion: number; evaluationId: string; state: 'needs_review' | 'outdated'; decisionIds: string[]; scopeTags: string[] | null }>>(`/api/boards/${encodeURIComponent(slug)}/coverage`),
   acknowledgeCoverage: (slug: string, artifactId: string, artifactType: string, evaluationId: string, scopeTags?: string[] | null) => req(`/api/boards/${encodeURIComponent(slug)}/coverage/${encodeURIComponent(artifactId)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ artifactType, evaluationId, ...(scopeTags !== undefined ? { scopeTags } : {}) }) }),
   getOpenQuestions: (slug: string) => req<Array<{ id: string; title: string; status: string; version: number; resolutionDecisionId: string | null }>>(`/api/boards/${encodeURIComponent(slug)}/questions`),
