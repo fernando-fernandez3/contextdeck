@@ -68,15 +68,15 @@ try {
   await checkGeometry(page, 'desktop-1440-light-page2');
   await page.screenshot({ path: path.join(OUT, '02-page2-learn.png'), fullPage: true });
 
-  // Appearance popover outside-click + Dark 130%
+  // Appearance popover outside-click + Tokyo Night 130%
   await page.locator('button[aria-label="Appearance settings"]').click();
   await page.waitForTimeout(150);
-  await page.locator('button', { hasText: 'Obsidian Ink' }).click();
+  await page.locator('button', { hasText: 'Tokyo Night' }).click();
   await page.locator('button', { hasText: '130%' }).click();
   await page.waitForTimeout(150);
   await page.mouse.click(720, 400);
   await page.waitForTimeout(150);
-  if (await page.locator('button', { hasText: 'Obsidian Ink' }).isVisible()) {
+  if (await page.locator('button', { hasText: 'Tokyo Night' }).isVisible()) {
     geometryFailures.push('[popover] Appearance popover did not close on outside click!');
   }
   await checkGeometry(page, 'desktop-1440-dark-130-page2');

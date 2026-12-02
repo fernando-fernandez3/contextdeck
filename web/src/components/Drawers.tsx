@@ -1,11 +1,14 @@
-import React, { useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Clock,
   GitCommit,
+  GripVertical,
   HelpCircle,
   Loader2,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Radio,
   Sparkles,
   StickyNote,
@@ -23,6 +26,10 @@ interface DrawersProps {
   onAskAnnotation?: (id: string) => Promise<void>;
 }
 
+const DEFAULT_WIDTH = 520;
+const MIN_WIDTH = 360;
+const STORAGE_KEY = 'contextdeck_drawer_width';
+
 export function Drawers({
   dossier,
   openDrawer,
@@ -30,6 +37,20 @@ export function Drawers({
   onResolveAnnotation,
   onAskAnnotation,
 }: DrawersProps) {
+  const [width, setWidth] = useState<number>(() => {
+    if (typeof window === 'undefined') return DEFAULT_WIDTH;
+    const saved = Number(window.localStorage.getItem(STORAGE_KEY));
+    if (Number.isFinite(saved) && saved >= MIN_WIDTH) {
+      return Math.min(saved, Math.floor(window.innerWidth * 0.88));
+    }
+    return DEFAULT_WIDTH;
+  });
+  const [resizing, setResizing] = useState(false);
+  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const lastCompactWidthRef = useRef<number>(DEFAULT_WIDTH);
+
+  const isWide = typeof window !== 'undefined' && width >= Math.min(900, Math.floor(window.innerWidth * 0.72));
+
   useEffect(() => {
     if (!openDrawer) return;
     const onKey = (e: KeyboardEvent) => {
@@ -38,6 +59,63 @@ export function Drawers({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [openDrawer, onClose]);
+
+  const onResizeStart = useCallback(
+    (e: React.PointerEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dragRef.current = { startX: e.clientX, startWidth: width };
+      setResizing(true);
+    },
+    [width],
+  );
+
+  useEffect(() => {
+    if (!resizing) return;
+    const onMove = (e: PointerEvent) => {
+      if (!dragRef.current) return;
+      const maxWidth = Math.max(MIN_WIDTH + 120, Math.floor(window.innerWidth * 0.9));
+      const delta = dragRef.current.startX - e.clientX;
+      const next = Math.max(MIN_WIDTH, Math.min(maxWidth, Math.round(dragRef.current.startWidth + delta)));
+      setWidth(next);
+    };
+    const onUp = () => {
+      setResizing(false);
+      dragRef.current = null;
+      try {
+        window.localStorage.setItem(STORAGE_KEY, String(width));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [resizing, width]);
+
+  const toggleExpand = () => {
+    const expandedTarget = Math.min(1080, Math.floor(window.innerWidth * 0.8));
+    let next: number;
+    if (isWide) {
+      next = Math.max(MIN_WIDTH, Math.min(lastCompactWidthRef.current, expandedTarget - 120));
+    } else {
+      lastCompactWidthRef.current = width;
+      next = expandedTarget;
+    }
+    setWidth(next);
+    try {
+      window.localStorage.setItem(STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   if (!openDrawer) return null;
 
@@ -48,17 +126,44 @@ export function Drawers({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <aside className="w-full max-w-md bg-[var(--surface)] border-l border-[var(--border)] h-full flex flex-col shadow-2xl">
+      <aside
+        style={{ width: `min(100vw, ${width}px)` }}
+        className={`relative bg-[var(--surface)] border-l border-[var(--border)] h-full flex flex-col shadow-2xl ${
+          resizing ? '' : 'transition-[width] duration-150 ease-out'
+        }`}
+      >
+        {/* Drag-to-resize Left Edge Handle */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize drawer"
+          title="Drag to resize sidebar (double-click to toggle wide)"
+          onPointerDown={onResizeStart}
+          onDoubleClick={toggleExpand}
+          className="hidden sm:flex absolute inset-y-0 -left-1.5 w-3 cursor-col-resize items-center justify-center group z-20"
+        >
+          <div
+            className={`h-14 w-1 rounded-full transition-colors ${
+              resizing ? 'bg-[var(--accent)]' : 'bg-transparent group-hover:bg-[var(--accent)]/60'
+            }`}
+          />
+          <GripVertical
+            className={`absolute h-4 w-4 pointer-events-none transition-opacity ${
+              resizing ? 'opacity-100 text-[var(--accent)]' : 'opacity-0 group-hover:opacity-100 text-[var(--ink-muted)]'
+            }`}
+          />
+        </div>
+
         <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border)]">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             {openDrawer === 'sessions' ? (
-              <Radio className="h-4 w-4 text-[var(--accent)]" />
+              <Radio className="h-4 w-4 shrink-0 text-[var(--accent)]" />
             ) : openDrawer === 'notes' ? (
-              <MessageSquare className="h-4 w-4 text-[var(--accent)]" />
+              <MessageSquare className="h-4 w-4 shrink-0 text-[var(--accent)]" />
             ) : (
-              <Clock className="h-4 w-4 text-[var(--accent)]" />
+              <Clock className="h-4 w-4 shrink-0 text-[var(--accent)]" />
             )}
-            <h2 className="font-semibold text-base text-[var(--ink)]">
+            <h2 className="font-semibold text-base text-[var(--ink)] truncate">
               {openDrawer === 'sessions'
                 ? 'Cross-Harness Sessions'
                 : openDrawer === 'notes'
@@ -66,14 +171,25 @@ export function Drawers({
                   : 'Auto-Sync History'}
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
-            aria-label="Close drawer"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={toggleExpand}
+              className="hidden sm:inline-flex rounded-md p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+              title={isWide ? 'Restore sidebar width' : 'Expand sidebar'}
+              aria-label={isWide ? 'Restore sidebar width' : 'Expand sidebar'}
+            >
+              {isWide ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md p-1.5 text-[var(--ink-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] cursor-pointer"
+              aria-label="Close drawer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-3">

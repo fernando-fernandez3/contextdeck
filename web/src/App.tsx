@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   Clock,
   Layers,
@@ -8,7 +9,6 @@ import {
   Moon,
   Radio,
   RefreshCw,
-  SlidersHorizontal,
   Sun,
 } from 'lucide-react';
 import type { BoardDossier, BoardSummary } from '../../src/schema';
@@ -17,6 +17,7 @@ import { StatePage } from './components/StatePage';
 import { LearnPage } from './components/LearnPage';
 import { Drawers } from './components/Drawers';
 import { AnnotatorBar } from './components/AnnotatorBar';
+import { THEMES, getThemeDefinition, normalizeThemeId, type ThemeDefinition, type ThemeId } from './themes';
 
 type PageKey = 'state' | 'learn';
 type DepthLevel = 1 | 2 | 3;
@@ -52,9 +53,10 @@ export function App() {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
 
-  const [theme, setTheme] = useState<'light' | 'dark'>(
-    () => (localStorage.getItem(STORAGE_THEME) === 'dark' ? 'dark' : 'light'),
-  );
+  const [themeId, setThemeId] = useState<ThemeId>(() => normalizeThemeId(localStorage.getItem(STORAGE_THEME)));
+  const currentTheme = getThemeDefinition(themeId);
+  const lightThemes = THEMES.filter((t) => t.mode === 'light');
+  const darkThemes = THEMES.filter((t) => t.mode === 'dark');
   const [fontScale, setFontScale] = useState<FontScale>(() => {
     const raw = Number(localStorage.getItem(STORAGE_FONT));
     return (FONT_SCALES.includes(raw as FontScale) ? raw : 115) as FontScale;
@@ -66,9 +68,10 @@ export function App() {
   const depthRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem(STORAGE_THEME, theme);
-  }, [theme]);
+    document.documentElement.setAttribute('data-theme', themeId);
+    document.documentElement.classList.toggle('dark', currentTheme.mode === 'dark');
+    localStorage.setItem(STORAGE_THEME, themeId);
+  }, [themeId, currentTheme.mode]);
 
   useEffect(() => {
     document.documentElement.style.fontSize = `${fontScale}%`;
@@ -195,7 +198,7 @@ export function App() {
         <div className="mx-auto max-w-7xl px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
           {/* Left: Brand + Project Switcher */}
           <div className="flex items-center gap-2 min-w-0 flex-1 md:flex-initial">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white dark:text-[#0b1918]">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-fg)]">
               <Layers className="h-4 w-4" />
             </div>
 
@@ -309,7 +312,7 @@ export function App() {
                         }}
                         className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
                           depth === opt.level
-                            ? 'bg-[var(--accent)] text-white dark:text-[#0b1918] border-[var(--accent)]'
+                            ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
                             : 'bg-[var(--surface-subtle)] text-[var(--ink)] border-[var(--border)] hover:bg-[var(--surface-hover)]'
                         }`}
                       >
@@ -385,15 +388,20 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setAppearanceOpen((v) => !v)}
-                className="btn-secondary p-1.5 cursor-pointer"
-                title="Appearance & Font Size"
+                className="btn-secondary p-1.5 cursor-pointer flex items-center justify-center"
+                title={`Appearance · ${currentTheme.name} (${fontScale}%)`}
                 aria-label="Appearance settings"
               >
-                <SlidersHorizontal className="h-4 w-4" />
+                <span
+                  className="w-4 h-4 rounded-full border border-black/25 block"
+                  style={{
+                    background: `linear-gradient(135deg, ${currentTheme.swatches[0]} 50%, ${currentTheme.swatches[2]} 50%)`,
+                  }}
+                />
               </button>
 
               {appearanceOpen && (
-                <div className="absolute right-0 mt-1.5 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-3.5 shadow-xl space-y-3 z-50">
+                <div className="absolute right-0 mt-1.5 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-3 shadow-xl space-y-3 z-50 max-h-[82vh] overflow-y-auto">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between font-mono-ui text-[0.68rem] uppercase tracking-wider text-[var(--ink-muted)]">
                       <span>Font Size</span>
@@ -407,7 +415,7 @@ export function App() {
                           onClick={() => setFontScale(scale)}
                           className={`rounded-md border py-1 text-xs font-medium cursor-pointer ${
                             fontScale === scale
-                              ? 'bg-[var(--accent)] text-white dark:text-[#0b1918] border-[var(--accent)]'
+                              ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
                               : 'bg-[var(--surface-subtle)] text-[var(--ink)] border-[var(--border)] hover:bg-[var(--surface-hover)]'
                           }`}
                         >
@@ -417,37 +425,57 @@ export function App() {
                     </div>
                   </div>
 
-                  <div className="space-y-1.5 pt-2 border-t border-[var(--border)]">
-                    <div className="font-mono-ui text-[0.68rem] uppercase tracking-wider text-[var(--ink-muted)]">
-                      Theme
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setTheme('light')}
-                        className={`flex items-center justify-center gap-1.5 rounded-md border py-1.5 text-xs font-medium cursor-pointer ${
-                          theme === 'light'
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]'
-                            : 'bg-[var(--surface-subtle)] text-[var(--ink-secondary)] border-[var(--border)]'
-                        }`}
-                      >
-                        <Sun className="h-3.5 w-3.5" />
-                        Studio Paper
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setTheme('dark')}
-                        className={`flex items-center justify-center gap-1.5 rounded-md border py-1.5 text-xs font-medium cursor-pointer ${
-                          theme === 'dark'
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]'
-                            : 'bg-[var(--surface-subtle)] text-[var(--ink-secondary)] border-[var(--border)]'
-                        }`}
-                      >
-                        <Moon className="h-3.5 w-3.5" />
-                        Obsidian Ink
-                      </button>
-                    </div>
-                  </div>
+                  {([
+                    { label: 'Light Themes', icon: Sun, list: lightThemes },
+                    { label: 'Dark Themes', icon: Moon, list: darkThemes },
+                  ] as Array<{ label: string; icon: typeof Sun; list: ThemeDefinition[] }>).map(
+                    ({ label, icon: Icon, list }) => (
+                      <div key={label} className="space-y-1 pt-2 border-t border-[var(--border)]">
+                        <div className="flex items-center gap-1.5 px-1 font-mono-ui text-[0.65rem] uppercase tracking-wider text-[var(--ink-muted)]">
+                          <Icon className="h-3 w-3" />
+                          <span>{label}</span>
+                        </div>
+                        <div className="space-y-0.5">
+                          {list.map((t) => {
+                            const active = t.id === themeId;
+                            return (
+                              <button
+                                key={t.id}
+                                type="button"
+                                onClick={() => setThemeId(t.id)}
+                                className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
+                                  active
+                                    ? 'bg-[var(--accent-soft)] text-[var(--ink)]'
+                                    : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-subtle)]'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <span className="inline-flex items-center -space-x-1 shrink-0" aria-hidden="true">
+                                    {t.swatches.map((hex, idx) => (
+                                      <span
+                                        key={idx}
+                                        className="w-3.5 h-3.5 rounded-full border border-black/20"
+                                        style={{ backgroundColor: hex }}
+                                      />
+                                    ))}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-medium truncate leading-tight text-[var(--ink)]">
+                                      {t.name}
+                                    </div>
+                                    <div className="font-mono-ui text-[0.65rem] text-[var(--ink-muted)] truncate">
+                                      {t.origin}
+                                    </div>
+                                  </div>
+                                </div>
+                                {active && <Check className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ),
+                  )}
                 </div>
               )}
             </div>
