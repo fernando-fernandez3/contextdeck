@@ -239,7 +239,7 @@ export function BoardLens({
 
   useEffect(() => {
     if (!depthOpen) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (!depthContainerRef.current?.contains(e.target as Node)) {
         setDepthOpen(false);
       }
@@ -247,10 +247,10 @@ export function BoardLens({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setDepthOpen(false);
     };
-    document.addEventListener('mousedown', onDown);
+    window.addEventListener('pointerdown', onDown, true);
     window.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey);
     };
   }, [depthOpen]);

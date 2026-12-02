@@ -247,7 +247,7 @@ export function App() {
   // Close mobile More menu on outside click / Escape
   useEffect(() => {
     if (!moreMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (!moreMenuRef.current?.contains(e.target as Node)) {
         setMoreMenuOpen(false);
       }
@@ -255,10 +255,10 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setMoreMenuOpen(false);
     };
-    document.addEventListener('mousedown', onDown);
+    window.addEventListener('pointerdown', onDown, true);
     window.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey);
     };
   }, [moreMenuOpen]);
