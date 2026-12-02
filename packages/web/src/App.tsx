@@ -48,6 +48,55 @@ import { Tooltip } from './components/Tooltip';
 const SessionsLensLazy = lazy(() => import('./components/SessionsLens'));
 
 const VALID_LENSES = new Set(['brief', 'sessions', 'catchup', 'decisions', 'tasks', 'media']);
+const LAST_BOARD_STORAGE_KEY = 'contextdeck_last_board';
+
+function readStoredBoardSlug(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(LAST_BOARD_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredBoardSlug(slug: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (slug) {
+      window.localStorage.setItem(LAST_BOARD_STORAGE_KEY, slug);
+    } else {
+      window.localStorage.removeItem(LAST_BOARD_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function pickInitialBoardSlug(
+  boards: BoardConfig[],
+  currentSlug: string | null,
+  defaultBoard: string | null,
+): string | null {
+  if (currentSlug && boards.some((b) => b.slug === currentSlug)) return currentSlug;
+  const saved = readStoredBoardSlug();
+  if (saved && boards.some((b) => b.slug === saved)) return saved;
+
+  const defaultEntry = defaultBoard ? boards.find((b) => b.slug === defaultBoard) : undefined;
+  const otherBoards = boards.filter((b) => b.slug !== defaultBoard);
+  if (
+    defaultEntry &&
+    (defaultEntry.slug === 'main' || defaultEntry.slug === 'general') &&
+    defaultEntry.revision <= 1 &&
+    otherBoards.length > 0
+  ) {
+    const mostRecent = [...otherBoards].sort((a, b) =>
+      String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')),
+    )[0];
+    if (mostRecent) return mostRecent.slug;
+  }
+
+  return defaultBoard ?? boards[0]?.slug ?? null;
+}
 
 function ContextDeckMark() {
   return (
@@ -176,12 +225,7 @@ export function App() {
       setAuthenticated(true);
       const { boards: list, defaultBoard } = await api.listBoards();
       setBoards(list);
-      const nextSlug =
-        (selectedSlugRef.current && list.some((b) => b.slug === selectedSlugRef.current)
-          ? selectedSlugRef.current
-          : defaultBoard) ??
-        list[0]?.slug ??
-        null;
+      const nextSlug = pickInitialBoardSlug(list, selectedSlugRef.current, defaultBoard);
       if (nextSlug !== selectedSlugRef.current) {
         setRegionMode(false);
         setPackModal(null);
@@ -326,6 +370,7 @@ export function App() {
 
   const handleSelectBoard = (slug: string) => {
     selectedSlugRef.current = slug;
+    writeStoredBoardSlug(slug);
     setSelectedSlug(slug);
     setRegionMode(false);
     setPackModal(null);

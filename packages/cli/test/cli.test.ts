@@ -378,3 +378,121 @@ it('requires the displayed target version for CLI accepted supersession', async 
   expect(result.code, result.stderr).toBe(0);
   expect(JSON.parse(result.stdout).supersedes).toBe(a.id);
 });
+
+it('cdeck board attach/detach connects a checkout zero-footprint and cdeck pack apply ingests file updates', async () => {
+  const base = await makeTempDir('cdeck-attach-pack-');
+  const fakeHome = path.join(base, 'home');
+  const workspace = path.join(base, 'workspace');
+  const checkout = path.join(base, 'work-checkout');
+  await fs.mkdir(workspace, { recursive: true });
+  await fs.mkdir(checkout, { recursive: true });
+  const env = { HOME: fakeHome, CONTEXTDECK_HOME: path.join(fakeHome, '.contextdeck') };
+
+  expect((await runCli(['init', '--dir', workspace, '--slug', 'main'], { cwd: workspace, env })).code).toBe(0);
+  expect((await runCli(['board', 'create', 'Action Groups', '--slug', 'action-groups', '--dir', workspace], { cwd: workspace, env })).code).toBe(0);
+
+  // Attach checkout zero-footprint to action-groups board
+  const attachRes = await runCli(['board', 'attach', 'action-groups', checkout, '--dir', workspace], { cwd: base, env });
+  expect(attachRes.code, attachRes.stderr).toBe(0);
+  expect(await fs.readdir(checkout)).toEqual([]); // zero files created inside checkout!
+
+  // Applying a JSON update file from inside the attached checkout targets action-groups automatically
+  const updateFile = path.join(base, 'update.json');
+  await fs.writeFile(
+    updateFile,
+    JSON.stringify({
+      harness: 'bot',
+      decisions: [{ title: 'Use file-based pack apply', summary: 'Allows scripts and bots to push updates.' }],
+    }),
+    'utf8',
+  );
+  const applyRes = await runCli(['pack', 'apply', updateFile], { cwd: checkout, env });
+  expect(applyRes.code, applyRes.stderr).toBe(0);
+  const applied = JSON.parse(applyRes.stdout);
+  expect(applied.appliedCount).toBeGreaterThanOrEqual(1);
+
+  const statusRes = await runCli(['status'], { cwd: checkout, env });
+  expect(statusRes.code, statusRes.stderr).toBe(0);
+  expect(statusRes.stdout).toContain('action-groups');
+  expect(statusRes.stdout).toContain('Decisions: 1');
+
+  // Detach removes the zero-footprint attachment cleanly
+  const detachRes = await runCli(['board', 'detach', checkout], { cwd: base, env });
+  expect(detachRes.code, detachRes.stderr).toBe(0);
+  expect(detachRes.stdout).toContain('Detached');
+});
+
+it('cdeck mcp --optional enters standby cleanly in an unbound checkout without crashing', async () => {
+  const empty = await makeTempDir('cdeck-mcp-optional-');
+  const fakeHome = path.join(empty, 'home');
+  await fs.mkdir(fakeHome, { recursive: true });
+  const child = spawn(process.execPath, [CLI_BIN, 'mcp', '--optional'], {
+    cwd: empty,
+    env: { ...process.env, HOME: fakeHome, CONTEXTDECK_HOME: path.join(fakeHome, '.contextdeck') },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let buffer = '';
+  const messages: Array<Record<string, unknown>> = [];
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk: string) => {
+    buffer += chunk;
+    let idx: number;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (line) {
+        try {
+          messages.push(JSON.parse(line) as Record<string, unknown>);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+  const waitForMsg = async (pred: (m: Record<string, unknown>) => boolean, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const found = messages.find(pred);
+      if (found) return found;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error(`Timed out waiting for standby MCP message. Saw: ${JSON.stringify(messages)}`);
+  };
+
+  try {
+    child.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'cli-test', version: '0.1.0' },
+        },
+      })}\n`,
+    );
+    const initResp = await waitForMsg((m) => m.id === 1);
+    expect(initResp.result).toBeDefined();
+
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    child.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'board_list', arguments: {} },
+      })}\n`,
+    );
+    const callResp = await waitForMsg((m) => m.id === 2);
+    const text = ((callResp.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text) ?? '';
+    expect(JSON.parse(text).connected).toBe(false);
+    // Must not auto-initialize any .contextdeck directory
+    expect(await fs.readdir(empty)).toEqual(['home']);
+  } finally {
+    child.stdin.end();
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+    }
+  }
+});

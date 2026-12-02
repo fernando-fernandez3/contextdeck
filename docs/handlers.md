@@ -98,6 +98,14 @@ The JSON file at `CONTEXTDECK_JOB_FILE` has the shape:
 
 When the handler exits with code `0`, `cdeck worker` verifies that the updated artifact has `version > baseVersion`, a history entry bound to the active claim (`jobId` + `leaseToken`), and changed content/file, and marks the job `done`. If the handler exits non-zero, times out, loses its lease, or fails to publish a valid new version linked to `CONTEXTDECK_JOB_ID` and `CONTEXTDECK_LEASE_TOKEN`, the worker marks the job `failed` with the captured stderr/error summary.
 
+> **No-op checks (when an artifact is already accurate):** Do not fabricate a dummy edit just to bump `version`. If your check determines the diagram, doc, or quiz is still accurate against the superseding decision, confirm coverage directly via MCP (`artifact_confirm` with a brief `note`) or in the Catch up UI (**Still accurate**) instead of writing a no-op new version.
+
+### Background Daemon Environment (`launchd` / `systemd`)
+
+For security, `cdeck daemon` intentionally launches with `/usr/bin/env -i` and a minimal `PATH` (`<node-bin>:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`) so ambient `NODE_OPTIONS`, dynamic linker overrides, and unrelated shell secrets are never inherited automatically.
+
+If your custom refresh handler calls user-installed CLIs (`claude`, `codex`, `agy`, `fnm`, `~/.local/bin/...`) or relies on custom corporate AI endpoints/env files, explicitly set `PATH` and load your config inside the handler script itself rather than assuming an interactive login shell environment.
+
 ---
 
 ## Example 1: Video-Explainer Skill Handler (`media:video`)

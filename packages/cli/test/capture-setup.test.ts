@@ -71,3 +71,44 @@ it('installs only owned Grok lifecycle hooks and preserves other files, edited e
   vi.stubEnv('GROK_HOME',path.join(root,'other'));await expect(setupCaptureHooks(project,'grok-build','local')).rejects.toThrow('semantics');
  }finally{vi.unstubAllEnvs();await fs.rm(root,{recursive:true,force:true});}
 });
+
+it('supports context-only hook mode without prompt/response capture and strips capture hooks on mode switch', async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'context-only-hooks-')));
+  try {
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('CONTEXTDECK_HOME', path.join(root, 'home'));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'claude'));
+    const repo = path.join(root, 'repo');
+    const deck = path.join(root, 'deck');
+    const profile = path.join(root, 'profile');
+    const hooksDir = path.join(root, 'claude');
+    for (const dir of [repo, deck, profile, hooksDir]) await fs.mkdir(dir, { mode: 0o700 });
+    await saveLocalProject({
+      projectRoot: repo,
+      deckDir: deck,
+      board: 'main',
+      zeroFootprint: true,
+      profiles: [{ harness: 'claude-code', id: 'work', transcriptRoot: profile }],
+    });
+    const file = path.join(hooksDir, 'settings.json');
+    // Start with both hooks installed
+    await setupCaptureHooks(repo, 'claude-code', 'work', false, 'both');
+    const bothRaw = await fs.readFile(file, 'utf8');
+    expect(bothRaw).toContain('capture-hook');
+    expect(bothRaw).toContain('scoped-hook');
+
+    // Switch to context-only -> must strip all capture-hook entries (including Stop) and keep scoped-hook
+    await setupCaptureHooks(repo, 'claude-code', 'work', false, 'context-only');
+    const ctxOnly = JSON.parse(await fs.readFile(file, 'utf8'));
+    const ctxOnlyRaw = JSON.stringify(ctxOnly);
+    expect(ctxOnlyRaw).not.toContain('capture-hook');
+    expect(ctxOnlyRaw).toContain('scoped-hook');
+    expect(ctxOnly.hooks.Stop).toBeUndefined();
+    expect(ctxOnly.hooks.SessionStart).toHaveLength(1);
+    expect(ctxOnly.hooks.UserPromptSubmit).toHaveLength(1);
+    expect(ctxOnly.hooks.SessionEnd).toHaveLength(1);
+  } finally {
+    vi.unstubAllEnvs();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

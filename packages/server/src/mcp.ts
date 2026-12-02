@@ -1062,3 +1062,62 @@ export async function startStdioMcpServer(
 
   await server.connect(transport);
 }
+
+/**
+ * Standby stdio MCP server for `--optional` global MCP registrations when a chat opens
+ * in a checkout that is not attached to any ContextDeck workspace or board.
+ */
+export async function startStandbyStdioMcpServer(cwd?: string): Promise<void> {
+  const server = new McpServer({
+    name: 'contextdeck',
+    version: '0.2.0',
+  });
+
+  server.tool(
+    'board_list',
+    'List ContextDeck boards (standby: current directory is not attached to a board)',
+    {},
+    async () => ({
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              connected: false,
+              cwd: cwd ?? process.cwd(),
+              boards: [],
+              hint: 'This checkout is not attached to a ContextDeck board. Run `cdeck board attach <slug> --dir <workspace>` to connect it without editing shared repo files.',
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    }),
+  );
+
+  const transport = new StdioServerTransport();
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.stdin.removeListener('end', onShutdown);
+    process.stdin.removeListener('close', onShutdown);
+    process.removeListener('SIGINT', onShutdown);
+    process.removeListener('SIGTERM', onShutdown);
+    await server.close().catch(() => {});
+    process.stdin.pause();
+    (process.stdin as { unref?: () => void }).unref?.();
+  };
+  const onShutdown = () => {
+    void shutdown();
+  };
+
+  transport.onclose = onShutdown;
+  process.stdin.once('end', onShutdown);
+  process.stdin.once('close', onShutdown);
+  process.once('SIGINT', onShutdown);
+  process.once('SIGTERM', onShutdown);
+
+  await server.connect(transport);
+}

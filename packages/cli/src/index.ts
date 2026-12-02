@@ -14,7 +14,10 @@ import {
   ensureContextDeckGitignore,
   generateContextPack,
   initGlobalWorkspacePointer,
-  saveLocalProject, configureObservationHistory,
+  parseContextUpdatePayload,
+  saveLocalProject,
+  removeLocalProject,
+  configureObservationHistory,
   readLocalProject,
   findLocalProject,
   spoolCaptureHook,
@@ -282,11 +285,21 @@ capture.command('launch-codex <id>').requiredOption('--dir <path>').description(
 capture.command('ingest').requiredOption('--text <text>', 'Direct human input').requiredOption('--request-id <id>', 'Stable id for safe retries').option('--dir <path>').option('--board <slug>').action(async opts => {
   const { store } = resolveStore(opts.dir); console.log(JSON.stringify(await store.ingestHumanText(opts.board, opts.requestId, opts.text), null, 2));
 });
-capture.command('setup <harness> <profile>').option('--dir <path>').option('--uninstall').action(async (harness, profile, opts) => {
-  const { resolved } = resolveStore(opts.dir);
-  if (!resolved.projectRoot) throw new ValidationError('Explicit project root required.');
-  console.log(await setupCaptureHooks(resolved.projectRoot, harness, profile, Boolean(opts.uninstall)));
-});
+capture.command('setup <harness> <profile>')
+  .description('Install or remove user-scoped ContextDeck hooks for an enrolled profile')
+  .option('--dir <path>')
+  .option('--context-only', 'Deliver board context without capturing prompts or responses')
+  .option('--capture-only', 'Capture turns without delivering board context')
+  .option('--uninstall')
+  .action(async (harness, profile, opts) => {
+    if (opts.contextOnly && opts.captureOnly) {
+      throw new ValidationError('Choose either --context-only or --capture-only, not both.');
+    }
+    const { resolved } = resolveStore(opts.dir);
+    if (!resolved.projectRoot) throw new ValidationError('Explicit project root required.');
+    const mode = opts.contextOnly ? 'context-only' : opts.captureOnly ? 'capture-only' : 'both';
+    console.log(await setupCaptureHooks(resolved.projectRoot, harness, profile, Boolean(opts.uninstall), mode));
+  });
 capture.command('status').option('--dir <path>').action(async opts => {
   const directory = path.join(resolveContextDeckHome(), 'capture-spool');
   const files = await fs.readdir(directory).catch(() => []);
@@ -544,11 +557,20 @@ program
   .description('Run ContextDeck as a stdio MCP server (for Cursor, Claude Code, Codex, etc.)')
   .option('-d, --dir <path>', 'Workspace directory')
   .option('-b, --board <slug>', 'Default board slug')
+  .option('--optional', 'Stay quiet in standby mode when the current checkout is not attached to a board', false)
   .action(async (opts) => {
+    const { startStdioMcpServer, startStandbyStdioMcpServer } = await import('@contextdeck/server');
     // D4 / D9: Resolve workspace via E4; never auto-initialize
-    const { store } = resolveStore(opts.dir);
-    const { startStdioMcpServer } = await import('@contextdeck/server');
-    await startStdioMcpServer(store, opts.board);
+    try {
+      const { store } = resolveStore(opts.dir);
+      await startStdioMcpServer(store, opts.board);
+    } catch (err) {
+      if (opts.optional && err instanceof WorkspaceNotFoundError) {
+        await startStandbyStdioMcpServer(opts.dir ? path.resolve(opts.dir) : process.cwd());
+        return;
+      }
+      throw err;
+    }
   });
 
 program
@@ -732,6 +754,99 @@ boardCmd
         ? `Removed ${opts.global ? 'global' : 'workspace'} binding for board "${slug}" from ${res.bindingsPath}`
         : `No ${opts.global ? 'global' : 'workspace'} binding found for board "${slug}".`,
     );
+  });
+
+boardCmd
+  .command('attach <slug> [projectPath]')
+  .description('Connect a single local checkout to an existing board without editing any files in that repo')
+  .requiredOption('-d, --dir <path>', 'Workspace directory containing the target board')
+  .action(async (slug: string, projectPath: string | undefined, opts) => {
+    const validSlug = validateBoardSlug(slug);
+    const { store } = resolveStore(opts.dir);
+    await store.getSnapshot(validSlug);
+    const targetProject = await fs.realpath(path.resolve(projectPath ?? process.cwd()));
+    const prior = readLocalProject(targetProject);
+    const record = await saveLocalProject({
+      projectRoot: targetProject,
+      deckDir: store.deckDir,
+      board: validSlug,
+      zeroFootprint: true,
+      profiles: prior?.profiles ?? [],
+    });
+    console.log(JSON.stringify(record, null, 2));
+  });
+
+boardCmd
+  .command('detach [projectPath]')
+  .description('Disconnect a zero-footprint local checkout from its attached ContextDeck board')
+  .action(async (projectPath: string | undefined) => {
+    const targetProject = await fs.realpath(path.resolve(projectPath ?? process.cwd()));
+    const existing = readLocalProject(targetProject);
+    await removeLocalProject(targetProject);
+    console.log(
+      existing
+        ? `Detached "${targetProject}" from board "${existing.board}".`
+        : `No zero-footprint attachment found for "${targetProject}".`,
+    );
+  });
+
+// Context Pack subcommands (print / apply updates from file or stdin)
+const packCmd = program
+  .command('pack')
+  .description('Print a Context Pack or apply a structured JSON/Markdown update from a file or stdin');
+
+packCmd
+  .command('print')
+  .description('Print the board Context Pack Markdown snapshot')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .option('--no-protocol', 'Omit the JSON sync-back protocol instructions')
+  .action(async (opts) => {
+    const { store } = resolveStore(opts.dir);
+    const snap = await store.getSnapshot(opts.board);
+    console.log(generateContextPack(snap, { includeUpdateProtocol: opts.protocol !== false }));
+  });
+
+packCmd
+  .command('apply [file]')
+  .description('Apply a Context Pack JSON or fenced-JSON update from a file path (or stdin when omitted / "-")')
+  .option('-d, --dir <path>', 'Workspace directory')
+  .option('-b, --board <slug>', 'Board slug')
+  .option('--harness <name>', 'Actor harness label override')
+  .action(async (file: string | undefined, opts) => {
+    const { store } = resolveStore(opts.dir);
+    const MAX_UPDATE_BYTES = 1024 * 1024;
+    let raw: string;
+    if (file && file !== '-') {
+      const stat = await fs.stat(path.resolve(file));
+      if (!stat.isFile()) throw new ValidationError(`Update path is not a file: ${file}`);
+      if (stat.size > MAX_UPDATE_BYTES) {
+        throw new ValidationError(`Update file exceeds ${MAX_UPDATE_BYTES} bytes limit.`);
+      }
+      raw = await fs.readFile(path.resolve(file), 'utf8');
+    } else {
+      if (process.stdin.isTTY) {
+        throw new ValidationError('Provide an update file path or pipe JSON/Markdown via stdin.');
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of process.stdin) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
+        if (total > MAX_UPDATE_BYTES) {
+          throw new ValidationError(`Update payload exceeds ${MAX_UPDATE_BYTES} bytes limit.`);
+        }
+        chunks.push(buf);
+      }
+      raw = Buffer.concat(chunks).toString('utf8');
+    }
+    const parsed = parseContextUpdatePayload(raw);
+    const result = await store.applyContextUpdate(opts.board, parsed, {
+      type: 'agent',
+      harness: opts.harness ?? parsed.harness ?? 'cli',
+      label: 'pack-apply',
+    });
+    console.log(JSON.stringify(result, null, 2));
   });
 
 // Session subcommands

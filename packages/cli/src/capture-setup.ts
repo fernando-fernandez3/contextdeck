@@ -20,8 +20,20 @@ function installedHookArgs(command: string): string[] | null {
   if (started) args.push(word);
   return args;
 }
+export type CaptureHookMode = 'both' | 'capture-only' | 'context-only';
+
 /** Shared exact document for the dedicated native profile and generic installer. */
-export function generatedCaptureHooks(harness: string, profile: string, captureOnly = false): { hooks: Record<string, any[]>; version?: number } {
+export function generatedCaptureHooks(
+  harness: string,
+  profile: string,
+  modeOrCaptureOnly: boolean | CaptureHookMode = 'both',
+): { hooks: Record<string, any[]>; version?: number } {
+  const mode: CaptureHookMode =
+    typeof modeOrCaptureOnly === 'boolean'
+      ? modeOrCaptureOnly
+        ? 'capture-only'
+        : 'both'
+      : modeOrCaptureOnly;
   const cli = fileURLToPath(new URL('./index.js', import.meta.url));
   const hooks: Record<string, any[]> = {};
   const add = (subcommand: string, events: string[]) => {
@@ -31,18 +43,29 @@ export function generatedCaptureHooks(harness: string, profile: string, captureO
       (hooks[event] ??= []).push(harness === 'cursor' ? { command } : { hooks: [{ type: 'command', command, timeout: 2 }] });
     }
   };
-  add('capture-hook', harness === 'cursor' ? ['beforeSubmitPrompt', 'afterAgentResponse', 'stop'] : ['UserPromptSubmit', 'Stop']);
-  if (!captureOnly) add('scoped-hook', harness === 'cursor' ? ['sessionStart', 'postToolUse', 'sessionEnd'] : ['SessionStart', 'UserPromptSubmit', 'SessionEnd']);
+  if (mode !== 'context-only') {
+    add('capture-hook', harness === 'cursor' ? ['beforeSubmitPrompt', 'afterAgentResponse', 'stop'] : ['UserPromptSubmit', 'Stop']);
+  }
+  if (mode !== 'capture-only') {
+    add('scoped-hook', harness === 'cursor' ? ['sessionStart', 'postToolUse', 'sessionEnd'] : ['SessionStart', 'UserPromptSubmit', 'SessionEnd']);
+  }
   return { ...(harness === 'cursor' ? { version: 1 } : {}), hooks };
 }
-/** User-scoped hooks merge only the owned capture command, including prior install paths. */
-export async function setupCaptureHooks(projectRoot: string, harness: string, profile: string, uninstall = false): Promise<string> {
+/** User-scoped hooks merge only the owned capture/delivery commands, including prior install paths. */
+export async function setupCaptureHooks(
+  projectRoot: string,
+  harness: string,
+  profile: string,
+  uninstall = false,
+  mode: CaptureHookMode = 'both',
+): Promise<string> {
   const binding = findLocalProject(projectRoot);
   if (!binding?.profiles.some(p => p.harness === harness && p.id === profile)) throw new SecurityError('Bind the capture profile before installing hooks.');
   if (harness === 'grok-build') return setupGrokLifecycleHooks(projectRoot, profile, uninstall);
   const home = process.env.HOME;
   if (!home) throw new SecurityError('Explicit user HOME is required.');
-  const generated = generatedCaptureHooks(harness, profile);
+  const allPossible = generatedCaptureHooks(harness, profile, 'both');
+  const generated = generatedCaptureHooks(harness, profile, mode);
   const file = harness === 'claude-code' ? path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(home, '.claude'), 'settings.json') : harness === 'codex' ? path.join(process.env.CODEX_HOME ?? path.join(home, '.codex'), 'hooks.json') : harness === 'cursor' ? path.join(process.env.CURSOR_CONFIG_DIR ?? path.join(home, '.cursor'), 'hooks.json') : null;
   if (!file) throw new SecurityError('Unsupported hook harness.');
   return withLocalProjectLock(path.dirname(file), {}, async () => {
@@ -55,7 +78,7 @@ export async function setupCaptureHooks(projectRoot: string, harness: string, pr
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new SecurityError('Invalid user hooks document.');
   if (harness === 'cursor' && data.version !== undefined && data.version !== 1) throw new SecurityError('Unsupported Cursor hooks version. Expected version 1; existing configuration was preserved.');
   data.hooks ??= {};
-  for (const event of Object.keys(generated.hooks)) {
+  for (const event of Object.keys(allPossible.hooks)) {
     const current = data.hooks[event] ?? [];
     if (!Array.isArray(current)) throw new SecurityError('Invalid existing hook list.');
     const ownedCommand = (command: unknown) => {
@@ -65,7 +88,7 @@ export async function setupCaptureHooks(projectRoot: string, harness: string, pr
     };
     const owned = (entry: any) => harness === 'cursor' ? ownedCommand(entry.command) : Array.isArray(entry.hooks) && entry.hooks.length === 1 && ownedCommand(entry.hooks[0].command);
     data.hooks[event] = current.filter((entry: any) => !owned(entry));
-    if (!uninstall) data.hooks[event].push(...generated.hooks[event]);
+    if (!uninstall && generated.hooks[event]) data.hooks[event].push(...generated.hooks[event]);
     if (!data.hooks[event].length) delete data.hooks[event];
   }
   if (harness === 'cursor') data.version ??= 1;

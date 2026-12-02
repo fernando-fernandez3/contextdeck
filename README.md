@@ -49,9 +49,12 @@ For how ContextDeck compares to existing tools, see [Prior art](./docs/prior-art
 pnpm install
 pnpm build
 
-# Optional: put `cdeck` and `contextdeck` on your PATH globally
-pnpm --filter @contextdeck/cli link --global
+# Optional: put `cdeck` and `contextdeck` on your PATH globally (pnpm 12+)
+pnpm setup # once, if PNPM_HOME is not yet configured in your shell
+pnpm link --global ./packages/cli
 ```
+
+> **Note (pnpm 12+):** Run `pnpm link --global ./packages/cli` from the repo root (or `cd packages/cli && pnpm link --global`). In pnpm 12, `--filter` is no longer supported with `link --global`.
 
 ### Initialize & Launch the Demo Board
 ```bash
@@ -76,6 +79,22 @@ cdeck open
   ```bash
   cdeck board use <slug>
   cdeck board use <slug> --session <sessionId>
+  ```
+- **Zero-footprint checkout attachment (no edits to shared repo files):** Connect a single local checkout to an existing board in another workspace without touching `.gitignore`, `CLAUDE.md`, or `AGENTS.md`:
+  ```bash
+  cdeck board attach <slug> /path/to/checkout --dir /path/to/workspace
+  # Disconnect later:
+  cdeck board detach /path/to/checkout
+  ```
+- **Read-only context hooks (no prompt/response capture):** When using user-scoped hooks on sensitive or work repos, pass `--context-only` so hooks inject board context without recording prompts or responses:
+  ```bash
+  cdeck capture setup claude-code <profile> --dir /path/to/checkout --context-only
+  ```
+- **Global MCP in unconnected checkouts:** If you register ContextDeck globally in `~/.claude.json` or `~/.codex/config.toml` without `--dir`, use `cdeck mcp --optional` so checkouts that are not attached to a board connect cleanly in standby mode without startup errors.
+- **File / script updates (`cdeck pack apply`):** Push structured Context Pack JSON (or fenced JSON from a web chat or bot) directly from a file or stdin:
+  ```bash
+  cdeck pack apply ./update.json --dir /path/to/workspace --board <slug>
+  cat update.md | cdeck pack apply - --dir /path/to/workspace --board <slug>
   ```
 
 ---
