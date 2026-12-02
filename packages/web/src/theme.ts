@@ -134,6 +134,67 @@ function persistThemePreference(id: ThemeId): void {
   }
 }
 
+export type FontSizeId = 'standard' | 'comfortable' | 'large' | 'xlarge';
+
+export interface FontSizeDefinition {
+  id: FontSizeId;
+  label: string;
+  shortLabel: string;
+  rootPx: number;
+}
+
+export const FONT_SIZES: FontSizeDefinition[] = [
+  { id: 'standard', label: 'Default', shortLabel: '100%', rootPx: 16 },
+  { id: 'comfortable', label: 'Comfortable', shortLabel: '115%', rootPx: 18.4 },
+  { id: 'large', label: 'Large', shortLabel: '130%', rootPx: 20.8 },
+  { id: 'xlarge', label: 'Extra Large', shortLabel: '145%', rootPx: 23.2 },
+];
+
+const FONT_SIZE_MAP = new Map<FontSizeId, FontSizeDefinition>(FONT_SIZES.map((f) => [f.id, f]));
+const FONT_SIZE_STORAGE_KEY = 'contextdeck_font_size';
+
+export function getFontSizeDefinition(id: FontSizeId): FontSizeDefinition {
+  return FONT_SIZE_MAP.get(id) ?? FONT_SIZES[0];
+}
+
+export function getInitialFontSize(): FontSizeId {
+  if (typeof window === 'undefined') return 'standard';
+  try {
+    const saved = window.localStorage.getItem(FONT_SIZE_STORAGE_KEY);
+    if (saved && FONT_SIZE_MAP.has(saved as FontSizeId)) {
+      return saved as FontSizeId;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'standard';
+}
+
+export function useFontSize() {
+  const [fontSize, setFontSizeState] = useState<FontSizeId>(getInitialFontSize);
+  const definition = getFontSizeDefinition(fontSize);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-font-size', fontSize);
+  }, [fontSize]);
+
+  const setFontSize = (next: FontSizeId) => {
+    setFontSizeState(next);
+    try {
+      window.localStorage.setItem(FONT_SIZE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  return {
+    fontSize,
+    fontSizeDefinition: definition,
+    setFontSize,
+  };
+}
+
 export function useTheme() {
   const [themeId, setThemeIdState] = useState<ThemeId>(getInitialTheme);
   const definition = getThemeDefinition(themeId);

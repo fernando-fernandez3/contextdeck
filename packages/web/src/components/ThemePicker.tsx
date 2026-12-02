@@ -1,11 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronUp, Moon, Palette, Sun } from 'lucide-react';
-import { THEMES, type ThemeDefinition, type ThemeId } from '../theme';
+import { Check, ChevronUp, Moon, Palette, Sun, Type } from 'lucide-react';
+import {
+  FONT_SIZES,
+  THEMES,
+  type FontSizeId,
+  type ThemeDefinition,
+  type ThemeId,
+} from '../theme';
 import { Tooltip } from './Tooltip';
 
 interface ThemePickerProps {
   themeId: ThemeId;
   onSelectTheme: (id: ThemeId) => void;
+  fontSize?: FontSizeId;
+  onSelectFontSize?: (id: FontSizeId) => void;
   compact?: boolean;
   placement?: 'up' | 'down';
 }
@@ -13,6 +21,8 @@ interface ThemePickerProps {
 export function ThemePicker({
   themeId,
   onSelectTheme,
+  fontSize = 'standard',
+  onSelectFontSize,
   compact = false,
   placement = 'down',
 }: ThemePickerProps) {
@@ -20,6 +30,7 @@ export function ThemePicker({
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const current = THEMES.find((t) => t.id === themeId) ?? THEMES[0];
+  const currentFont = FONT_SIZES.find((f) => f.id === fontSize) ?? FONT_SIZES[0];
   const lightThemes = THEMES.filter((t) => t.mode === 'light');
   const darkThemes = THEMES.filter((t) => t.mode === 'dark');
 
@@ -81,14 +92,14 @@ export function ThemePicker({
     <div ref={containerRef} className="relative">
       {compact ? (
         <Tooltip
-          title={`Theme: ${current.name}`}
-          content="Switch between 11 Light & Dark palettes (Tokyo Night, Catppuccin, Dracula, Solarized, Nord, Gruvbox, and more)."
+          title={`Appearance · ${current.name} (${currentFont.shortLabel})`}
+          content="Adjust font size (100% to 145%) and switch between 11 Light & Dark themes."
           placement={placement === 'down' ? 'bottom' : 'right'}
         >
           <button
             type="button"
             onClick={() => setOpen((v) => !v)}
-            aria-label={`Change theme (${current.name})`}
+            aria-label={`Change theme and font size (${current.name}, ${currentFont.shortLabel})`}
             className="w-9 h-9 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] hover:border-[var(--border-strong)] flex items-center justify-center transition"
           >
             <span
@@ -132,9 +143,51 @@ export function ThemePicker({
                 ? 'bottom-0 left-full ml-2.5'
                 : 'bottom-full left-0 mb-2'
               : 'top-full right-0 mt-2'
-          } w-64 max-h-[420px] overflow-y-auto cd-card rounded-xl p-2 space-y-2 z-[90]`}
+          } w-64 max-w-[calc(100vw-5rem)] max-h-[480px] overflow-y-auto cd-card rounded-xl p-2 space-y-2 z-[90]`}
           style={{ boxShadow: 'var(--shadow-modal)' }}
         >
+          {onSelectFontSize && (
+            <div className="space-y-1.5 pb-2 border-b border-[var(--border)]">
+              <div className="px-2 pt-1 flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[var(--muted)] font-semibold">
+                <span className="inline-flex items-center gap-1.5">
+                  <Type className="w-3 h-3" /> Font Size
+                </span>
+                <span className="text-[var(--accent-ink)] normal-case font-medium">
+                  {currentFont.label}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1 px-1">
+                {FONT_SIZES.map((f) => {
+                  const active = f.id === fontSize;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => onSelectFontSize(f.id)}
+                      aria-pressed={active}
+                      className="px-1.5 py-1.5 rounded-lg border text-[11px] font-mono font-medium transition"
+                      style={
+                        active
+                          ? {
+                              background: 'var(--accent)',
+                              borderColor: 'var(--accent)',
+                              color: 'var(--accent-fg)',
+                            }
+                          : {
+                              background: 'var(--surface-2)',
+                              borderColor: 'var(--border)',
+                              color: 'var(--ink-2)',
+                            }
+                      }
+                    >
+                      {f.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div className="space-y-0.5">
             <div className="px-2 py-1 text-[10px] font-mono uppercase tracking-wider text-[var(--muted)] font-semibold flex items-center gap-1.5">
               <Sun className="w-3 h-3" /> Light Themes

@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { AuthExpiredError, api, setAuthExpiredHandler } from './api';
 import { buildBoardTreeOptions } from './board-tree';
-import { useTheme } from './theme';
+import { FONT_SIZES, useFontSize, useTheme } from './theme';
 import type {
   BoardConfig,
   BoardSnapshot,
@@ -67,6 +67,7 @@ function ContextDeckMark() {
 
 export function App() {
   const { themeId, theme, setThemeId, toggleTheme } = useTheme();
+  const { fontSize, setFontSize } = useFontSize();
 
   const [boards, setBoards] = useState<BoardConfig[]>([]);
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
@@ -635,7 +636,14 @@ export function App() {
             </Tooltip>
           )}
 
-          <ThemePicker themeId={themeId} onSelectTheme={setThemeId} compact placement="up" />
+          <ThemePicker
+            themeId={themeId}
+            onSelectTheme={setThemeId}
+            fontSize={fontSize}
+            onSelectFontSize={setFontSize}
+            compact
+            placement="up"
+          />
 
           <button
             type="button"
@@ -828,6 +836,39 @@ export function App() {
                       <div className="my-1 border-t border-[var(--border)]" />
                     </>
                   )}
+                  <div className="px-2 py-1.5 space-y-1">
+                    <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--muted)] font-semibold">
+                      Font Size
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {FONT_SIZES.map((f) => {
+                        const active = f.id === fontSize;
+                        return (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => setFontSize(f.id)}
+                            className="px-1 py-1 rounded-md border text-[10px] font-mono font-medium transition"
+                            style={
+                              active
+                                ? {
+                                    background: 'var(--accent)',
+                                    borderColor: 'var(--accent)',
+                                    color: 'var(--accent-fg)',
+                                  }
+                                : {
+                                    background: 'var(--surface-2)',
+                                    borderColor: 'var(--border)',
+                                    color: 'var(--ink-2)',
+                                  }
+                            }
+                          >
+                            {f.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -1044,6 +1085,7 @@ export function App() {
         snapshot={snapshot}
         theme={theme}
         themeId={themeId}
+        fontSize={fontSize}
         onSelectBoard={handleSelectBoard}
         onNavigateLens={navigateLens}
         onOpenReference={(target) => handleOpenReference(target ?? null)}
@@ -1052,6 +1094,7 @@ export function App() {
         onOpenPack={(mode) => setPackModal(mode)}
         onToggleTheme={toggleTheme}
         onSelectTheme={setThemeId}
+        onSelectFontSize={setFontSize}
       />
 
       {/* Context Pack Export / Import Modal */}

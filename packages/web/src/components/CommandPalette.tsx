@@ -11,10 +11,11 @@ import {
   PlayCircle,
   Search,
   Sun,
+  Type,
   Upload,
 } from 'lucide-react';
 import type { BoardConfig, BoardSnapshot } from '../types';
-import { THEMES, type ThemeId, type ThemeMode } from '../theme';
+import { FONT_SIZES, THEMES, type FontSizeId, type ThemeId, type ThemeMode } from '../theme';
 import type { MediaJumpTarget } from './BoardLens';
 
 interface CommandItem {
@@ -34,6 +35,7 @@ interface CommandPaletteProps {
   snapshot: BoardSnapshot | null;
   theme: ThemeMode;
   themeId: ThemeId;
+  fontSize?: FontSizeId;
   onSelectBoard: (slug: string) => void;
   onNavigateLens: (lens: string) => void;
   onOpenReference?: (target?: MediaJumpTarget | null) => void;
@@ -42,6 +44,7 @@ interface CommandPaletteProps {
   onOpenPack: (mode: 'export' | 'import') => void;
   onToggleTheme: () => void;
   onSelectTheme: (id: ThemeId) => void;
+  onSelectFontSize?: (id: FontSizeId) => void;
 }
 
 export function CommandPalette({
@@ -51,6 +54,7 @@ export function CommandPalette({
   snapshot,
   theme,
   themeId,
+  fontSize = 'standard',
   onSelectBoard,
   onNavigateLens,
   onOpenReference,
@@ -59,6 +63,7 @@ export function CommandPalette({
   onOpenPack,
   onToggleTheme,
   onSelectTheme,
+  onSelectFontSize,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
@@ -107,6 +112,19 @@ export function CommandPalette({
       { id: 'lens-tasks', group: 'More Views', title: 'Go to Tasks (Work Board)', icon: 'task', run: () => onNavigateLens('tasks') },
       { id: 'lens-media', group: 'More Views', title: 'Go to Media & Mastery (Full View)', icon: 'media', run: () => onNavigateLens('media') },
     ];
+
+    if (onSelectFontSize) {
+      for (const f of FONT_SIZES) {
+        out.push({
+          id: `font-${f.id}`,
+          group: 'Appearance',
+          title: `Font Size: ${f.label} (${f.shortLabel})${f.id === fontSize ? ' (active)' : ''}`,
+          subtitle: 'Scale UI text size',
+          icon: 'action',
+          run: () => onSelectFontSize(f.id),
+        });
+      }
+    }
 
     for (const t of THEMES) {
       out.push({
@@ -185,7 +203,7 @@ export function CommandPalette({
       }
     }
     return out;
-  }, [boards, snapshot, theme, themeId, onNavigateLens, onOpenReference, onCreateBoard, onOpenPack, onToggleTheme, onSelectTheme, onSelectBoard, onInspectDecision]);
+  }, [boards, snapshot, theme, themeId, fontSize, onNavigateLens, onOpenReference, onCreateBoard, onOpenPack, onToggleTheme, onSelectTheme, onSelectFontSize, onSelectBoard, onInspectDecision]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -233,6 +251,7 @@ export function CommandPalette({
     if (item.id === 'act-paste') return <Upload className="w-3.5 h-3.5" />;
     if (item.id === 'act-theme')
       return theme === 'light' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />;
+    if (item.id.startsWith('font-')) return <Type className="w-3.5 h-3.5" />;
     if (item.id.startsWith('theme-')) return <Palette className="w-3.5 h-3.5" />;
     if (item.icon === 'decision') return <GitCommitHorizontal className="w-3.5 h-3.5" />;
     if (item.icon === 'session') return <GitBranch className="w-3.5 h-3.5" />;
