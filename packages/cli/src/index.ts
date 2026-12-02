@@ -492,16 +492,45 @@ program
   .action(async (opts) => {
     const { store } = resolveStore(opts.dir);
     const { formatHostForUrl, readWorkspaceToken } = await import('@contextdeck/server');
-    const token = await readWorkspaceToken(store.runtimeDir);
     const port = Number.parseInt(opts.port, 10);
     const hostUrl = formatHostForUrl(String(opts.host));
     const baseUrl = `http://${hostUrl}:${port}`;
-    const res = await fetch(`${baseUrl}/api/auth/bootstrap`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    });
+    const targetDir = store.projectRoot ?? store.rootDir;
+
+    if (!store.isInitialized()) {
+      throw new Error(
+        `No initialized ContextDeck workspace found at "${store.rootDir}".\n` +
+          `Pass \`--dir <project-path>\` (e.g. \`cdeck open --dir ~/contextdeck\`), \`cd\` into your project, or set \`CONTEXTDECK_DIR\`.`,
+      );
+    }
+
+    let token: string;
+    try {
+      token = await readWorkspaceToken(store.runtimeDir);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `${detail}\n` +
+          `Workspace: ${store.rootDir}\n` +
+          `Start a server for this workspace (\`cdeck serve --dir "${targetDir}" --port ${port}\`) or pass \`--dir <project-path>\` for the running workspace.`,
+      );
+    }
+
+    let res: Response;
+    try {
+      res = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Could not connect to ContextDeck at ${baseUrl} (${detail}).\n` +
+          `Start it with \`cdeck serve --dir "${targetDir}" --port ${port}\` or \`cdeck daemon start --dir "${targetDir}" --port ${port}\`.`,
+      );
+    }
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       throw new Error(`Failed to mint launch URL from ${baseUrl} (${res.status}): ${body}`);
