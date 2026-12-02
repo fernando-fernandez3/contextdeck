@@ -112,3 +112,40 @@ it('supports context-only hook mode without prompt/response capture and strips c
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+it('setupCaptureHooks errors include the bind-profile command and offending symlink paths', async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'cd-hook-err-')));
+  const home = path.join(root, 'home');
+  const repo = path.join(root, 'repo');
+  const deckDir = path.join(root, 'deck');
+  const realClaude = path.join(home, 'real-claude');
+  const symlinkClaude = path.join(home, 'symlink-claude');
+  await fs.mkdir(realClaude, { recursive: true, mode: 0o700 });
+  await fs.mkdir(repo, { recursive: true });
+  await fs.mkdir(deckDir, { recursive: true });
+  await fs.symlink(realClaude, symlinkClaude);
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('CONTEXTDECK_HOME', path.join(home, '.contextdeck'));
+  vi.stubEnv('CLAUDE_CONFIG_DIR', symlinkClaude);
+  try {
+    // 1) Missing profile error includes actionable bind-profile command
+    await expect(setupCaptureHooks(repo, 'claude-code', 'work', false, 'context-only')).rejects.toThrow(
+      /cdeck capture bind-profile claude-code work ~\/\.claude --observe --dir/,
+    );
+
+    // 2) Bind profile, then trigger symlink check -> error must name both requested and resolved paths
+    await saveLocalProject({
+      projectRoot: repo,
+      deckDir,
+      board: 'main',
+      zeroFootprint: true,
+      profiles: [{ harness: 'claude-code', id: 'work', transcriptRoot: realClaude }],
+    });
+    await expect(setupCaptureHooks(repo, 'claude-code', 'work', false, 'context-only')).rejects.toThrow(
+      new RegExp(`"${symlinkClaude.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" resolves to "${realClaude.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`),
+    );
+  } finally {
+    vi.unstubAllEnvs();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

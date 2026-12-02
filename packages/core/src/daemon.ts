@@ -66,8 +66,14 @@ async function manageDaemonUnlocked(action: DaemonAction, options: DaemonOptions
     }
     const existing = await fs.readFile(definition.file, 'utf8').catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error; });
     if (existing && (!manifest || digest(existing) !== manifest.hash && digest(existing) !== manifest.previousHash)) throw new SecurityError('Service path is not owned by this installation.');
-    await fs.mkdir(path.dirname(definition.file), { recursive: true, mode: 0o700 });
-    if (await fs.realpath(path.dirname(definition.file)) !== path.dirname(definition.file)) throw new SecurityError('Service directory crosses a symlink.');
+    const serviceDir = path.dirname(definition.file);
+    await fs.mkdir(serviceDir, { recursive: true, mode: 0o700 });
+    const realServiceDir = await fs.realpath(serviceDir);
+    if (realServiceDir !== serviceDir) {
+      throw new SecurityError(
+        `Service directory crosses a symlink: "${serviceDir}" resolves to "${realServiceDir}". Use the canonical path directly.`,
+      );
+    }
     await fs.mkdir(manifestDir, { recursive: true, mode: 0o700 });
     manifest = { id: definition.id, file: definition.file, hash: digest(definition.content), ...(existing ? { previousHash: digest(existing) } : {}) };
     // Manifest first makes a partial installation reviewable and uninstallable.

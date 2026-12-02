@@ -496,3 +496,16 @@ it('cdeck mcp --optional enters standby cleanly in an unbound checkout without c
     }
   }
 });
+
+it('prints nested subcommand help for --help on board attach, capture setup, and pack apply', async () => {
+  const cases: Array<{ args: string[]; expectedUsage: string }> = [
+    { args: ['board', 'attach', '--help'], expectedUsage: 'Usage: cdeck board attach [options] <slug> [projectPath]' },
+    { args: ['capture', 'setup', '--help'], expectedUsage: 'Usage: cdeck capture setup [options] <harness> <profile>' },
+    { args: ['pack', 'apply', '--help'], expectedUsage: 'Usage: cdeck pack apply [options] [file]' },
+  ];
+  for (const { args, expectedUsage } of cases) {
+    const res = await runCli(args, { cwd: process.cwd() });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain(expectedUsage);
+  }
+});

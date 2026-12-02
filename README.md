@@ -49,12 +49,13 @@ For how ContextDeck compares to existing tools, see [Prior art](./docs/prior-art
 pnpm install
 pnpm build
 
-# Optional: put `cdeck` and `contextdeck` on your PATH globally (pnpm 12+)
-pnpm setup # once, if PNPM_HOME is not yet configured in your shell
-pnpm link --global ./packages/cli
+# Optional: put `cdeck` and `contextdeck` on your PATH globally
+mkdir -p ~/.local/bin
+ln -sf "$PWD/packages/cli/dist/index.js" ~/.local/bin/cdeck
+ln -sf "$PWD/packages/cli/dist/index.js" ~/.local/bin/contextdeck
 ```
 
-> **Note (pnpm 12+):** Run `pnpm link --global ./packages/cli` from the repo root (or `cd packages/cli && pnpm link --global`). In pnpm 12, `--filter` is no longer supported with `link --global`.
+> **Note (pnpm 12+):** `pnpm link --global` was removed in pnpm 12, so symlinking `packages/cli/dist/index.js` into a directory on your `PATH` (such as `~/.local/bin`) is the cleanest cross-version approach and picks up every `pnpm build` automatically.
 
 ### Initialize & Launch the Demo Board
 ```bash
@@ -86,8 +87,9 @@ cdeck open
   # Disconnect later:
   cdeck board detach /path/to/checkout
   ```
-- **Read-only context hooks (no prompt/response capture):** When using user-scoped hooks on sensitive or work repos, pass `--context-only` so hooks inject board context without recording prompts or responses:
+- **Read-only context hooks (no prompt/response capture):** When using user-scoped hooks on sensitive or work repos, register the profile once with `bind-profile` and pass `--context-only` so hooks inject board context without recording prompts or responses:
   ```bash
+  cdeck capture bind-profile claude-code <profile> ~/.claude --observe --dir /path/to/checkout
   cdeck capture setup claude-code <profile> --dir /path/to/checkout --context-only
   ```
 - **Global MCP in unconnected checkouts:** If you register ContextDeck globally in `~/.claude.json` or `~/.codex/config.toml` without `--dir`, use `cdeck mcp --optional` so checkouts that are not attached to a board connect cleanly in standby mode without startup errors.

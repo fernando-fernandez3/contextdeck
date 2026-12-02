@@ -43,8 +43,21 @@ function mappingPath(projectRoot: string, options: ResolveWorkspaceOptions): str
 export function assertCanonicalOwnedDirectory(dir: string): string {
   const resolved = path.resolve(dir);
   const st = fs.lstatSync(resolved);
-  if (!st.isDirectory() || st.isSymbolicLink() || fs.realpathSync(resolved) !== resolved ||
-      (process.getuid && st.uid !== process.getuid())) throw new SecurityError('Project or profile directory identity changed.');
+  if (!st.isDirectory()) {
+    throw new SecurityError(`Project or profile directory identity changed: "${resolved}" is not a directory.`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new SecurityError(`Project or profile directory identity changed: "${resolved}" is a symlink.`);
+  }
+  const real = fs.realpathSync(resolved);
+  if (real !== resolved) {
+    throw new SecurityError(
+      `Project or profile directory identity changed: "${resolved}" crosses a symlink (resolves to "${real}"). Use the canonical path directly (on macOS, /tmp is a symlink to /private/tmp).`,
+    );
+  }
+  if (process.getuid && st.uid !== process.getuid()) {
+    throw new SecurityError(`Project or profile directory identity changed: "${resolved}" is not owned by the current user.`);
+  }
   return resolved;
 }
 export function readLocalProject(projectRoot: string, options: ResolveWorkspaceOptions = {}): LocalProject | null {

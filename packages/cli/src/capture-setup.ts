@@ -60,7 +60,19 @@ export async function setupCaptureHooks(
   mode: CaptureHookMode = 'both',
 ): Promise<string> {
   const binding = findLocalProject(projectRoot);
-  if (!binding?.profiles.some(p => p.harness === harness && p.id === profile)) throw new SecurityError('Bind the capture profile before installing hooks.');
+  if (!binding?.profiles.some(p => p.harness === harness && p.id === profile)) {
+    const defaultRoot =
+      harness === 'claude-code'
+        ? '~/.claude'
+        : harness === 'codex'
+          ? '~/.codex'
+          : harness === 'cursor'
+            ? '~/.cursor'
+            : '<profileRoot>';
+    throw new SecurityError(
+      `Bind the capture profile before installing hooks. Run:\n  cdeck capture bind-profile ${harness} ${profile} ${defaultRoot} --observe --dir ${JSON.stringify(projectRoot)}`,
+    );
+  }
   if (harness === 'grok-build') return setupGrokLifecycleHooks(projectRoot, profile, uninstall);
   const home = process.env.HOME;
   if (!home) throw new SecurityError('Explicit user HOME is required.');
@@ -68,9 +80,15 @@ export async function setupCaptureHooks(
   const generated = generatedCaptureHooks(harness, profile, mode);
   const file = harness === 'claude-code' ? path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(home, '.claude'), 'settings.json') : harness === 'codex' ? path.join(process.env.CODEX_HOME ?? path.join(home, '.codex'), 'hooks.json') : harness === 'cursor' ? path.join(process.env.CURSOR_CONFIG_DIR ?? path.join(home, '.cursor'), 'hooks.json') : null;
   if (!file) throw new SecurityError('Unsupported hook harness.');
-  return withLocalProjectLock(path.dirname(file), {}, async () => {
-  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  if (await fs.realpath(path.dirname(file)) !== path.dirname(file)) throw new SecurityError('Hook configuration crosses a symlink.');
+  const configDir = path.dirname(file);
+  return withLocalProjectLock(configDir, {}, async () => {
+  await fs.mkdir(configDir, { recursive: true, mode: 0o700 });
+  const realConfigDir = await fs.realpath(configDir);
+  if (realConfigDir !== configDir) {
+    throw new SecurityError(
+      `Hook configuration crosses a symlink: "${configDir}" resolves to "${realConfigDir}". Use the canonical path directly (on macOS, /tmp is a symlink to /private/tmp).`,
+    );
+  }
   const stat = await fs.lstat(file).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error; });
   if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 1024 * 1024 || (process.getuid && stat.uid !== process.getuid()))) throw new SecurityError('Unsafe hook configuration.');
   const raw = await fs.readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return '{}'; throw error; });
