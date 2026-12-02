@@ -380,7 +380,9 @@ export function App() {
   const staleArtifacts = snapshot?.drift.staleArtifacts.length ?? 0;
   const totalDrift = behindSessions + staleArtifacts;
   const runningAnnotations = (snapshot?.annotations ?? []).filter((a) => a.status === 'running').length;
-  const unseenCount = catchUp?.unseenCount ?? 0;
+  const catchUpDecisionsCount = catchUp?.decisionsChanged.length ?? 0;
+  const catchUpStaleCount = catchUp?.staleArtifacts.length ?? 0;
+  const catchUpAttentionCount = catchUpDecisionsCount + catchUpStaleCount;
 
   if (authExpired) {
     return (
@@ -500,11 +502,20 @@ export function App() {
           </Tooltip>
 
           <Tooltip
-            title="Catch up & Review"
+            title="Catch up"
             content={
-              unseenCount > 0
-                ? `${unseenCount} unseen change(s) to review, plus quick decision capture and artifact checks. Shortcut: 4`
-                : 'Review recent changes, capture decisions, and check artifact coverage. Shortcut: 4'
+              catchUpAttentionCount > 0
+                ? `${[
+                    catchUpDecisionsCount > 0
+                      ? `${catchUpDecisionsCount} decision change(s)`
+                      : null,
+                    catchUpStaleCount > 0
+                      ? `${catchUpStaleCount} outdated artifact(s)`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' and ')} since you last looked. Shortcut: 4`
+                : 'All caught up. Review decision changes or outdated artifacts anytime. Shortcut: 4'
             }
             placement="right"
           >
@@ -521,7 +532,7 @@ export function App() {
               }}
             >
               <Sparkles className="w-4 h-4" />
-              {unseenCount > 0 && (
+              {catchUpAttentionCount > 0 && (
                 <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[var(--accent)]" />
               )}
             </button>

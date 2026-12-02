@@ -80,6 +80,23 @@ export function CommandPalette({
       { id: 'lens-media', group: 'Navigate', title: 'Go to Media & Mastery (Full View)', icon: 'media', run: () => onNavigateLens('media') },
       { id: 'act-copy', group: 'Actions', title: 'Web Chat Bridge (Copy Context Pack)', shortcut: 'C', icon: 'action', run: () => onOpenPack('export') },
       { id: 'act-paste', group: 'Actions', title: 'Web Chat Bridge (Paste Update)', icon: 'action', run: () => onOpenPack('import') },
+      ...(snapshot
+        ? [
+            {
+              id: 'act-export-html',
+              group: 'Actions',
+              title: 'Export Portable HTML Snapshot',
+              subtitle: `${snapshot.config.slug}.html`,
+              icon: 'action' as const,
+              run: () => {
+                const a = document.createElement('a');
+                a.href = `/api/boards/${encodeURIComponent(snapshot.config.slug)}/export`;
+                a.download = `${snapshot.config.slug}.html`;
+                a.click();
+              },
+            },
+          ]
+        : []),
       ...(onCreateBoard ? [{ id: 'act-create-board', group: 'Actions', title: 'Create New Board', icon: 'action' as const, run: onCreateBoard }] : []),
       {
         id: 'act-theme',
