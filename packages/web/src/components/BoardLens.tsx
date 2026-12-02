@@ -58,6 +58,7 @@ interface BoardLensProps {
   onChangeGlobalDepth: (depth: DepthLevel) => void;
   onRefresh: () => void;
   onInspectDecision: (decisionId: string) => void;
+  onNavigateLens?: (lens: string) => void;
   onOpenReference: (target?: MediaJumpTarget | null) => void;
   onOpenNote: (annotationId: string) => void;
 }
@@ -132,6 +133,7 @@ export function BoardLens({
   onChangeGlobalDepth,
   onRefresh,
   onInspectDecision,
+  onNavigateLens,
   onOpenReference,
   onOpenNote,
 }: BoardLensProps) {
@@ -214,8 +216,50 @@ export function BoardLens({
   // Zero-layout-shift floating hover preview (portal + pointer-events-none + gentle delay)
   const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
   const hoverTimer = useRef<number | null>(null);
-  const [runningBackfill, setRunningBackfill] = useState(false);
-  const [backfillNotice, setBackfillNotice] = useState<string | null>(null);
+
+  // Compact top-right Depth Layer icon that expands on hover/tap and snaps back cleanly
+  const [depthOpen, setDepthOpen] = useState(false);
+  const depthCloseTimer = useRef<number | null>(null);
+  const depthContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const openDepthMenu = () => {
+    if (depthCloseTimer.current) {
+      window.clearTimeout(depthCloseTimer.current);
+      depthCloseTimer.current = null;
+    }
+    setDepthOpen(true);
+  };
+
+  const scheduleCloseDepthMenu = () => {
+    if (depthCloseTimer.current) window.clearTimeout(depthCloseTimer.current);
+    depthCloseTimer.current = window.setTimeout(() => {
+      setDepthOpen(false);
+    }, 120);
+  };
+
+  useEffect(() => {
+    if (!depthOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (!depthContainerRef.current?.contains(e.target as Node)) {
+        setDepthOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDepthOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [depthOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (depthCloseTimer.current) window.clearTimeout(depthCloseTimer.current);
+    };
+  }, []);
 
   const scheduleHoverPreview = (entry: HoverCardItem, el: HTMLElement) => {
     if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
@@ -268,6 +312,13 @@ export function BoardLens({
   const runningJobs = (snapshot.backfillJobs ?? []).filter((j) => j.status === 'running');
   const staleCount = snapshot.drift.staleArtifacts.length;
   const behindSessionsCount = snapshot.drift.driftedSessions.length;
+  const behindSessionTitles = useMemo(
+    () =>
+      snapshot.drift.driftedSessions.map(
+        (d) => snapshot.sessions.find((s) => s.id === d.sessionId)?.title ?? d.sessionId,
+      ),
+    [snapshot.drift.driftedSessions, snapshot.sessions],
+  );
 
   const archDepth = depthOf('arch');
   const briefDepth = depthOf('brief');
@@ -372,22 +423,11 @@ export function BoardLens({
     }
   };
 
-  const handleTriggerBackfill = async () => {
-    setRunningBackfill(true);
-    setActionError(null);
-    setBackfillNotice(null);
-    try {
-      await api.runBackfill(snapshot.config.slug, {
-        reason: 'Manual backfill from Board header',
-        pushToCliSessions: true,
-      });
-      setBackfillNotice('Refreshed LIVE_CONTEXT.md and queued sync updates.');
-      window.setTimeout(() => setBackfillNotice(null), 4500);
-      onRefresh();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setRunningBackfill(false);
+  const handleOpenSyncStatus = () => {
+    if (staleCount > 0) {
+      onNavigateLens?.('catchup');
+    } else if (behindSessionsCount > 0) {
+      onNavigateLens?.('sessions');
     }
   };
 
@@ -409,8 +449,8 @@ export function BoardLens({
 
   return (
     <div className="space-y-5">
-      {/* ── SLIM HEADER: Board Switcher Title + 1-Line Goal + Sync/Backfill Pill + Global Depth Control ── */}
-      <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-start sm:justify-between gap-3 pb-3 border-b border-[var(--border)]">
+      {/* ── SLIM HEADER: Board Switcher Title + 1-Line Goal + Honest Status Pill + Hover-Expand Depth Icon ── */}
+      <div className="flex items-start justify-between gap-3 pb-3 border-b border-[var(--border)]">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2.5 flex-wrap">
             {boardOptions.length > 1 && onSelectBoard ? (
@@ -419,7 +459,7 @@ export function BoardLens({
                   aria-label="Select board"
                   value={snapshot.config.slug}
                   onChange={(e) => onSelectBoard(e.target.value)}
-                  className="appearance-none bg-transparent pr-7 py-0.5 text-xl font-bold tracking-tight text-[var(--ink)] cursor-pointer focus:outline-none hover:text-[var(--accent-ink)] transition max-w-[560px] truncate"
+                  className="appearance-none bg-transparent pr-7 py-0.5 text-xl font-bold tracking-tight text-[var(--ink)] cursor-pointer focus:outline-none hover:text-[var(--accent-ink)] transition max-w-full truncate"
                 >
                   {boardOptions.map((opt) => (
                     <option
@@ -442,20 +482,37 @@ export function BoardLens({
 
             {staleCount > 0 || behindSessionsCount > 0 || runningJobs.length > 0 ? (
               <Tooltip
-                title="Sync Board & Sessions"
+                title={
+                  runningJobs.length > 0
+                    ? 'Syncing in background'
+                    : staleCount > 0 && behindSessionsCount > 0
+                      ? `${staleCount} outdated · ${behindSessionsCount} behind`
+                      : behindSessionsCount > 0
+                        ? `${behindSessionsCount} session${behindSessionsCount === 1 ? '' : 's'} behind`
+                        : `${staleCount} outdated artifact${staleCount === 1 ? '' : 's'}`
+                }
                 content={
                   runningJobs.length > 0
-                    ? `Syncing ${runningJobs.length} item(s) automatically...`
-                    : `${staleCount} outdated artifact(s) and ${behindSessionsCount} behind session(s). Click to refresh LIVE_CONTEXT.md and sync.`
+                    ? `Updating ${runningJobs.length} item(s) automatically...`
+                    : staleCount > 0
+                      ? 'A governing decision changed after these artifacts were written.'
+                      : `Active AI thread (${behindSessionTitles.slice(0, 2).join(', ')}) last synced at an older board revision and hasn't seen newer decisions yet.`
+                }
+                impact={
+                  runningJobs.length > 0
+                    ? undefined
+                    : staleCount > 0
+                      ? 'Click to open Catch up and review or queue a refresh.'
+                      : 'Click to open Sessions to sync this thread or mark it completed.'
                 }
               >
                 <button
                   type="button"
-                  onClick={() => void handleTriggerBackfill()}
-                  disabled={runningBackfill || runningJobs.length > 0}
+                  onClick={handleOpenSyncStatus}
+                  disabled={runningJobs.length > 0}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--warn-border)] bg-[var(--warn-soft)] text-[11px] font-medium text-[var(--warn)] hover:opacity-90 transition whitespace-nowrap shrink-0"
                 >
-                  {runningBackfill || runningJobs.length > 0 ? (
+                  {runningJobs.length > 0 ? (
                     <>
                       <Loader2 className="w-3 h-3 animate-spin" /> Syncing...
                     </>
@@ -463,7 +520,7 @@ export function BoardLens({
                     <>
                       <Sparkles className="w-3 h-3" />{' '}
                       {staleCount > 0 && behindSessionsCount > 0
-                        ? `Sync ${staleCount + behindSessionsCount} items`
+                        ? `${staleCount} outdated · ${behindSessionsCount} behind`
                         : behindSessionsCount > 0
                           ? `${behindSessionsCount} session${behindSessionsCount === 1 ? '' : 's'} behind`
                           : `${staleCount} outdated`}
@@ -474,7 +531,7 @@ export function BoardLens({
             ) : (
               <Tooltip
                 title="Board Synced"
-                content="Diagrams, cheat sheets, and LIVE_CONTEXT.md match the latest governing decisions."
+                content="Diagrams, cheat sheets, and active sessions match the latest governing decisions."
               >
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--ok-border)] bg-[var(--ok-soft)] text-[10px] font-medium text-[var(--ok)] cursor-help whitespace-nowrap shrink-0">
                   <CheckCircle2 className="w-3 h-3" /> Synced
@@ -502,61 +559,61 @@ export function BoardLens({
           )}
         </div>
 
-        {/* Global Semantic Depth Switcher */}
-        <Tooltip
-          title="Semantic Depth Zoom ([ / ])"
-          content="Press ] to zoom in, [ to zoom out (or ⌘⇧. / ⌘⇧,). Glance = surface summary. Detail = full explanations & decisions. Deep = raw Markdown, Mermaid source & Kanban."
-          placement="bottom"
-        >
-          <div
-            data-cd-ignore="true"
-            className="inline-flex items-center justify-between sm:justify-start gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 w-full sm:w-auto shrink-0"
-            style={{ boxShadow: 'var(--shadow-card)' }}
-          >
-            <span className="inline-flex items-center gap-1 pl-2 pr-1 text-[10px] font-mono uppercase tracking-wider text-[var(--muted)] shrink-0">
-              <Layers className="w-3 h-3 text-[var(--accent-ink)]" /> Depth
-            </span>
-            <div className="inline-flex items-center gap-0.5">
-              {([1, 2, 3] as DepthLevel[]).map((lvl) => (
-                <button
-                  key={lvl}
-                  type="button"
-                  onClick={() => onChangeGlobalDepth(lvl)}
-                  className="px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-medium transition whitespace-nowrap"
-                  style={{
-                    background: globalDepth === lvl ? 'var(--accent)' : 'transparent',
-                    color: globalDepth === lvl ? 'var(--accent-fg)' : 'var(--ink-2)',
-                  }}
-                >
-                  {lvl} · {DEPTH_META[lvl].label}
-                </button>
-              ))}
-            </div>
-            <kbd className="hidden sm:inline-block font-mono text-[10px] px-1.5 py-0.5 mr-1 rounded bg-[var(--surface-2)] text-[var(--muted)]">
-              [ ]
-            </kbd>
-          </div>
-        </Tooltip>
-      </div>
-
-      {backfillNotice && (
+        {/* Compact Top-Right Layer Icon -> Expands Full Depth Card on Hover/Tap, Snaps Back on Leave */}
         <div
-          role="status"
-          className="rounded-lg border border-[var(--ok-border)] bg-[var(--ok-soft)] px-3.5 py-2 text-xs text-[var(--ok)] flex items-center justify-between gap-2"
+          ref={depthContainerRef}
+          data-cd-ignore="true"
+          onMouseEnter={openDepthMenu}
+          onMouseLeave={scheduleCloseDepthMenu}
+          className="relative shrink-0 h-9 w-9"
         >
-          <span className="inline-flex items-center gap-1.5">
-            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-            {backfillNotice}
-          </span>
           <button
             type="button"
-            onClick={() => setBackfillNotice(null)}
-            className="cd-btn-ghost px-1.5 py-0.5 rounded text-[11px]"
+            aria-label={`Depth Zoom: ${DEPTH_META[globalDepth].label} (hover to expand)`}
+            aria-expanded={depthOpen}
+            onClick={() => setDepthOpen((v) => !v)}
+            title={`Depth: ${globalDepth} · ${DEPTH_META[globalDepth].label} ([ / ])`}
+            className={`w-9 h-9 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--accent-ink)] hover:border-[var(--accent-border)] hover:bg-[var(--surface-hover)] flex items-center justify-center transition ${
+              depthOpen ? 'opacity-0 pointer-events-none' : 'opacity-100'
+            }`}
+            style={{ boxShadow: 'var(--shadow-card)' }}
           >
-            Dismiss
+            <Layers className="w-4 h-4" />
           </button>
+
+          {depthOpen && (
+            <div
+              className="absolute right-0 top-0 z-30 inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 whitespace-nowrap max-w-[calc(100vw-2rem)] overflow-x-auto"
+              style={{ boxShadow: 'var(--shadow-modal)' }}
+            >
+              <span className="inline-flex items-center gap-1 pl-2 pr-1 text-[10px] font-mono uppercase tracking-wider text-[var(--muted)] shrink-0">
+                <Layers className="w-3.5 h-3.5 text-[var(--accent-ink)]" /> Depth
+              </span>
+              <div className="inline-flex items-center gap-0.5">
+                {([1, 2, 3] as DepthLevel[]).map((lvl) => (
+                  <button
+                    key={lvl}
+                    type="button"
+                    onClick={() => {
+                      onChangeGlobalDepth(lvl);
+                    }}
+                    className="px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-medium transition whitespace-nowrap"
+                    style={{
+                      background: globalDepth === lvl ? 'var(--accent)' : 'transparent',
+                      color: globalDepth === lvl ? 'var(--accent-fg)' : 'var(--ink-2)',
+                    }}
+                  >
+                    {lvl} · {DEPTH_META[lvl].label}
+                  </button>
+                ))}
+              </div>
+              <kbd className="hidden sm:inline-block font-mono text-[10px] px-1.5 py-0.5 mr-1 rounded bg-[var(--surface-2)] text-[var(--muted)]">
+                [ ]
+              </kbd>
+            </div>
+          )}
         </div>
-      )}
+      </div>
 
       {actionError && (
         <div
@@ -1167,10 +1224,10 @@ export function BoardLens({
             {staleCount > 0 && (
               <button
                 type="button"
-                onClick={() => void handleTriggerBackfill()}
+                onClick={() => onNavigateLens?.('catchup')}
                 className="cd-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] text-[var(--warn)]"
               >
-                <RefreshCw className="w-3 h-3" /> Refresh {staleCount} stale
+                <RefreshCw className="w-3 h-3" /> Review {staleCount} stale
               </button>
             )}
             <SectionDepthStepper

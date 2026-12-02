@@ -1262,12 +1262,18 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
       expect(sseStatuses).not.toContain(401);
       expect(sseStatuses).toContain(200);
 
-      // Lands directly on visual-first Board (Depth Zoom) with clean 56px rail and zero '+' New board clutter
-      await expect(page.getByRole('button', { name: /1 · Glance/i })).toBeVisible();
+      // Lands directly on visual-first Board (hover-expand Depth Zoom icon) with clean 56px rail and zero '+' New board clutter
+      const depthToggle = page.getByRole('button', { name: /Depth Zoom:/i });
+      await expect(depthToggle).toBeVisible();
       await expect(page.locator('aside[aria-label="Primary navigation"]')).toBeVisible();
       await expect(page.locator('button[aria-label="New board"]')).toHaveCount(0);
+      await depthToggle.hover();
+      await expect(page.getByRole('button', { name: /1 · Glance/i })).toBeVisible();
       await page.getByRole('button', { name: /2 · Detail/i }).click();
       await page.getByRole('button', { name: /3 · Deep/i }).click();
+      await page.mouse.move(100, 300);
+      await expect(page.getByRole('button', { name: /1 · Glance/i })).toHaveCount(0);
+      await expect(depthToggle).toBeVisible();
 
       // Inline dotted note underline (.cd-note-mark) renders and clicking it opens Notes drawer
       const noteMark = page.locator('.cd-note-mark').first();
@@ -1277,7 +1283,7 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
 
       // Clicking "From Brief" on a legacy lens:'board' annotation normalizes to 'brief' (never blank!)
       await page.getByRole('button', { name: /From /i }).first().click();
-      await expect(page.getByRole('button', { name: /1 · Glance/i })).toBeVisible();
+      await expect(page.getByRole('button', { name: /Depth Zoom:/i })).toBeVisible();
 
       // Open Reference Sheet drawer from BoardLens and close with Escape
       await page.locator('[data-cd-region="media-shelf"]').getByRole('button', { name: /^Open$/i }).click();
@@ -1292,7 +1298,7 @@ test.describe.serial('ContextDeck v0.2 Playwright Smoke & Isolation', () => {
 
       await page.getByRole('button', { name: 'Search (Cmd+K)' }).click();
       await page.getByRole('button', { name: /Go to Board/i }).click();
-      await expect(page.getByRole('button', { name: /1 · Glance/i })).toBeVisible();
+      await expect(page.getByRole('button', { name: /Depth Zoom:/i })).toBeVisible();
 
       // Switch to a named palette in ThemePicker (Tokyo Night -> Catppuccin Latte)
       await page.getByRole('button', { name: /Change theme/i }).click();

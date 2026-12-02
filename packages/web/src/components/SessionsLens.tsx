@@ -541,6 +541,22 @@ export function SessionsLens({
     setTimeout(() => setHookFeedback(null), 5000);
   };
 
+  const handleMarkSynced = async () => {
+    if (!selectedSession) return;
+    setSyncFeedback(null);
+    const rev = snapshot.config.revision;
+    try {
+      await api.syncSession(snapshot.config.slug, selectedSession.id, rev);
+      setSyncFeedback({ kind: 'ok', message: `Marked synced to rev ${rev}.` });
+      onRefresh();
+    } catch (err) {
+      setSyncFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const handleDelete = async () => {
     if (!selectedSession) return;
     await api.deleteSession(snapshot.config.slug, selectedSession.id);
@@ -827,6 +843,24 @@ export function SessionsLens({
                         </>
                       )}
                     </button>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleMarkSynced()}
+                        className="cd-btn-secondary inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md text-[11px]"
+                        title="Use if you already synced this thread via MCP or manually"
+                      >
+                        <Check className="w-3 h-3" /> Mark synced
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleUpdateField({ status: 'completed' })}
+                        className="cd-btn-secondary inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md text-[11px]"
+                        title="Mark finished sessions completed so they stop showing as behind"
+                      >
+                        <CheckCircle2 className="w-3 h-3" /> Mark done
+                      </button>
+                    </div>
                     {!selectedSession.externalRef && (
                       <button
                         onClick={() => void handleCopyDeltaAndSync()}

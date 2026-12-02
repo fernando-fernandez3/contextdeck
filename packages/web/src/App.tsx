@@ -959,6 +959,7 @@ export function App() {
               onChangeGlobalDepth={setGlobalDepth}
               onRefresh={() => void loadBoard(snapshot.config.slug)}
               onInspectDecision={(id) => setInspectedDecisionId(id)}
+              onNavigateLens={navigateLens}
               onOpenReference={handleOpenReference}
               onOpenNote={handleOpenNote}
             />
