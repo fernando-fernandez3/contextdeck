@@ -1,6 +1,4 @@
 packages:
-  - "packages/*"
-overrides:
-  jsdom: "^29.1.1"
+  - '.'
 allowBuilds:
   esbuild: true

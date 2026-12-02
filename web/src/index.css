@@ -1,0 +1,129 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #f7f6f2;
+  --surface: #ffffff;
+  --surface-subtle: #f1efe9;
+  --surface-hover: #eae7df;
+  --border: #e3e0d8;
+  --border-strong: #cbc6bb;
+  --ink: #141619;
+  --ink-secondary: #434a54;
+  --ink-muted: #616975;
+  --accent: #0f6e64;
+  --accent-strong: #0b564e;
+  --accent-soft: #e7f4f2;
+  --accent-border: #b7ded9;
+  --amber: #9a5b08;
+  --amber-soft: #fcf3e3;
+  --amber-border: #edd2a0;
+  --green: #166534;
+  --green-soft: #eaf6ee;
+  --green-border: #b8e0c4;
+  --red: #b42318;
+  --red-soft: #fef0ef;
+  --red-border: #f5c2be;
+  --code-bg: #151921;
+  --code-ink: #e9edf3;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+html[data-theme="dark"] {
+  --bg: #0c0f14;
+  --surface: #131820;
+  --surface-subtle: #19202a;
+  --surface-hover: #212a37;
+  --border: #252d3a;
+  --border-strong: #374254;
+  --ink: #f3f4f6;
+  --ink-secondary: #b4becc;
+  --ink-muted: #8c98ab;
+  --accent: #6ed8c7;
+  --accent-strong: #8be2d4;
+  --accent-soft: #112a29;
+  --accent-border: #1f4f4b;
+  --amber: #f2b84b;
+  --amber-soft: #271f10;
+  --amber-border: #523e1a;
+  --green: #4ade80;
+  --green-soft: #10261a;
+  --green-border: #1e4d33;
+  --red: #f87171;
+  --red-soft: #2b1517;
+  --red-border: #5a262b;
+  --code-bg: #0a0d12;
+  --code-ink: #e7ecf4;
+}
+
+html {
+  font-family: var(--font-sans);
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--ink);
+}
+
+.font-mono-ui {
+  font-family: var(--font-mono);
+}
+
+.card-surface {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.card-subtle {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: #ffffff;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  font-weight: 500;
+  transition: background 120ms ease, opacity 120ms ease;
+}
+
+html[data-theme="dark"] .btn-primary {
+  color: #0b1918;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+}
+
+.btn-secondary {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  font-weight: 500;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+@keyframes flowDash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.edge-animated {
+  stroke-dasharray: 6 6;
+  animation: flowDash 1s linear infinite;
+}
