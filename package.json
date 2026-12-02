@@ -12,6 +12,7 @@
     "pack:check": "node scripts/check-pack.mjs",
     "test": "pnpm build:backend && pnpm -r --workspace-concurrency=1 test",
     "test:e2e": "playwright test --workers=1",
+    "test:ux": "pnpm --filter @contextdeck/web test -- test/ui-tokens.test.ts && playwright test e2e/ux-invariants.spec.ts --workers=1",
     "typecheck": "pnpm --filter @contextdeck/core build && pnpm --filter @contextdeck/server build && pnpm -r typecheck"
   },
   "packageManager": "pnpm@12.23.0",

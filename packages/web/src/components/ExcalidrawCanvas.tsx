@@ -112,12 +112,12 @@ export default function ExcalidrawCanvas({
           type="button"
           disabled={saving}
           onClick={() => void handleSave()}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white"
+          className="cd-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs"
         >
           <Save className="w-3.5 h-3.5" /> {saving ? 'Saving...' : 'Save'}
         </button>
       </div>
-      <div className="h-[420px] sm:h-[480px] w-full rounded-lg overflow-hidden border border-zinc-800">
+      <div className="h-[420px] sm:h-[480px] w-full rounded-lg overflow-hidden border border-[var(--border)]">
         <Excalidraw
           key={diagram.id}
           excalidrawAPI={(api) => {

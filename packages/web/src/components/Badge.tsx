@@ -115,11 +115,12 @@ export function DecisionChip({
         'Click to open this governing decision and see its full rationale and linked artifacts.'
       }
       impact={decision ? `Status: ${decision.status} · Click to inspect` : undefined}
+      className="inline-flex max-w-full min-w-0"
     >
       <button
         type="button"
         onClick={() => onInspect(id)}
-        className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-md bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-ink)] hover:opacity-90 transition max-w-[260px]"
+        className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-md bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-ink)] hover:opacity-90 transition max-w-full sm:max-w-[min(260px,100%)] min-w-0"
       >
         {prefix && <span className="opacity-70 shrink-0">{prefix}</span>}
         <span className="truncate">{shortLabel}</span>
