@@ -138,6 +138,17 @@ export function StatePage({
 
   return (
     <div className="space-y-6 pb-12">
+      {/* Non-Destructive Sync Warning Banner (when background CLI auth/quota fails; board content is preserved!) */}
+      {dossier.lastSyncError && (
+        <div className="card-surface flex items-start gap-2.5 px-4 sm:px-5 py-3 bg-[var(--amber-soft)] border-[var(--amber-border)] text-xs text-[var(--ink)]">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--amber)] mt-0.5" />
+          <div className="min-w-0">
+            <span className="font-semibold text-[var(--amber)] mr-1.5">Last background sync skipped (board preserved):</span>
+            <span className="text-[var(--ink-secondary)] break-words">{dossier.lastSyncError}</span>
+          </div>
+        </div>
+      )}
+
       {/* What Shifted Since Last Visit Banner */}
       {unseenEntries.length > 0 && shiftedBullets.length > 0 && (
         <div className="card-surface px-4 sm:px-5 py-3.5 bg-[var(--accent-soft)] border-[var(--accent-border)] space-y-2">
@@ -182,6 +193,16 @@ export function StatePage({
               <span className="font-mono-ui text-xs text-[var(--ink-muted)]">
                 {dossier.metrics.fileCount} files · {dossier.metrics.totalLoc.toLocaleString()} LOC · rev {dossier.revision}
               </span>
+              {dossier.scopePaths.length > 0 && (
+                <span className="rounded-md border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono-ui text-xs text-[var(--ink-secondary)]">
+                  scope: {dossier.scopePaths.join(', ')}
+                </span>
+              )}
+              {dossier.extraRepos.length > 0 && (
+                <span className="rounded-md border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono-ui text-xs text-[var(--ink-secondary)]">
+                  +{dossier.extraRepos.length} companion repo{dossier.extraRepos.length > 1 ? 's' : ''}
+                </span>
+              )}
             </div>
 
             <h1 className="text-2xl sm:text-[1.75rem] font-bold tracking-tight text-[var(--ink)]">

@@ -10,10 +10,41 @@ import { runV2Hook, installClaudeContextHooks } from './hooks.js';
 import { generateBoardExplainerVideo, detectVideoPlugin } from './video-plugin.js';
 import { manageV2Daemon, type DaemonAction } from './daemon.js';
 import { parsePackUpdate, renderContextPackWithProtocol } from './pack.js';
+import type { ExtraRepo } from './schema.js';
 
 function parseFlag(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
   return idx !== -1 ? args[idx + 1] : undefined;
+}
+
+function parseRepeatedFlag(args: string[], name: string): string[] {
+  const values: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === name && args[i + 1] && !args[i + 1]!.startsWith('-')) {
+      values.push(args[i + 1]!);
+      i++;
+    }
+  }
+  return values;
+}
+
+function parseExtraRepos(rawList: string[]): ExtraRepo[] {
+  return rawList.map((raw) => {
+    // Format: "/path/to/repo" OR "/path/to/repo:sub/dir1,sub/dir2"
+    const colonIdx = raw.lastIndexOf(':');
+    const hasScopes = colonIdx > 1 && !raw.slice(colonIdx + 1).startsWith('/');
+    if (hasScopes) {
+      return {
+        path: path.resolve(raw.slice(0, colonIdx)),
+        scopePaths: raw
+          .slice(colonIdx + 1)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      };
+    }
+    return { path: path.resolve(raw), scopePaths: [] };
+  });
 }
 
 function hasFlag(args: string[], name: string): boolean {
@@ -41,22 +72,24 @@ async function main(): Promise<void> {
     console.log(`ContextDeck (cdeck) — Living 2-Page Project Dossier
 
 Commands:
-  cdeck add <repoPath> [--slug <slug>] [--in-repo] [--fast] [--backend auto|claude|codex|agy|static]
-      Attach & auto-synthesize a repository board (zero-footprint by default; --in-repo mirrors to .contextdeck/)
-  cdeck sync [slug] [--fast] [--backend auto|claude|codex|agy|static]
-      Re-synthesize a board from live git state & cross-harness sessions
+  cdeck add <repoPath> [--slug <slug>] [--path <subdir>...] [--extra-repo <path[:sub1,sub2]>...]
+            [--base-branch <ref>] [--in-repo] [--fast] [--timeout <sec>] [--backend auto|claude|codex|agy|static]
+      Attach & auto-synthesize a repo (or scoped monorepo folder / multi-repo project)
+  cdeck sync [slug] [--path <subdir>...] [--extra-repo <path[:sub1,sub2]>...] [--base-branch <ref>]
+             [--fast] [--timeout <sec>] [--backend auto|claude|codex|agy|static]
+      Re-synthesize a board from live git state & sessions (preserves existing board content on CLI failure)
   cdeck video <slug> [--voice am_michael]
       Generate narrated 1080p motion-graphics architecture explainer (optional local Kokoro plugin)
   cdeck serve [--port 4310] [--open]
       Run the live dossier web UI + zero-footprint git auto-sync watcher in the foreground
   cdeck open [--port 4310]
       Open the running ContextDeck web UI in your browser
-  cdeck daemon <install|status|start|stop|restart|uninstall> [--port 4310]
+  cdeck daemon <install|status|start|stop|restart|uninstall> [--port 4310] [--preserve-env VAR1,VAR2]
       Manage the persistent launchd (macOS) / systemd (Linux) background service
   cdeck board <list|attach|detach> ...
       List boards or zero-footprint attach/detach a single checkout without touching shared repo files
-  cdeck pack <print|apply> [file|-] [--board <slug>]
-      Print a Context Pack or apply structured JSON / fenced-JSON Markdown updates from file or stdin
+  cdeck pack <print|apply> [file|-] [--board <slug>] [--replace-lists]
+      Print a Context Pack or apply strict JSON / fenced-JSON Markdown updates (merges lists by default)
   cdeck mcp [--optional]
       Run stdio MCP server (--optional enters quiet standby in unbound checkouts)
   cdeck hooks install [--context-only] [--uninstall]
@@ -157,7 +190,7 @@ Commands:
     if (!sub || sub === '--help' || sub === '-h') {
       console.log(`Usage:
   cdeck pack print [--board <slug>] [--no-protocol]
-  cdeck pack apply [file|-] [--board <slug>]`);
+  cdeck pack apply [file|-] [--board <slug>] [--replace-lists]`);
       return;
     }
     const explicitBoard = parseFlag(args, '--board') ?? parseFlag(args, '-b');
@@ -177,6 +210,7 @@ Commands:
           ? await readStdinText()
           : await fs.readFile(path.resolve(fileArg), 'utf8');
       const payload = parsePackUpdate(raw);
+      if (hasFlag(args, '--replace-lists')) payload.listMode = 'replace';
       const updated = await store.applyPackUpdate(slug, payload);
       console.log(JSON.stringify({ ok: true, board: updated.slug, revision: updated.revision }, null, 2));
       return;
@@ -188,13 +222,21 @@ Commands:
     const action = args[1] as DaemonAction | undefined;
     const valid: DaemonAction[] = ['install', 'status', 'start', 'stop', 'restart', 'uninstall'];
     if (!action || !valid.includes(action)) {
-      console.log('Usage: cdeck daemon <install|status|start|stop|restart|uninstall> [--port 4310]');
+      console.log('Usage: cdeck daemon <install|status|start|stop|restart|uninstall> [--port 4310] [--preserve-env VAR1,VAR2]');
       return;
     }
     const port = Number(parseFlag(args, '--port') ?? 4310);
+    const preserveRaw = parseFlag(args, '--preserve-env');
+    const preserveEnv = preserveRaw
+      ? preserveRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
     const result = await manageV2Daemon(action, {
       homeDir: parseFlag(args, '--home'),
       port,
+      preserveEnv,
     });
     console.log(JSON.stringify(result, null, 2));
     return;
@@ -217,11 +259,31 @@ Commands:
     const slug = parseFlag(args, '--slug') ?? slugify(path.basename(path.resolve(target)));
     const backend = (hasFlag(args, '--fast') ? 'static' : parseFlag(args, '--backend') ?? 'auto') as SynthesizerBackend;
     const storageMode = hasFlag(args, '--in-repo') ? 'in-repo' : 'zero-footprint';
-    console.log(`Synthesizing board "${slug}" from ${path.resolve(target)} (backend=${backend}, storage=${storageMode})...`);
-    const dossier = await synthesizeBoard(store, target, { slug, backend, trigger: 'init', storageMode });
+    const scopePaths = parseRepeatedFlag(args, '--path');
+    const extraRepos = parseExtraRepos(parseRepeatedFlag(args, '--extra-repo'));
+    const baseBranch = parseFlag(args, '--base-branch');
+    const timeoutSec = Number(parseFlag(args, '--timeout'));
+    const timeoutMs = Number.isFinite(timeoutSec) && timeoutSec > 0 ? timeoutSec * 1000 : undefined;
+
+    console.log(
+      `Synthesizing board "${slug}" from ${path.resolve(target)} (backend=${backend}, storage=${storageMode}${scopePaths.length ? `, paths=${scopePaths.join(',')}` : ''}${extraRepos.length ? `, extraRepos=${extraRepos.length}` : ''})...`,
+    );
+    const dossier = await synthesizeBoard(store, target, {
+      slug,
+      backend,
+      trigger: 'init',
+      storageMode,
+      scopePaths,
+      extraRepos,
+      baseBranch,
+      timeoutMs,
+    });
     console.log(
       `Ready: ${dossier.title} (slug=${dossier.slug}, rev=${dossier.revision}, nodes=${dossier.architecture.nodes.length}, synthesizer=${dossier.synthesizer}, storage=${dossier.storageMode})`,
     );
+    if (dossier.lastSyncError) {
+      console.warn(`Warning: ${dossier.lastSyncError}`);
+    }
     return;
   }
 
@@ -232,9 +294,26 @@ Commands:
     const existing = await store.getDossier(slug);
     if (!existing) throw new Error(`Board "${slug}" not found.`);
     const backend = (hasFlag(args, '--fast') ? 'static' : parseFlag(args, '--backend') ?? 'auto') as SynthesizerBackend;
+    const scopePaths = parseRepeatedFlag(args, '--path');
+    const extraRepos = parseExtraRepos(parseRepeatedFlag(args, '--extra-repo'));
+    const baseBranch = parseFlag(args, '--base-branch');
+    const timeoutSec = Number(parseFlag(args, '--timeout'));
+    const timeoutMs = Number.isFinite(timeoutSec) && timeoutSec > 0 ? timeoutSec * 1000 : undefined;
+
     console.log(`Syncing "${slug}" from ${existing.repoPath} (backend=${backend})...`);
-    const updated = await synthesizeBoard(store, existing.repoPath, { slug, backend, trigger: 'manual' });
+    const updated = await synthesizeBoard(store, existing.repoPath, {
+      slug,
+      backend,
+      trigger: 'manual',
+      scopePaths,
+      extraRepos,
+      baseBranch,
+      timeoutMs,
+    });
     console.log(`Synced: ${updated.title} -> rev ${updated.revision} (${updated.synthesizer})`);
+    if (updated.lastSyncError) {
+      console.warn(`Warning: ${updated.lastSyncError}`);
+    }
     return;
   }
 

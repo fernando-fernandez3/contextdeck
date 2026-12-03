@@ -15,10 +15,24 @@ export interface SyncEvent {
   timestamp: string;
 }
 
+function resolveGitDir(repoPath: string): string | null {
+  const gitDir = path.join(repoPath, '.git');
+  try {
+    const st = fsSync.statSync(gitDir);
+    if (st.isFile()) {
+      const content = fsSync.readFileSync(gitDir, 'utf8');
+      const m = content.match(/^gitdir:\s*(.+)$/m);
+      return m?.[1] ? path.resolve(repoPath, m[1].trim()) : null;
+    }
+    return st.isDirectory() ? gitDir : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Zero-footprint git & session watcher.
- * Watches `.git/logs/HEAD` and `.git/HEAD` of every registered board repo,
- * debounces rapid edits/commits, and triggers single-flight synthesis automatically.
+ * Zero-footprint git watcher supporting both primary repos AND multi-repo extraRepos.
+ * Watches `.git/logs/HEAD` and `.git/HEAD`, debounces rapid commits, and triggers single-flight synthesis.
  */
 export class AutoSyncWatcher {
   private watchers = new Map<string, fsSync.FSWatcher[]>();
@@ -54,67 +68,60 @@ export class AutoSyncWatcher {
   async startAll(): Promise<void> {
     const boards = await this.store.listBoards();
     for (const b of boards) {
-      this.watchBoard(b.slug, b.repoPath, b.headSha);
+      const dossier = await this.store.getDossier(b.slug);
+      const allRepos = [b.repoPath, ...(dossier?.extraRepos ?? []).map((e) => e.path)];
+      this.watchBoard(b.slug, b.repoPath, b.headSha, allRepos);
     }
   }
 
-  watchBoard(slug: string, repoPath: string, initialSha?: string): void {
+  watchBoard(slug: string, primaryRepoPath: string, initialSha?: string, allRepoPaths?: string[]): void {
     if (this.watchers.has(slug)) return;
-    if (initialSha) this.lastKnownSha.set(slug, initialSha);
-
-    const gitDir = path.join(repoPath, '.git');
-    // Support linked git worktrees where `.git` is a file pointing to `gitdir: ...`
-    let resolvedGitDir = gitDir;
-    try {
-      const st = fsSync.statSync(gitDir);
-      if (st.isFile()) {
-        const content = fsSync.readFileSync(gitDir, 'utf8');
-        const m = content.match(/^gitdir:\s*(.+)$/m);
-        if (m?.[1]) resolvedGitDir = path.resolve(repoPath, m[1].trim());
-      }
-    } catch {
-      return;
-    }
-
-    const targets = [
-      path.join(resolvedGitDir, 'HEAD'),
-      path.join(resolvedGitDir, 'logs'),
-    ].filter((p) => fsSync.existsSync(p));
+    if (initialSha) this.lastKnownSha.set(`${slug}:${primaryRepoPath}`, initialSha);
 
     const active: fsSync.FSWatcher[] = [];
-    for (const target of targets) {
-      try {
-        const w = fsSync.watch(target, { persistent: false }, () => {
-          this.scheduleCheck(slug, repoPath);
-        });
-        w.on('error', () => {});
-        active.push(w);
-      } catch {
-        // skip unwatched path
+    for (const rp of allRepoPaths ?? [primaryRepoPath]) {
+      const resolvedGitDir = resolveGitDir(rp);
+      if (!resolvedGitDir) continue;
+      const targets = [
+        path.join(resolvedGitDir, 'HEAD'),
+        path.join(resolvedGitDir, 'logs'),
+      ].filter((p) => fsSync.existsSync(p));
+
+      for (const target of targets) {
+        try {
+          const w = fsSync.watch(target, { persistent: false }, () => {
+            this.scheduleCheck(slug, primaryRepoPath, rp);
+          });
+          w.on('error', () => {});
+          active.push(w);
+        } catch {
+          // skip unwatched path
+        }
       }
     }
     this.watchers.set(slug, active);
   }
 
-  private scheduleCheck(slug: string, repoPath: string): void {
+  private scheduleCheck(slug: string, primaryRepoPath: string, changedRepoPath: string): void {
     const existing = this.timers.get(slug);
     if (existing) clearTimeout(existing);
     const debounceMs = this.options.debounceMs ?? 6000;
     const timer = setTimeout(() => {
       this.timers.delete(slug);
-      void this.checkAndSync(slug, repoPath);
+      void this.checkAndSync(slug, primaryRepoPath, changedRepoPath);
     }, debounceMs);
     timer.unref?.();
     this.timers.set(slug, timer);
   }
 
-  private async checkAndSync(slug: string, repoPath: string): Promise<void> {
+  private async checkAndSync(slug: string, primaryRepoPath: string, changedRepoPath: string): Promise<void> {
     try {
-      const { stdout } = await execFileAsync('git', ['-C', repoPath, 'rev-parse', 'HEAD'], { timeout: 4000 });
+      const { stdout } = await execFileAsync('git', ['-C', changedRepoPath, 'rev-parse', 'HEAD'], { timeout: 4000 });
       const currentSha = stdout.trim();
-      if (!currentSha || currentSha === this.lastKnownSha.get(slug)) return;
-      this.lastKnownSha.set(slug, currentSha);
-      await this.triggerSync(slug, repoPath, 'git-commit');
+      const key = `${slug}:${changedRepoPath}`;
+      if (!currentSha || currentSha === this.lastKnownSha.get(key)) return;
+      this.lastKnownSha.set(key, currentSha);
+      await this.triggerSync(slug, primaryRepoPath, 'git-commit');
     } catch {
       // ignore transient git lock
     }
@@ -140,14 +147,24 @@ export class AutoSyncWatcher {
         trigger,
         backend: backend ?? this.options.backend ?? 'auto',
       });
-      this.lastKnownSha.set(slug, updated.headSha);
-      this.emit({
-        type: 'sync-complete',
-        slug,
-        revision: updated.revision,
-        message: `Updated to rev ${updated.revision}`,
-        timestamp: new Date().toISOString(),
-      });
+      this.lastKnownSha.set(`${slug}:${repoPath}`, updated.headSha);
+      if (updated.lastSyncError) {
+        this.emit({
+          type: 'sync-error',
+          slug,
+          revision: updated.revision,
+          message: updated.lastSyncError,
+          timestamp: new Date().toISOString(),
+        });
+      } else {
+        this.emit({
+          type: 'sync-complete',
+          slug,
+          revision: updated.revision,
+          message: `Updated to rev ${updated.revision}`,
+          timestamp: new Date().toISOString(),
+        });
+      }
     } catch (err) {
       this.emit({
         type: 'sync-error',

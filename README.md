@@ -62,6 +62,18 @@ cdeck open
 
 ## Daily Workflows
 
+### Monorepo Scoping & Multi-Repo Projects
+Target specific subdirectories inside a massive monorepo, prioritize files changed on your branch vs `main`, and include companion repos (such as deployment configs):
+```bash
+cdeck add /path/to/monorepo \
+  --slug my-service \
+  --path services/my-service \
+  --path libs/shared-protocol \
+  --extra-repo /path/to/deployment-configs:apps/my-service \
+  --base-branch origin/main \
+  --timeout 300
+```
+
 ### Work-Laptop / Zero-Footprint Setup
 Keep all board data in `~/.contextdeck` (or point `CONTEXTDECK_HOME` to a private git-synced directory) without modifying shared repository files:
 ```bash
@@ -72,6 +84,10 @@ cdeck board detach /path/to/checkout
 
 # Install read-only Claude Code hooks (delivers LIVE_CONTEXT.md on SessionStart, zero prompt capture)
 cdeck hooks install --context-only
+
+# If Claude login uses corporate endpoint env vars, preserve them safely in ~/.contextdeck/daemon.env (0600)
+cdeck daemon install --port 4310 --preserve-env ANTHROPIC_BASE_URL,ANTHROPIC_AUTH_TOKEN,ANTHROPIC_MODEL
+cdeck daemon restart --port 4310
 
 # Global MCP registration (~/.claude.json or ~/.codex/config.toml):
 #   command: "cdeck", args: ["mcp", "--optional"]
@@ -84,6 +100,7 @@ cdeck add /path/to/team-repo --slug team-app --in-repo
 ```
 
 ### Script & Bot Context Pack Updates
+`cdeck pack apply` validates strictly (rejecting unknown keys instead of silently dropping fields) and merges `now`/`next`/`blocked` additively by default (pass `--replace-lists` or `"listMode": "replace"` only when deliberately replacing an entire list):
 ```bash
 cdeck pack print --board my-project
 cdeck pack apply ./update.json --board my-project

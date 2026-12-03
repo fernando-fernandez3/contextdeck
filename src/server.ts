@@ -231,7 +231,7 @@ export async function startV2Server(options: {
               message: `Answering inline ${kind}...`,
               timestamp: new Date().toISOString(),
             });
-            void answerAnnotationWithCli(dossier, annotation)
+            void answerAnnotationWithCli(dossier, annotation, 'auto', options.store.homeDir)
               .then(async ({ answer, answeredBy }) => {
                 await options.store.updateAnnotation(slug, annotation.id, {
                   status: 'answered',
@@ -276,7 +276,7 @@ export async function startV2Server(options: {
             if (!dossier || !ann) return sendJson(res, 404, { error: 'Annotation not found.' });
             const running = await options.store.updateAnnotation(slug, ann.id, { status: 'running' });
             broadcast({ type: 'board-updated', slug, timestamp: new Date().toISOString() });
-            void answerAnnotationWithCli(dossier, ann).then(async ({ answer, answeredBy }) => {
+            void answerAnnotationWithCli(dossier, ann, 'auto', options.store.homeDir).then(async ({ answer, answeredBy }) => {
               await options.store.updateAnnotation(slug, ann.id, { status: 'answered', answer, answeredBy });
               broadcast({ type: 'board-updated', slug, timestamp: new Date().toISOString() });
             });
@@ -326,7 +326,7 @@ export async function startV2Server(options: {
           const relPath = url.searchParams.get('path') ?? '';
           const dossier = await options.store.getDossier(slug);
           if (!dossier) return sendJson(res, 404, { error: `Board "${slug}" not found.` });
-          const snippet = await readRepoFileSnippet(dossier.repoPath, relPath, 100);
+          const snippet = await readRepoFileSnippet(dossier.repoPath, relPath, 100, dossier.extraRepos);
           if (!snippet) return sendJson(res, 404, { error: 'File not found in repo.' });
           sendJson(res, 200, snippet);
           return;

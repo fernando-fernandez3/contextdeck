@@ -1,11 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   BoardDossierSchema,
   type Annotation,
   type BoardDossier,
+  type ExtraRepo,
   type StorageMode,
   type ArchLayer,
   type ArchNode,
@@ -18,19 +20,33 @@ import {
 } from './schema.js';
 import { scanRepository, type RepoScanResult } from './scanner.js';
 import { V2Store, slugify } from './store.js';
+import { buildSynthesizerEnv } from './env.js';
 
 const execFileAsync = promisify(execFile);
 
 export type SynthesizerBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'static';
 
-export async function detectInstalledClis(preferred: SynthesizerBackend = 'auto'): Promise<Array<'claude' | 'codex' | 'agy'>> {
+const DEFAULT_SYNTH_TIMEOUT_MS = 300_000; // 5 minutes (overridable via CONTEXTDECK_SYNTH_TIMEOUT_MS or --timeout)
+const NOISY_COMMIT_RE = /^(chore(\([^)]+\))?:\s*(bump|release|version)|merge\s+(pull request|branch|remote-tracking)|revert\s+")/i;
+
+export function resolveSynthTimeoutMs(overrideMs?: number): number {
+  if (overrideMs && Number.isFinite(overrideMs) && overrideMs >= 5_000) return overrideMs;
+  const envMs = Number(process.env.CONTEXTDECK_SYNTH_TIMEOUT_MS);
+  if (Number.isFinite(envMs) && envMs >= 5_000) return envMs;
+  return DEFAULT_SYNTH_TIMEOUT_MS;
+}
+
+export async function detectInstalledClis(
+  preferred: SynthesizerBackend = 'auto',
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<Array<'claude' | 'codex' | 'agy'>> {
   if (preferred === 'static') return [];
   const order: Array<'claude' | 'codex' | 'agy'> =
     preferred === 'auto' ? ['claude', 'codex', 'agy'] : [preferred];
   const found: Array<'claude' | 'codex' | 'agy'> = [];
   for (const bin of order) {
     try {
-      await execFileAsync('which', [bin], { timeout: 2500 });
+      await execFileAsync('which', [bin], { timeout: 2500, env });
       found.push(bin);
     } catch {
       // try next
@@ -39,20 +55,22 @@ export async function detectInstalledClis(preferred: SynthesizerBackend = 'auto'
   return found;
 }
 
-export async function detectInstalledCli(preferred: SynthesizerBackend = 'auto'): Promise<'claude' | 'codex' | 'agy' | null> {
-  const all = await detectInstalledClis(preferred);
+export async function detectInstalledCli(
+  preferred: SynthesizerBackend = 'auto',
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<'claude' | 'codex' | 'agy' | null> {
+  const all = await detectInstalledClis(preferred, env);
   return all[0] ?? null;
 }
 
-function buildDeterministicDossier(
+function buildDeterministicInitialDossier(
   scan: RepoScanResult,
   slug: string,
-  prev: BoardDossier | null,
-  trigger: 'git-commit' | 'session-end' | 'manual' | 'mcp' | 'init',
-  storageMode?: StorageMode,
+  storageMode: StorageMode,
+  lastSyncError?: string,
 ): BoardDossier {
   const now = new Date().toISOString();
-  const title = prev?.title ?? scan.repoName
+  const title = scan.repoName
     .split(/[-_]+/)
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
     .join(' ');
@@ -131,61 +149,51 @@ function buildDeterministicDossier(
         ]
       : [];
 
-  const nowItems: WorkItem[] = scan.metrics.recentCommits.slice(0, 3).map((c, i) => ({
-    id: `now_${i}`,
-    title: c.subject,
-    detail: `Commit ${c.sha} on ${scan.branch} (${c.date}).`,
-    files: scan.metrics.dirtyFiles.slice(0, 3),
-    harness: 'git',
-    branch: scan.branch,
-  }));
+  const meaningfulCommits = scan.metrics.recentCommits.filter((c) => !NOISY_COMMIT_RE.test(c.subject));
+  const nowItems: WorkItem[] = (meaningfulCommits.length ? meaningfulCommits : scan.metrics.recentCommits)
+    .slice(0, 3)
+    .map((c, i) => ({
+      id: `now_${i}`,
+      title: c.subject,
+      detail: `Commit ${c.sha} on ${scan.branch} (${c.date}).`,
+      files: scan.branchChangedFiles.slice(0, 3),
+      harness: 'git',
+      branch: scan.branch,
+    }));
 
   const nextItems: WorkItem[] = [
     {
       id: 'next_1',
       title: 'Run semantic LLM synthesis to enrich architecture & mastery drills',
-      detail: 'Run `cdeck2 sync` with Claude Code, Codex, or Antigravity CLI to generate deep mental models and Socratic checks.',
+      detail: 'Run `cdeck sync` with an authenticated local CLI (`claude`, `codex`, or `agy`), or configure `~/.contextdeck/daemon.env` for background sync.',
       files: [],
       priority: 'high',
     },
   ];
 
-  const existingPinnedDecisions = prev?.state.decisions.filter((d) => d.pinned) ?? [];
-  const decisions: Decision[] =
-    existingPinnedDecisions.length > 0
-      ? existingPinnedDecisions
-      : scan.metrics.recentCommits.slice(0, 3).map((c, i) => ({
-          id: `dec_git_${i}`,
-          title: c.subject.slice(0, 80),
-          status: 'accepted',
-          choice: c.subject,
-          rationale: `Landed in commit ${c.sha} on ${c.date}.`,
-          tradeoff: 'Captured automatically from git history; run full synthesis for deeper trade-off analysis.',
-          linkedNodeIds: nodes[0] ? [nodes[0].id] : [],
-          source: 'git',
-          recordedAt: c.date || now,
-        }));
+  // Never turn noisy bump/merge commits into fake architectural decisions
+  const decisions: Decision[] = [];
 
-  const mentalModels: MentalModel[] = prev?.learning.mentalModels ?? [
+  const mentalModels: MentalModel[] = [
     {
       id: 'mm_layout',
       title: `${title} Module Topology`,
       tagline: `How ${scan.metrics.fileCount} files (${scan.metrics.totalLoc.toLocaleString()} LOC) divide responsibility`,
-      explanation: `The repository is organized primarily around ${scan.topDirectories.slice(0, 3).map((d) => d.dir).join(', ')}.`,
+      explanation: `The scanned scope is organized primarily around ${scan.topDirectories.slice(0, 3).map((d) => d.dir).join(', ') || 'the repository root'}.`,
       commonMisconception: 'Assuming all logic lives in a single monolith rather than clean package boundaries.',
       codeTraces: [],
       relatedNodeIds: nodes.slice(0, 2).map((n) => n.id),
     },
   ];
 
-  const masteryChecks: MasteryCheck[] = prev?.learning.masteryChecks ?? [
+  const masteryChecks: MasteryCheck[] = [
     {
       id: 'mc_branch',
       category: 'recent-change',
-      prompt: `Which branch is currently active in ${title}, and what was the most recent commit?`,
+      prompt: `Which branch is currently active in ${title}, and what is the primary scoped footprint?`,
       contextHint: 'Check the Hero Brief strip on Page 1.',
       options: [
-        `${scan.branch} — ${scan.metrics.recentCommits[0]?.subject ?? 'initial state'}`,
+        `${scan.branch} (${scan.metrics.fileCount} scanned files)`,
         'An archived release branch with no recent commits',
         'A detached HEAD with uncommitted migrations only',
         'An upstream mirror with no local changes',
@@ -197,43 +205,38 @@ function buildDeterministicDossier(
     },
   ];
 
-  const nextRevision = (prev?.revision ?? 0) + 1;
-  const shifted = prev
-    ? prev.headSha !== scan.headSha
-      ? [`HEAD moved ${prev.headSha.slice(0, 7)} -> ${scan.headSha.slice(0, 7)} on ${scan.branch}`]
-      : ['Refreshed deterministic repository scan']
-    : [`Initialized v2 dossier from ${scan.repoPath} (${scan.metrics.fileCount} files)`];
-
   return BoardDossierSchema.parse({
     schemaVersion: 2,
-    storageMode: storageMode ?? prev?.storageMode ?? 'zero-footprint',
+    storageMode,
     slug,
     title,
-    tagline: prev?.tagline ?? `Live architectural dossier for ${scan.repoName}`,
+    tagline: `Live architectural dossier for ${scan.repoName}`,
     repoPath: scan.repoPath,
+    scopePaths: scan.scopePaths,
+    extraRepos: scan.extraRepos,
+    ...(scan.baseBranch ? { baseBranch: scan.baseBranch } : {}),
     branch: scan.branch,
     headSha: scan.headSha,
-    revision: nextRevision,
-    createdAt: prev?.createdAt ?? now,
+    revision: 1,
+    createdAt: now,
     updatedAt: now,
     synthesizedAt: now,
     synthesizer: 'static-git',
-    lastVisitedRevision: prev?.lastVisitedRevision ?? 0,
+    ...(lastSyncError ? { lastSyncError } : {}),
+    lastVisitedRevision: 0,
     metrics: scan.metrics,
     state: {
-      northStar: prev?.state.northStar ?? `Deliver a crisp, reliable, well-architected ${title}.`,
-      executiveSummary:
-        prev?.state.executiveSummary ??
-        `${title} is currently on branch "${scan.branch}" (${scan.metrics.fileCount} files, ${scan.metrics.totalLoc.toLocaleString()} LOC). Latest change: ${scan.metrics.recentCommits[0]?.subject ?? 'initial scan'}.`,
-      health: prev?.state.health ?? 'on-track',
+      northStar: `Deliver a crisp, reliable, well-architected ${title}.`,
+      executiveSummary: `${title} is currently on branch "${scan.branch}" (${scan.metrics.fileCount} files, ${scan.metrics.totalLoc.toLocaleString()} LOC). Latest change: ${scan.metrics.recentCommits[0]?.subject ?? 'initial scan'}.`,
+      health: 'on-track',
       momentumNote: `${scan.metrics.recentCommits.length} recent commits · ${scan.metrics.dirtyFiles.length} uncommitted file(s) on ${scan.branch}`,
       now: nowItems,
-      next: prev?.state.next ?? nextItems,
-      blocked: prev?.state.blocked ?? [],
+      next: nextItems,
+      blocked: [],
       decisions,
-      openQuestions: prev?.state.openQuestions ?? [],
+      openQuestions: [],
     },
-    architecture: prev?.architecture ?? {
+    architecture: {
       overview: `Layered module structure across ${scan.topDirectories.slice(0, 4).map((d) => d.dir).join(', ')}.`,
       layers,
       nodes,
@@ -243,22 +246,43 @@ function buildDeterministicDossier(
     learning: {
       mentalModels,
       masteryChecks,
-      masteryProgress: prev?.learning.masteryProgress ?? {},
-      explainerVideo: prev?.learning.explainerVideo,
+      masteryProgress: {},
     },
-    sessions: prev?.sessions ?? [],
-    annotations: prev?.annotations ?? [],
+    sessions: [],
+    annotations: [],
     history: [
       {
-        revision: nextRevision,
+        revision: 1,
         timestamp: now,
-        trigger,
+        trigger: 'init',
         headSha: scan.headSha,
-        summary: shifted[0] ?? 'Synced dossier',
-        whatShifted: shifted,
+        summary: `Initialized dossier from ${scan.repoPath} (${scan.metrics.fileCount} files)`,
+        whatShifted: [`Initialized dossier from ${scan.repoPath} (${scan.metrics.fileCount} files)`],
       },
-      ...(prev?.history ?? []).slice(0, 49),
     ],
+  });
+}
+
+/**
+ * Non-destructive metadata refresh when an existing board's LLM synthesis fails (auth/quota/timeout).
+ * NEVER overwrites existing state, decisions, architecture, mental models, or mastery checks.
+ */
+function preserveExistingBoardOnFailure(
+  prev: BoardDossier,
+  scan: RepoScanResult,
+  errorSummary: string,
+): BoardDossier {
+  const now = new Date().toISOString();
+  return BoardDossierSchema.parse({
+    ...prev,
+    scopePaths: scan.scopePaths.length > 0 ? scan.scopePaths : prev.scopePaths,
+    extraRepos: scan.extraRepos.length > 0 ? scan.extraRepos : prev.extraRepos,
+    ...(scan.baseBranch ? { baseBranch: scan.baseBranch } : {}),
+    branch: scan.branch,
+    headSha: scan.headSha,
+    updatedAt: now,
+    metrics: scan.metrics,
+    lastSyncError: errorSummary,
   });
 }
 
@@ -267,7 +291,7 @@ function buildSynthesisPrompt(scan: RepoScanResult, prev: BoardDossier | null): 
     ? JSON.stringify({
         title: prev.title,
         northStar: prev.state.northStar,
-        pinnedDecisions: prev.state.decisions.filter((d) => d.pinned),
+        existingDecisions: prev.state.decisions.slice(0, 12),
         openQuestions: prev.state.openQuestions,
         sessions: prev.sessions.slice(0, 6),
         previousHeadSha: prev.headSha,
@@ -279,6 +303,7 @@ function buildSynthesisPrompt(scan: RepoScanResult, prev: BoardDossier | null): 
     'Analyze the REAL scanned repository snapshot below and output ONLY valid JSON (no markdown fences, no commentary outside JSON).',
     'Every single file path, symbol, branch, and fact MUST come strictly from the scanned repository data below. Never invent files or features.',
     'Write in crisp, punchy, senior-engineer prose. Zero fluff, zero corporate jargon, zero em dashes.',
+    'Never turn routine release/bump commits (like "chore: bump version") into architectural decisions.',
     '',
     'REQUIRED JSON SHAPE:',
     '{',
@@ -307,18 +332,22 @@ function buildSynthesisPrompt(scan: RepoScanResult, prev: BoardDossier | null): 
     '  }',
     '}',
     '',
-    'EXISTING BOARD CONTEXT (preserve pinned decisions & open questions unless resolved):',
+    'EXISTING BOARD CONTEXT (preserve existing decisions & open questions unless explicitly superseded/resolved):',
     existingContext,
     '',
     'GROUND-TRUTH REPOSITORY SCAN:',
     JSON.stringify(
       {
         repoName: scan.repoName,
+        scopePaths: scan.scopePaths,
+        extraRepos: scan.extraRepos.map((e) => ({ repo: path.basename(e.path), scopePaths: e.scopePaths })),
         branch: scan.branch,
+        baseBranch: scan.baseBranch,
         headSha: scan.headSha,
+        branchChangedFiles: scan.branchChangedFiles.slice(0, 30),
         metrics: scan.metrics,
         topDirectories: scan.topDirectories,
-        keyFiles: scan.keyFiles.slice(0, 24),
+        keyFiles: scan.keyFiles.slice(0, 26),
         readmeExcerpt: scan.readmeExcerpt,
         packageSummary: scan.packageSummary,
         recentDiffSummary: scan.recentDiffSummary,
@@ -346,15 +375,16 @@ async function spawnWithStdin(
   args: string[],
   stdinText: string,
   cwd: string,
-  timeoutMs = 180_000,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(cmd, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      reject(new Error(`${cmd} synthesis timed out after ${timeoutMs}ms`));
+      reject(new Error(`${cmd} synthesis timed out after ${Math.round(timeoutMs / 1000)}s`));
     }, timeoutMs);
     child.stdout.on('data', (c) => outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
     child.stderr.on('data', (c) => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
@@ -369,30 +399,85 @@ async function spawnWithStdin(
       if (code === 0 && stdout.trim()) {
         resolve(stdout);
       } else {
-        reject(new Error(`${cmd} exited ${code}: ${stderr.slice(0, 400) || stdout.slice(0, 400)}`));
+        reject(new Error(`${cmd} exited ${code}: ${(stderr || stdout).trim().slice(0, 300)}`));
       }
     });
     child.stdin.end(stdinText, 'utf8');
   });
 }
 
-async function runCliSynthesis(bin: 'claude' | 'codex' | 'agy', prompt: string, cwd: string): Promise<string> {
-  if (bin === 'claude') {
-    return spawnWithStdin('claude', ['-p', '--output-format', 'text'], prompt, cwd);
+/**
+ * Runs local subscription CLIs completely locked down in an isolated empty temp directory:
+ * - Claude Code: `--tools ""`, `--strict-mcp-config`, empty MCP config, `--setting-sources ""`,
+ *   `--no-session-persistence`, empty cwd (zero CLAUDE.md, zero hooks, zero MCP, zero exploration!).
+ * - Codex: `exec --sandbox read-only -` in isolated temp dir.
+ * - Antigravity: `-p` in isolated temp dir.
+ */
+export async function runLockedDownCli(
+  bin: 'claude' | 'codex' | 'agy',
+  prompt: string,
+  options: { env: NodeJS.ProcessEnv; timeoutMs: number },
+): Promise<string> {
+  const emptyCwd = await fs.mkdtemp(path.join(os.tmpdir(), 'contextdeck-synth-'));
+  try {
+    if (bin === 'claude') {
+      return await spawnWithStdin(
+        'claude',
+        [
+          '-p',
+          '--output-format',
+          'text',
+          '--tools',
+          '',
+          '--strict-mcp-config',
+          '--mcp-config',
+          '{"mcpServers":{}}',
+          '--setting-sources',
+          '',
+          '--no-session-persistence',
+        ],
+        prompt,
+        emptyCwd,
+        options.env,
+        options.timeoutMs,
+      );
+    }
+    if (bin === 'codex') {
+      return await spawnWithStdin(
+        'codex',
+        ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-'],
+        prompt,
+        emptyCwd,
+        options.env,
+        options.timeoutMs,
+      );
+    }
+    return await spawnWithStdin('agy', ['-p'], prompt, emptyCwd, options.env, options.timeoutMs);
+  } finally {
+    await fs.rm(emptyCwd, { recursive: true, force: true }).catch(() => {});
   }
-  if (bin === 'codex') {
-    return spawnWithStdin('codex', ['exec', '--sandbox', 'read-only', '-'], prompt, cwd);
-  }
-  return spawnWithStdin('agy', ['-p'], prompt, cwd);
 }
 
-async function verifyRepoFiles(repoPath: string, files: string[]): Promise<string[]> {
+async function verifyRepoFiles(repoPath: string, files: string[], extraRepos: ExtraRepo[] = []): Promise<string[]> {
   const valid: string[] = [];
   for (const rel of files) {
+    let matched = false;
     const full = path.resolve(repoPath, rel);
-    if (!full.startsWith(repoPath + path.sep)) continue;
-    const exists = await fs.stat(full).then(() => true).catch(() => false);
-    if (exists && !valid.includes(rel)) valid.push(rel);
+    if (full.startsWith(repoPath + path.sep)) {
+      matched = await fs.stat(full).then(() => true).catch(() => false);
+    }
+    if (!matched) {
+      for (const er of extraRepos) {
+        const prefix = path.basename(er.path) + '/';
+        if (!rel.startsWith(prefix)) continue;
+        const extraFull = path.resolve(er.path, rel.slice(prefix.length));
+        if (extraFull.startsWith(er.path + path.sep)) {
+          matched = await fs.stat(extraFull).then(() => true).catch(() => false);
+          if (matched) break;
+        }
+      }
+    }
+    if (matched && !valid.includes(rel)) valid.push(rel);
   }
   return valid;
 }
@@ -405,51 +490,92 @@ export async function synthesizeBoard(
     backend?: SynthesizerBackend;
     trigger?: 'git-commit' | 'session-end' | 'manual' | 'mcp' | 'init';
     storageMode?: StorageMode;
+    scopePaths?: string[];
+    extraRepos?: ExtraRepo[];
+    baseBranch?: string;
+    timeoutMs?: number;
+    forceStatic?: boolean;
   } = {},
 ): Promise<BoardDossier> {
-  const scan = await scanRepository(repoPath);
-  const slug = slugify(options.slug ?? scan.repoName);
-  const prev = await store.getDossier(slug);
+  const provisionalSlug = slugify(options.slug ?? path.basename(path.resolve(repoPath)));
+  const prev = await store.getDossier(provisionalSlug);
+
+  const scopePaths = options.scopePaths && options.scopePaths.length > 0 ? options.scopePaths : prev?.scopePaths ?? [];
+  const extraRepos = options.extraRepos && options.extraRepos.length > 0 ? options.extraRepos : prev?.extraRepos ?? [];
+  const baseBranch = options.baseBranch ?? prev?.baseBranch;
+
+  const scan = await scanRepository(repoPath, { scopePaths, extraRepos, baseBranch });
+  const slug = provisionalSlug;
   const trigger = options.trigger ?? (prev ? 'manual' : 'init');
   const storageMode = options.storageMode ?? prev?.storageMode ?? 'zero-footprint';
+  const env = buildSynthesizerEnv(store.homeDir);
+  const timeoutMs = resolveSynthTimeoutMs(options.timeoutMs);
 
-  const clis = await detectInstalledClis(options.backend ?? 'auto');
+  const clis = await detectInstalledClis(options.backend ?? 'auto', env);
   if (clis.length === 0) {
-    const deterministic = buildDeterministicDossier(scan, slug, prev, trigger, storageMode);
+    if (prev && !options.forceStatic) {
+      const preserved = preserveExistingBoardOnFailure(
+        prev,
+        scan,
+        options.backend === 'static'
+          ? undefined as unknown as string
+          : 'No local CLI synthesizer found; preserved existing board content and refreshed git metrics.',
+      );
+      if (options.backend === 'static') delete preserved.lastSyncError;
+      return store.saveDossier(preserved);
+    }
+    const deterministic = buildDeterministicInitialDossier(scan, slug, storageMode);
     return store.saveDossier(deterministic);
   }
 
   const prompt = buildSynthesisPrompt(scan, prev);
+  const failureReasons: string[] = [];
+
   for (const cli of clis) {
     try {
-      const raw = await runCliSynthesis(cli, prompt, scan.repoPath);
+      const raw = await runLockedDownCli(cli, prompt, { env, timeoutMs });
       const parsed = extractJsonObject(raw) as any;
       const now = new Date().toISOString();
       const nextRevision = (prev?.revision ?? 0) + 1;
 
-      // Ground every node's files against actual disk paths
       const rawNodes: ArchNode[] = Array.isArray(parsed.architecture?.nodes) ? parsed.architecture.nodes : [];
       const groundedNodes: ArchNode[] = [];
       for (const n of rawNodes) {
         groundedNodes.push({
           ...n,
-          files: await verifyRepoFiles(scan.repoPath, Array.isArray(n.files) ? n.files : []),
+          files: await verifyRepoFiles(scan.repoPath, Array.isArray(n.files) ? n.files : [], scan.extraRepos),
           keySymbols: Array.isArray(n.keySymbols) ? n.keySymbols.slice(0, 8) : [],
           decisionIds: Array.isArray(n.decisionIds) ? n.decisionIds : [],
         });
       }
 
-      // Preserve human-pinned decisions
-      const pinnedDecisions = (prev?.state.decisions ?? []).filter((d) => d.pinned);
-      const llmDecisions: Decision[] = Array.isArray(parsed.decisions) ? parsed.decisions : [];
-      const mergedDecisions = [
-        ...pinnedDecisions,
-        ...llmDecisions.filter((d) => !pinnedDecisions.some((p) => p.id === d.id || p.title.toLowerCase() === String(d.title).toLowerCase())),
-      ];
+      // Preserve ALL existing decisions by default (not just manually pinned ones!) so re-synthesis never wipes history
+      const existingDecisions = prev?.state.decisions ?? [];
+      const llmDecisions: Decision[] = (Array.isArray(parsed.decisions) ? parsed.decisions : []).filter(
+        (d: Decision) => !NOISY_COMMIT_RE.test(String(d.title ?? '')),
+      );
+      const seenDecisionKeys = new Set(existingDecisions.map((d) => d.title.trim().toLowerCase()));
+      const newDecisions = llmDecisions.filter((d) => {
+        const key = String(d.title ?? '').trim().toLowerCase();
+        if (!key || seenDecisionKeys.has(key)) return false;
+        seenDecisionKeys.add(key);
+        return true;
+      });
+      const mergedDecisions = [...newDecisions, ...existingDecisions];
 
-      const whatShifted: string[] = Array.isArray(parsed.whatShifted) && parsed.whatShifted.length > 0
-        ? parsed.whatShifted.map(String).slice(0, 6)
-        : [`Synthesized revision ${nextRevision} via ${cli} (${scan.branch} @ ${scan.headSha.slice(0, 7)})`];
+      const whatShifted: string[] =
+        Array.isArray(parsed.whatShifted) && parsed.whatShifted.length > 0
+          ? parsed.whatShifted.map(String).slice(0, 6)
+          : [`Synthesized revision ${nextRevision} via ${cli} (${scan.branch} @ ${scan.headSha.slice(0, 7)})`];
+
+      const nextMentalModels =
+        Array.isArray(parsed.learning?.mentalModels) && parsed.learning.mentalModels.length > 0
+          ? parsed.learning.mentalModels
+          : prev?.learning.mentalModels ?? [];
+      const nextMasteryChecks =
+        Array.isArray(parsed.learning?.masteryChecks) && parsed.learning.masteryChecks.length > 0
+          ? parsed.learning.masteryChecks
+          : prev?.learning.masteryChecks ?? [];
 
       const dossier = BoardDossierSchema.parse({
         schemaVersion: 2,
@@ -458,6 +584,9 @@ export async function synthesizeBoard(
         title: String(parsed.title || prev?.title || scan.repoName),
         tagline: String(parsed.tagline || prev?.tagline || `Live project dossier for ${scan.repoName}`),
         repoPath: scan.repoPath,
+        scopePaths: scan.scopePaths,
+        extraRepos: scan.extraRepos,
+        ...(scan.baseBranch ? { baseBranch: scan.baseBranch } : {}),
         branch: scan.branch,
         headSha: scan.headSha,
         revision: nextRevision,
@@ -465,29 +594,38 @@ export async function synthesizeBoard(
         updatedAt: now,
         synthesizedAt: now,
         synthesizer: cli,
+        // Clear any prior sync error on success
         lastVisitedRevision: prev?.lastVisitedRevision ?? 0,
         metrics: scan.metrics,
         state: {
-          northStar: String(parsed.northStar || ''),
-          executiveSummary: String(parsed.executiveSummary || ''),
-          health: parsed.health ?? 'on-track',
-          momentumNote: String(parsed.momentumNote || `${scan.metrics.recentCommits.length} recent commits on ${scan.branch}`),
-          now: Array.isArray(parsed.now) ? parsed.now : [],
-          next: Array.isArray(parsed.next) ? parsed.next : [],
-          blocked: Array.isArray(parsed.blocked) ? parsed.blocked : [],
+          northStar: String(parsed.northStar || prev?.state.northStar || ''),
+          executiveSummary: String(parsed.executiveSummary || prev?.state.executiveSummary || ''),
+          health: parsed.health ?? prev?.state.health ?? 'on-track',
+          momentumNote: String(
+            parsed.momentumNote || `${scan.metrics.recentCommits.length} recent commits on ${scan.branch}`,
+          ),
+          now: Array.isArray(parsed.now) && parsed.now.length > 0 ? parsed.now : prev?.state.now ?? [],
+          next: Array.isArray(parsed.next) && parsed.next.length > 0 ? parsed.next : prev?.state.next ?? [],
+          blocked: Array.isArray(parsed.blocked) ? parsed.blocked : prev?.state.blocked ?? [],
           decisions: mergedDecisions,
-          openQuestions: Array.isArray(parsed.openQuestions) ? parsed.openQuestions : (prev?.state.openQuestions ?? []),
+          openQuestions:
+            Array.isArray(parsed.openQuestions) && parsed.openQuestions.length > 0
+              ? parsed.openQuestions
+              : prev?.state.openQuestions ?? [],
         },
-        architecture: {
-          overview: String(parsed.architecture?.overview || ''),
-          layers: Array.isArray(parsed.architecture?.layers) ? parsed.architecture.layers : [],
-          nodes: groundedNodes,
-          edges: Array.isArray(parsed.architecture?.edges) ? parsed.architecture.edges : [],
-          flows: Array.isArray(parsed.architecture?.flows) ? parsed.architecture.flows : [],
-        },
+        architecture:
+          groundedNodes.length > 0
+            ? {
+                overview: String(parsed.architecture?.overview || prev?.architecture.overview || ''),
+                layers: Array.isArray(parsed.architecture?.layers) ? parsed.architecture.layers : prev?.architecture.layers ?? [],
+                nodes: groundedNodes,
+                edges: Array.isArray(parsed.architecture?.edges) ? parsed.architecture.edges : prev?.architecture.edges ?? [],
+                flows: Array.isArray(parsed.architecture?.flows) ? parsed.architecture.flows : prev?.architecture.flows ?? [],
+              }
+            : prev?.architecture ?? { overview: '', layers: [], nodes: [], edges: [], flows: [] },
         learning: {
-          mentalModels: Array.isArray(parsed.learning?.mentalModels) ? parsed.learning.mentalModels : [],
-          masteryChecks: Array.isArray(parsed.learning?.masteryChecks) ? parsed.learning.masteryChecks : [],
+          mentalModels: nextMentalModels,
+          masteryChecks: nextMasteryChecks,
           masteryProgress: prev?.learning.masteryProgress ?? {},
           explainerVideo: prev?.learning.explainerVideo,
         },
@@ -508,24 +646,36 @@ export async function synthesizeBoard(
 
       return store.saveDossier(dossier);
     } catch (err) {
-      console.warn(`[v2 synthesizer] ${cli} failed, trying next backend:`, err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      failureReasons.push(`${cli}: ${msg}`);
+      console.warn(`[contextdeck synthesizer] ${cli} failed, trying next backend: ${msg}`);
     }
   }
 
-  const deterministic = buildDeterministicDossier(scan, slug, prev, trigger, storageMode);
+  const errorSummary = `Synthesis failed (${failureReasons.join(' | ')}). Existing board content was preserved. If running via daemon with env-based login, configure ${path.join(store.homeDir, 'daemon.env')}.`;
+
+  // CRITICAL: Never wipe an existing board when synthesis fails!
+  if (prev) {
+    const preserved = preserveExistingBoardOnFailure(prev, scan, errorSummary);
+    return store.saveDossier(preserved);
+  }
+
+  const deterministic = buildDeterministicInitialDossier(scan, slug, storageMode, errorSummary);
   return store.saveDossier(deterministic);
 }
 
 /**
- * Answers a 2-way inline Q&A or Request Change annotation using local subscription CLI failover
- * (`claude` -> `codex` -> `agy`), grounded in the live dossier and repository.
+ * Answers a 2-way inline Q&A or Request Change annotation using locked-down local subscription CLI failover.
  */
 export async function answerAnnotationWithCli(
   dossier: BoardDossier,
   annotation: Annotation,
   backend: SynthesizerBackend = 'auto',
+  homeDir?: string,
 ): Promise<{ answer: string; answeredBy: string }> {
-  const clis = await detectInstalledClis(backend);
+  const env = buildSynthesizerEnv(homeDir);
+  const timeoutMs = resolveSynthTimeoutMs();
+  const clis = await detectInstalledClis(backend, env);
   const prompt = [
     `You are a staff engineer answering an inline ${annotation.kind === 'change' ? 'change request' : 'question'} on the ContextDeck board for "${dossier.title}".`,
     'Be direct, concrete, grounded in the real files/architecture below, and keep it to 3-6 crisp sentences (or a tight bullet list). Zero fluff, zero em dashes.',
@@ -554,7 +704,7 @@ export async function answerAnnotationWithCli(
 
   for (const cli of clis) {
     try {
-      const answer = (await runCliSynthesis(cli, prompt, dossier.repoPath)).trim();
+      const answer = (await runLockedDownCli(cli, prompt, { env, timeoutMs })).trim();
       if (answer) return { answer: answer.slice(0, 3000), answeredBy: cli };
     } catch {
       // try next installed CLI
@@ -563,7 +713,7 @@ export async function answerAnnotationWithCli(
 
   return {
     answer:
-      'No local CLI backend was available right now (quota or offline). This thread stays open in LIVE_CONTEXT.md so the next connected agent session can resolve it.',
+      'No local CLI backend was available right now (auth, quota, or offline). This thread stays open in LIVE_CONTEXT.md so the next connected agent session can resolve it.',
     answeredBy: 'offline-fallback',
   };
 }

@@ -5,6 +5,7 @@ import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { atomicWriteFile, resolveV2Home } from './store.js';
+import { savePreservedDaemonEnv } from './env.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -15,6 +16,7 @@ export interface DaemonOptions {
   port?: number;
   nodePath?: string;
   entryPath?: string;
+  preserveEnv?: string[];
 }
 
 export interface DaemonResult {
@@ -129,6 +131,11 @@ export async function manageV2Daemon(action: DaemonAction, options: DaemonOption
     if (realDir !== dir) {
       throw new Error(`Service directory crosses a symlink: "${dir}" resolves to "${realDir}".`);
     }
+    let envNote = '';
+    if (options.preserveEnv && options.preserveEnv.length > 0) {
+      const saved = await savePreservedDaemonEnv(options.preserveEnv, process.env, options.homeDir);
+      envNote = ` Saved ${saved.writtenKeys.length} env var(s) to ${saved.file}.`;
+    }
     await atomicWriteFile(spec.file, spec.content, 0o600);
     if (spec.kind === 'systemd') {
       await execFileAsync('systemctl', ['--user', 'daemon-reload']).catch(() => {});
@@ -141,7 +148,7 @@ export async function manageV2Daemon(action: DaemonAction, options: DaemonOption
       port: spec.port,
       installed: true,
       running: await isDaemonRunning(spec),
-      message: `Installed ${spec.serviceId} on 127.0.0.1:${spec.port}. Run \`cdeck daemon start\` (or \`restart\`) to launch.`,
+      message: `Installed ${spec.serviceId} on 127.0.0.1:${spec.port}.${envNote} Run \`cdeck daemon start\` (or \`restart\`) to launch.`,
     };
   }
 

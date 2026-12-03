@@ -278,6 +278,7 @@ export class V2Store {
         unseenChanges: Math.max(0, dossier.revision - (dossier.lastVisitedRevision ?? 0)),
         behindSessions: dossier.sessions.filter((s) => s.status === 'behind' || s.seenRevision < dossier.revision).length,
         openAnnotations: dossier.annotations.filter((a) => a.status !== 'resolved').length,
+        ...(dossier.lastSyncError ? { lastSyncError: dossier.lastSyncError } : {}),
       });
     }
     return summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -386,35 +387,86 @@ export class V2Store {
       const nextRev = dossier.revision + 1;
       const source: HarnessId = payload.harness ?? 'git';
       const shifted: string[] = [];
+      const replaceLists = payload.listMode === 'replace';
 
-      const addedDecisions: Decision[] = (payload.decisions ?? []).map((d) => ({
-        id: `dec_${crypto.randomBytes(4).toString('hex')}`,
-        title: d.title.trim(),
-        status: d.status,
-        choice: (d.choice ?? d.title).trim(),
-        rationale: d.rationale.trim(),
-        tradeoff: d.tradeoff.trim(),
-        linkedNodeIds: d.linkedNodeIds,
-        source,
-        recordedAt: now,
-        pinned: true,
-      }));
+      const mergeWorkList = <T extends { id: string; title: string }>(
+        existing: T[],
+        incoming: T[] | undefined,
+        removeIds: string[] | undefined,
+      ): T[] => {
+        const removeSet = new Set((removeIds ?? []).map((s) => s.trim().toLowerCase()));
+        let base = existing.filter(
+          (item) => !removeSet.has(item.id.toLowerCase()) && !removeSet.has(item.title.trim().toLowerCase()),
+        );
+        if (!incoming) return base;
+        if (replaceLists) return incoming;
+        const result = [...base];
+        for (const item of incoming) {
+          const idx = result.findIndex(
+            (e) => e.id === item.id || e.title.trim().toLowerCase() === item.title.trim().toLowerCase(),
+          );
+          if (idx >= 0) result[idx] = { ...result[idx], ...item };
+          else result.unshift(item);
+        }
+        return result;
+      };
+
+      const existingDecisionKeys = new Set(dossier.state.decisions.map((d) => d.title.trim().toLowerCase()));
+      const addedDecisions: Decision[] = (payload.decisions ?? [])
+        .filter((d) => !existingDecisionKeys.has(d.title.trim().toLowerCase()))
+        .map((d) => ({
+          id: `dec_${crypto.randomBytes(4).toString('hex')}`,
+          title: d.title.trim(),
+          status: d.status,
+          choice: (d.choice ?? d.title).trim(),
+          rationale: d.rationale.trim(),
+          tradeoff: d.tradeoff.trim(),
+          linkedNodeIds: d.linkedNodeIds,
+          source,
+          recordedAt: now,
+          pinned: true,
+        }));
       if (addedDecisions.length > 0) {
         shifted.push(`Applied ${addedDecisions.length} decision(s) via Context Pack`);
       }
 
-      const addedQuestions = (payload.openQuestions ?? []).map((q) => ({
-        id: `q_${crypto.randomBytes(4).toString('hex')}`,
-        question: q.question.trim(),
-        context: q.context.trim(),
-        options: q.options,
-        linkedNodeIds: [],
-        askedBy: source,
-        askedAt: now,
-      }));
+      const existingQKeys = new Set(dossier.state.openQuestions.map((q) => q.question.trim().toLowerCase()));
+      const addedQuestions = (payload.openQuestions ?? [])
+        .filter((q) => !existingQKeys.has(q.question.trim().toLowerCase()))
+        .map((q) => ({
+          id: `q_${crypto.randomBytes(4).toString('hex')}`,
+          question: q.question.trim(),
+          context: q.context.trim(),
+          options: q.options,
+          linkedNodeIds: [],
+          askedBy: source,
+          askedAt: now,
+        }));
       if (addedQuestions.length > 0) {
         shifted.push(`Added ${addedQuestions.length} open question(s) via Context Pack`);
       }
+
+      const incomingNow = payload.now?.map((w, i) => ({
+        id: w.id ?? `now_pack_${i}_${crypto.randomBytes(2).toString('hex')}`,
+        title: w.title,
+        detail: w.detail,
+        files: w.files,
+        branch: w.branch ?? dossier.branch,
+        harness: source,
+      }));
+      const incomingNext = payload.next?.map((w, i) => ({
+        id: w.id ?? `next_pack_${i}_${crypto.randomBytes(2).toString('hex')}`,
+        title: w.title,
+        detail: w.detail,
+        files: w.files,
+        priority: w.priority,
+      }));
+      const incomingBlocked = payload.blocked?.map((w, i) => ({
+        id: w.id ?? `blk_pack_${i}_${crypto.randomBytes(2).toString('hex')}`,
+        title: w.title,
+        detail: w.detail,
+        files: w.files,
+      }));
 
       const nextSessions = payload.session
         ? [
@@ -436,7 +488,9 @@ export class V2Store {
         : dossier.sessions;
 
       if (payload.executiveSummary) shifted.push('Updated executive summary via Context Pack');
-      if (payload.now?.length) shifted.push(`Updated ${payload.now.length} active workstream(s)`);
+      if (payload.now?.length) shifted.push(`${replaceLists ? 'Replaced' : 'Merged'} ${payload.now.length} active workstream(s)`);
+      if (payload.next?.length) shifted.push(`${replaceLists ? 'Replaced' : 'Merged'} ${payload.next.length} milestone(s)`);
+      if (payload.blocked?.length) shifted.push(`${replaceLists ? 'Replaced' : 'Merged'} ${payload.blocked.length} blocker(s)`);
       if (shifted.length === 0) shifted.push(payload.summary ?? 'Applied Context Pack update');
 
       return {
@@ -449,33 +503,9 @@ export class V2Store {
           executiveSummary: payload.executiveSummary ?? dossier.state.executiveSummary,
           health: payload.health ?? dossier.state.health,
           momentumNote: payload.momentumNote ?? dossier.state.momentumNote,
-          now: payload.now
-            ? payload.now.map((w, i) => ({
-                id: w.id ?? `now_pack_${i}_${crypto.randomBytes(2).toString('hex')}`,
-                title: w.title,
-                detail: w.detail,
-                files: w.files,
-                branch: w.branch ?? dossier.branch,
-                harness: source,
-              }))
-            : dossier.state.now,
-          next: payload.next
-            ? payload.next.map((w, i) => ({
-                id: w.id ?? `next_pack_${i}_${crypto.randomBytes(2).toString('hex')}`,
-                title: w.title,
-                detail: w.detail,
-                files: w.files,
-                priority: w.priority,
-              }))
-            : dossier.state.next,
-          blocked: payload.blocked
-            ? payload.blocked.map((w, i) => ({
-                id: w.id ?? `blk_pack_${i}_${crypto.randomBytes(2).toString('hex')}`,
-                title: w.title,
-                detail: w.detail,
-                files: w.files,
-              }))
-            : dossier.state.blocked,
+          now: mergeWorkList(dossier.state.now, incomingNow, payload.removeNowIds),
+          next: mergeWorkList(dossier.state.next, incomingNext, payload.removeNextIds),
+          blocked: mergeWorkList(dossier.state.blocked, incomingBlocked, payload.removeBlockedIds),
           decisions: [...addedDecisions, ...dossier.state.decisions],
           openQuestions: [...addedQuestions, ...dossier.state.openQuestions],
         },

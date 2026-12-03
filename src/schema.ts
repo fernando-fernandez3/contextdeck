@@ -212,6 +212,12 @@ export type Annotation = z.infer<typeof AnnotationSchema>;
 export const StorageModeSchema = z.enum(['zero-footprint', 'in-repo']);
 export type StorageMode = z.infer<typeof StorageModeSchema>;
 
+export const ExtraRepoSchema = z.object({
+  path: z.string(),
+  scopePaths: z.array(z.string()).default([]),
+});
+export type ExtraRepo = z.infer<typeof ExtraRepoSchema>;
+
 export const RepoMetricsSchema = z.object({
   fileCount: z.number().int(),
   totalLoc: z.number().int(),
@@ -236,6 +242,9 @@ export const BoardDossierSchema = z.object({
   title: z.string(),
   tagline: z.string(),
   repoPath: z.string(),
+  scopePaths: z.array(z.string()).default([]),
+  extraRepos: z.array(ExtraRepoSchema).default([]),
+  baseBranch: z.string().optional(),
   branch: z.string(),
   headSha: z.string(),
   revision: z.number().int().min(1),
@@ -243,6 +252,7 @@ export const BoardDossierSchema = z.object({
   updatedAt: z.string(),
   synthesizedAt: z.string(),
   synthesizer: z.string(),
+  lastSyncError: z.string().optional(),
   lastVisitedRevision: z.number().int().default(0),
   metrics: RepoMetricsSchema,
   state: z.object({
@@ -292,5 +302,6 @@ export const BoardSummarySchema = z.object({
   unseenChanges: z.number().int(),
   behindSessions: z.number().int(),
   openAnnotations: z.number().int().default(0),
+  lastSyncError: z.string().optional(),
 });
 export type BoardSummary = z.infer<typeof BoardSummarySchema>;

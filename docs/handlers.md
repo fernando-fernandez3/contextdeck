@@ -2,9 +2,22 @@
 
 ## Background Daemon Environment (`launchd` / `systemd`)
 
-For security, `cdeck daemon install` launches the background service via `/usr/bin/env -i` with a minimal `PATH` (`<node-bin>:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`) and explicit `HOME` and `CONTEXTDECK_HOME`. This prevents ambient `NODE_OPTIONS`, dynamic linker overrides, and unrelated interactive shell secrets from being inherited automatically.
+For security, `cdeck daemon install` launches the background service via `/usr/bin/env -i` with a minimal `PATH` (`<node-bin>:~/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`) and explicit `HOME` and `CONTEXTDECK_HOME`. This prevents ambient `NODE_OPTIONS`, dynamic linker overrides, and unrelated interactive shell secrets from being inherited automatically.
 
-If your local subscription CLIs (`claude`, `codex`, `agy`) live in `~/.local/bin` or a custom directory, or rely on custom environment files, either symlink them into `/usr/local/bin` / `/opt/homebrew/bin` or run `cdeck sync` / `cdeck serve` from your interactive shell when triggering LLM synthesis.
+### Corporate Endpoints & Env-Based CLI Login (`daemon.env`)
+If your local CLI (`claude`, `codex`, or `agy`) authenticates via environment variables (such as `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, or custom proxy variables) rather than the macOS keychain, snapshot only those variables into `$CONTEXTDECK_HOME/daemon.env` (`0600`):
+
+```bash
+cdeck daemon install --port 4310 --preserve-env ANTHROPIC_BASE_URL,ANTHROPIC_AUTH_TOKEN,ANTHROPIC_MODEL
+cdeck daemon restart --port 4310
+```
+
+You can also edit `~/.contextdeck/daemon.env` directly (`KEY=VALUE` lines). ContextDeck loads it automatically before every locked-down CLI synthesis run (`claude -p --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources "" --no-session-persistence` inside an isolated empty temp directory).
+
+If a background synthesis fails (auth expired, quota hit, or timeout), ContextDeck **preserves your existing board content untouched**, refreshes only git metrics, and displays a non-destructive warning banner until auth is restored.
+
+### Synthesis Timeout
+Override the default 5-minute CLI synthesis timeout via `--timeout <seconds>` or `CONTEXTDECK_SYNTH_TIMEOUT_MS` in `daemon.env`.
 
 ### Managing the Daemon
 ```bash

@@ -9,6 +9,7 @@ import { synthesizeBoard } from '../src/synthesizer.js';
 import { startV2Server } from '../src/server.js';
 import { runV2Hook } from '../src/hooks.js';
 import { parsePackUpdate } from '../src/pack.js';
+import { savePreservedDaemonEnv, loadDaemonEnv } from '../src/env.js';
 
 async function makeTempGitRepo(name: string): Promise<string> {
   const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), `cdeck2-${name}-`)));
@@ -312,6 +313,136 @@ describe('ContextDeck v2 Core, Auto-Synthesis, Server & Hooks', () => {
       }
     } finally {
       await fs.rm(repo, { recursive: true, force: true });
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('scopes monorepos by path, prioritizes branch diffs, spans extraRepos, preserves boards on CLI failure, loads daemon.env, and enforces strict additive pack apply', async () => {
+    const mono = await makeTempGitRepo('mono');
+    const companion = await makeTempGitRepo('deploy');
+    const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'cdeck2-mono-home-')));
+    try {
+      // Create alphabetically earlier noise + target service folder + companion repo config
+      await fs.mkdir(path.join(mono, 'aaa-noise'), { recursive: true });
+      await fs.writeFile(path.join(mono, 'aaa-noise', 'junk.ts'), 'export const noise = 1;\n');
+      await fs.mkdir(path.join(mono, 'zzz-service'), { recursive: true });
+      await fs.writeFile(path.join(mono, 'zzz-service', 'handler.ts'), 'export function handleOrder() { return true; }\n');
+      execFileSync('git', ['-C', mono, 'add', '.']);
+      execFileSync('git', ['-C', mono, 'commit', '-m', 'chore: bump patch version to 0.2.739']);
+
+      // Feature branch changing a file outside alphabetical order
+      execFileSync('git', ['-C', mono, 'checkout', '-b', 'feat/branch-focus']);
+      await fs.writeFile(path.join(mono, 'zzz-service', 'feature.ts'), 'export const branchFocus = true;\n');
+      execFileSync('git', ['-C', mono, 'add', '.']);
+      execFileSync('git', ['-C', mono, 'commit', '-m', 'Add feature handler']);
+
+      await fs.mkdir(path.join(companion, 'envs'), { recursive: true });
+      await fs.writeFile(path.join(companion, 'envs', 'prod.yaml'), 'replicas: 3\n');
+      execFileSync('git', ['-C', companion, 'add', '.']);
+      execFileSync('git', ['-C', companion, 'commit', '-m', 'Add prod config']);
+
+      // 1) Scoped multi-repo scan ignores aaa-noise and includes zzz-service + companion/envs
+      const scan = await scanRepository(mono, {
+        scopePaths: ['zzz-service'],
+        extraRepos: [{ path: companion, scopePaths: ['envs'] }],
+        baseBranch: 'main',
+      });
+      const paths = scan.keyFiles.map((f) => f.relPath);
+      expect(paths.some((p) => p.includes('aaa-noise'))).toBe(false);
+      expect(paths).toContain('zzz-service/feature.ts');
+      expect(scan.branchChangedFiles).toContain('zzz-service/feature.ts');
+      // Companion file readable via readRepoFileSnippet
+      const companionName = path.basename(companion);
+      const compSnippet = await readRepoFileSnippet(mono, `${companionName}/envs/prod.yaml`, 20, [
+        { path: companion, scopePaths: ['envs'] },
+      ]);
+      expect(compSnippet?.content).toContain('replicas: 3');
+
+      // 2) Non-destructive synthesis failure: NEVER wipe a rich existing board!
+      const store = new V2Store(home);
+      const initial = await synthesizeBoard(store, mono, {
+        slug: 'my-service',
+        backend: 'static',
+        scopePaths: ['zzz-service'],
+        extraRepos: [{ path: companion, scopePaths: ['envs'] }],
+      });
+      // Deterministic init must NOT turn `chore: bump patch version` into a decision
+      expect(initial.state.decisions).toHaveLength(0);
+
+      // Simulate a rich LLM-synthesized board with an unpinned decision
+      const rich = await store.saveDossier({
+        ...initial,
+        synthesizer: 'claude',
+        state: {
+          ...initial.state,
+          northStar: 'Keep critical service reliable across monorepo and deploy configs.',
+          decisions: [
+            {
+              id: 'dec_rich_1',
+              title: 'Use typed RPC boundaries',
+              status: 'accepted',
+              choice: 'Typed protobuf contracts',
+              rationale: 'Prevents schema drift',
+              tradeoff: 'Requires codegen step',
+              linkedNodeIds: [],
+              source: 'claude-code',
+              recordedAt: '2026-12-03',
+            },
+          ],
+          now: [{ id: 'now_existing', title: 'Existing active work', detail: 'Keep me', files: [] }],
+        },
+      });
+
+      // Trigger a failing synthesis (point PATH to a bogus claude script that exits 1 "Not logged in")
+      const fakeBin = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'cdeck2-fakebin-')));
+      const fakeClaude = path.join(fakeBin, 'claude');
+      await fs.writeFile(fakeClaude, '#!/bin/sh\necho "Not logged in" >&2\nexit 1\n', { mode: 0o755 });
+      const prevPath = process.env.PATH;
+      process.env.PATH = `${fakeBin}:/usr/bin:/bin`;
+      try {
+        const afterFailure = await synthesizeBoard(store, mono, { slug: 'my-service', backend: 'claude' });
+        expect(afterFailure.state.northStar).toBe(rich.state.northStar);
+        expect(afterFailure.state.decisions.map((d) => d.title)).toContain('Use typed RPC boundaries');
+        expect(afterFailure.lastSyncError).toContain('Not logged in');
+        expect(afterFailure.lastSyncError).toContain('Existing board content was preserved');
+      } finally {
+        process.env.PATH = prevPath;
+        await fs.rm(fakeBin, { recursive: true, force: true });
+      }
+
+      // 3) daemon.env preserves and reloads explicit auth/endpoint vars
+      const savedEnv = await savePreservedDaemonEnv(
+        ['TEST_CORP_ENDPOINT', 'TEST_CORP_TOKEN'],
+        { TEST_CORP_ENDPOINT: 'https://llm.internal', TEST_CORP_TOKEN: 'tok_123' },
+        home,
+      );
+      expect(savedEnv.writtenKeys).toEqual(['TEST_CORP_ENDPOINT', 'TEST_CORP_TOKEN']);
+      expect(loadDaemonEnv(home)).toEqual({
+        TEST_CORP_ENDPOINT: 'https://llm.internal',
+        TEST_CORP_TOKEN: 'tok_123',
+      });
+
+      // 4) Strict pack apply rejects unknown fields and merges now/next/blocked additively by default
+      expect(() =>
+        parsePackUpdate(JSON.stringify({ summary: 'bot', unknownMysteryField: 'oops' })),
+      ).toThrow(/Unrecognized key/i);
+
+      const merged = await store.applyPackUpdate(
+        'my-service',
+        parsePackUpdate(JSON.stringify({ now: [{ title: 'Bot Added Item', detail: 'From bot' }] })),
+      );
+      const nowTitles = merged.state.now.map((w) => w.title);
+      expect(nowTitles).toContain('Existing active work');
+      expect(nowTitles).toContain('Bot Added Item');
+
+      const retired = await store.applyPackUpdate(
+        'my-service',
+        parsePackUpdate(JSON.stringify({ removeNowIds: ['now_existing'] })),
+      );
+      expect(retired.state.now.map((w) => w.title)).toEqual(['Bot Added Item']);
+    } finally {
+      await fs.rm(mono, { recursive: true, force: true });
+      await fs.rm(companion, { recursive: true, force: true });
       await fs.rm(home, { recursive: true, force: true });
     }
   });
